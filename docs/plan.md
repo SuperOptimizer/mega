@@ -56,6 +56,12 @@ the release.
   less preemption losses (checkpoints every 30 min to verditelabs/mega-ckpt, compressed). Budget split to fix after the scaling test:
   roughly 70% SSL, 20% ink head and self-training, 10% reserve. Throughput work (add1b): the SSL step (megadv `ssl` mode), bf16
   activations, stem recompute, attention at 32k tokens.
+- **M3 recipe (from add1b's projections, 2026-12-11; to be re-sized on the measured per-term timings):** full fine-tune of the
+  encoder, B1 of 2 x 192^3 globals + 4 x 96^3 locals per GPU with recompute (fits 32 GB), on an 8x5090 box (~$2.67/h, ~1,800
+  samples/h/GPU projected, ~0.9x DP scaling): global batch 64 by 8-step accumulation, ~30k steps = ~1.9M samples, ~130-150 box-hours,
+  ~$350-400 (about 40% of the $1,000). LR: a low peak (1/10 of DINOVOL's), cosine; EMA 0.994 -> 1; the checkpoint's own temperatures
+  and KoLeo; heads cut to 16k prototypes (from the 131k). Fallbacks if the box is pricier or slower: last-6 blocks trained at B2
+  (fits 32 GB), or fewer steps (the probe trend decides when to stop).
 - **Judged by:** a frozen-encoder light-decoder probe trained on Paris 4 for a fixed budget, scored on harness items 1-3, every
   checkpoint (about twice a day).
 
