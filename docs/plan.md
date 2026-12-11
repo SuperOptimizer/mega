@@ -58,12 +58,12 @@ the release.
   less preemption losses (checkpoints every 30 min to verditelabs/mega-ckpt, compressed). Budget split to fix after the scaling test:
   roughly 70% SSL, 20% ink head and self-training, 10% reserve. Throughput work (add1b): the SSL step (megadv `ssl` mode), bf16
   activations, stem recompute, attention at 32k tokens.
-- **M3 recipe (from add1b's projections, 2026-12-11; to be re-sized on the measured per-term timings):** full fine-tune of the
-  encoder, B1 of 2 x 192^3 globals + 4 x 96^3 locals per GPU with recompute (fits 32 GB), on an 8x5090 box (~$2.67/h, ~1,800
-  samples/h/GPU projected, ~0.9x DP scaling): global batch 64 by 8-step accumulation, ~30k steps = ~1.9M samples, ~130-150 box-hours,
-  ~$350-400 (about 40% of the $1,000). LR: a low peak (1/10 of DINOVOL's), cosine; EMA 0.994 -> 1; the checkpoint's own temperatures
-  and KoLeo; heads cut to 16k prototypes (from the 131k). Fallbacks if the box is pricier or slower: last-6 blocks trained at B2
-  (fits 32 GB), or fewer steps (the probe trend decides when to stop).
+- **M3 recipe (measured on a vast 4x5090, 2026-12-11; host-staged DP, no peer access):** the last 6 encoder blocks trained (stem and
+  blocks 0-3 frozen), B1 of 2 x 192^3 globals + 4 x 96^3 locals per GPU: 968 ms a step on one 5090, 89% DP efficiency at x4. On a
+  4x5090 (~$1.49/h): ~13.2k samples/h; global batch 64 (16-step accumulation, 4 GPUs), ~30k steps = ~1.9M samples = ~145 box-hours
+  = ~$215 (an 8x5090 at ~80% scaling costs the same in ~80 h). LR: a low peak (1/10 of DINOVOL's), cosine; EMA 0.994 -> 1; the
+  checkpoint's temperatures and KoLeo; heads cut to 16k prototypes. Full fine-tune (2,275 ms on one 5090) only if a238's offload-in-DP
+  lands with good scaling. The probe trend decides when to stop; the rest of the $1,000 goes to the ink head, self-training and reserve.
 - **Judged by:** a frozen-encoder light-decoder probe trained on Paris 4 for a fixed budget, scored on harness items 1-3, every
   checkpoint (about twice a day).
 
@@ -110,7 +110,7 @@ SSL line has to beat.
 | Dec 12-14 | **M0 harness:** fragments 5-6 fetched, resampled, IR masks on the recto; Paris 4 holdout split; proxies; `mega val` on the baseline and on a frozen-DINOVOL probe |
 | Dec 13-15 | **M1 realistic downscale (critical path):** ESRF 2.4 um -> 9.362 um plus PSF, noise and rings, fitted on the 24 pair regions; validated against the real ESRF 8-9 um scans of those regions by noise PSD and histogram; it makes the Paris 4 training inputs and the fragments' primary harness inputs |
 | Dec 14-16 | **M2 SSL trainer** in nwc: DINO + iBOT + masked reconstruction + cross-resolution views + up-res head; data-parallel, resume from NWC_CKPT_DIR / TRAIN_RESUME_URL; box logging; smoke run on gpu1, then 1 vast instance |
-| Dec 16-27 | **M3 SSL pretraining** (desk GPUs; then the ~$1,000 run on a multi-GPU vast box, sized from a measured scaling test); probe on the harness every ~12 h; stop or change the loss mix on the probe trend |
+| Dec 16-27 | **M3 SSL pretraining** (desk GPUs; then the main run on a 4x5090 vast box, last-6 recipe, ~145 h / ~$215); probe on the harness every ~12 h; stop or change the loss mix on the probe trend |
 | Dec 19-24 | **M4 ink head v1** on an interim SSL checkpoint (Paris 4, partial freeze, randomisation, histogram matching); baseline scored alongside |
 | Dec 27-Jan 3 | **M5 self-training**, rounds 1-3 (~2 days each), stop rules on the harness |
 | Jan 3-6 | **M6 final model:** pick on the harness; whole-volume inference on Grand-Prize volumes for inspection only; inference throughput |
