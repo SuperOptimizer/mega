@@ -68,8 +68,8 @@ the release.
   ESRF 8-9 um scans and not a clean average. Labels: the 8 segments' 2D labels splatted along their meshes on the 2.4 um volume
   (`mesh/*-on-20260411134726-2.4um.tifxyz`) into a recto band. Scroll 1's DLS 7.91 um scan (2023, poorer) is at most an extra SSL /
   augmentation view and one more harness domain, never the main training input. Not on the Grand Prize list (`build/reserved -r`: ok).
-- **Paris 4 holdout:** a z band of the 2.4 um volume (the image of z 6000-7500 of the DLS 7.91 um frame, about a ninth of the
-  labelled height), training crops kept 128 voxels (9 um) clear of it (every segment wraps the whole
+- **Paris 4 holdout:** z 50000-55000 of the 2.4 um volume 20260411134726 (the labelled segments span z 29438-73919 there: about a
+  ninth of the labelled height), training crops kept 500 voxels (2.4 um; ~128 at 9 um) clear of it (every segment wraps the whole
   scroll, so whole-segment holdouts can't be kept apart from training).
 - **Robustness:** RandConv and intensity randomisation; test-time histogram matching to a fixed reference, applied identically to
   every scroll.
