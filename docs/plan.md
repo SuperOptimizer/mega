@@ -20,11 +20,14 @@ the release.
 
 ## 0. Validation harness first (every later step is judged here)
 
-1. **Fragments 5 and 6** (IR ink photographs, aligned to their surfaces): each fragment's real 7.91 um scan resampled to 9.362 um;
-   the 3.24 um surface map and IR ink carried over by the published 3.24 -> 7.91 affine (tools/fragfetch.sh, fragprep.py); the 3D prediction scored in a thin recto slab (F1, AUC, at a slab
+1. **Fragments 5 and 6** (IR ink photographs, aligned to their surfaces). Only DLS scans exist for them (3.24 um and 7.91 um, 2023;
+   no ESRF scan). Primary: the 3.24 um scan downscaled to 9.362 um by the M1 model (as for Paris 4); secondary: the real 7.91 um scan
+   resampled to 9.362 um with the surface and IR ink carried over by the published 3.24 -> 7.91 affine (tools/fragfetch.sh,
+   fragprep.py); the 3D prediction scored in a thin recto slab (F1, AUC, at a slab
    thickness chosen on fragment 5 and frozen). The one ground truth off Paris 4.
-2. **Paris 4 held-out band:** z 6000-7500 of Scroll 1's 7.91 um scan (resampled to 9.362 um), training kept 128 voxels clear, scored
-   the same way on the labelled segments' surfaces inside the band.
+2. **Paris 4 held-out band:** a z band of the 2.4 um ESRF scan downscaled to 9.362 um the same way as training (M1), training kept
+   128 voxels clear, scored the same way on the labelled segments' surfaces inside the band. The DLS 7.91 um scan of the same band is
+   a second domain.
 3. **Label-free proxies on every scroll** (no reserved regions):
    - random-head ensemble agreement: several light heads with different seeds on the frozen encoder; disagreement where they
      extrapolate;
@@ -44,7 +47,7 @@ the release.
   scroll with two scans: 0009B, 0139, 0343P, 0500P2, 0814, 0841, 0846A, 1451 (the 24 pair regions are being built now).
 - **Up-res pretext head:** predict the registered 2.4 um intensity (x4 grid) from the 9 um input on random 64^3 sub-windows
   (`mega pair` sub-windows; nt_slice_dyn picks the window with no recompile).
-- **Data:** every scroll's non-reserved regions, the Grand-Prize volumes' lower two-thirds included, plus 2.4 um scans degraded to 9 um (synthetic views, the degradation model of
+- **Data:** every scroll's non-reserved regions (ESRF scans first; DLS 2023 scans as extra views), the Grand-Prize volumes' lower two-thirds included, plus 2.4 um scans degraded to 9 um (synthetic views, the degradation model of
   step 2); crops sampled by an occupancy mask, read as zarr chunk ranges, cached on the instance disk; boxes logged.
 - **Compute:** the big job. Both desk GPUs and 2-4 vast PRO 6000 Max-Q, data-parallel; target ~30k steps at an effective batch of 16
   global crops (192^3) in Dec 16-27, checkpoints every 30 min to verditelabs/mega-ckpt. Throughput work (add1b): last4/full at 192-256^3
@@ -56,11 +59,13 @@ the release.
 
 - Light decoder (nnU-Net style over the stem's stride 1/2/4/8 skips and the tokens) plus a sheet head. Early stages frozen, the
   upper blocks at a low LR (OpenMind: fully frozen loses 12-42 Dice).
-- **Paris 4 at ~8 um is real:** Scroll 1's 7.91 um scan (20230205180739), resampled to 9.362 um, with the 8 segments' 2D labels
-  splatted along their meshes on that volume into a recto band. Not on the Grand Prize list (`build/reserved -r`: ok). The fitted
-  degradation model (PSF, noise PSD, rings, intensity response, from the real pairs) is augmentation and the synthetic
-  cross-resolution views for SSL, not the bridge to 9 um.
-- **Paris 4 holdout:** z 6000-7500 of the 7.91 um volume, training crops kept 128 voxels clear of it (every segment wraps the whole
+- **Paris 4 inputs: ESRF scans, realistically downscaled** (user, 2026-12-11). The 2.4 um scan (20260411134726; 1.1 um 20260608103018
+  where it covers) resampled to 9.362 um, then the M1 degradation model (PSF, noise, rings) on top, so training inputs look like real
+  ESRF 8-9 um scans and not a clean average. Labels: the 8 segments' 2D labels splatted along their meshes on the 2.4 um volume
+  (`mesh/*-on-20260411134726-2.4um.tifxyz`) into a recto band. Scroll 1's DLS 7.91 um scan (2023, poorer) is at most an extra SSL /
+  augmentation view and one more harness domain, never the main training input. Not on the Grand Prize list (`build/reserved -r`: ok).
+- **Paris 4 holdout:** a z band of the 2.4 um volume (the image of z 6000-7500 of the DLS 7.91 um frame, about a ninth of the
+  labelled height), training crops kept 128 voxels (9 um) clear of it (every segment wraps the whole
   scroll, so whole-segment holdouts can't be kept apart from training).
 - **Robustness:** RandConv and intensity randomisation; test-time histogram matching to a fixed reference, applied identically to
   every scroll.
@@ -91,7 +96,7 @@ SSL line has to beat.
 |---|---|
 | Dec 11-12 | done: repo, inventory, reserved checker, dino_guided port (CPU match, Paris 4 box r 0.95), `mega bench`, `mega pair`; 24 pair regions building |
 | Dec 12-14 | **M0 harness:** fragments 5-6 fetched, resampled, IR masks on the recto; Paris 4 holdout split; proxies; `mega val` on the baseline and on a frozen-DINOVOL probe |
-| Dec 13-15 | **M1 degradation model** (augmentation and synthetic SSL views; no longer the bridge to 9 um: Paris 4 has a real 7.91 um scan) fitted on the 24 pair regions (PSF, noise PSD, rings); synthetic 9 um Paris 4; validated: synthetic vs real 9 um statistics on the pairs |
+| Dec 13-15 | **M1 realistic downscale (critical path):** ESRF 2.4 um -> 9.362 um plus PSF, noise and rings, fitted on the 24 pair regions; validated against the real ESRF 8-9 um scans of those regions by noise PSD and histogram; it makes the Paris 4 training inputs and the fragments' primary harness inputs |
 | Dec 14-16 | **M2 SSL trainer** in nwc: DINO + iBOT + masked reconstruction + cross-resolution views + up-res head; data-parallel, resume from NWC_CKPT_DIR / TRAIN_RESUME_URL; box logging; smoke run on gpu1, then 1 vast instance |
 | Dec 16-27 | **M3 SSL pretraining** (desk GPUs + vast); probe on the harness every ~12 h; stop or change the loss mix on the probe trend |
 | Dec 19-24 | **M4 ink head v1** on an interim SSL checkpoint (Paris 4, partial freeze, randomisation, histogram matching); baseline scored alongside |
