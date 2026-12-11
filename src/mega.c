@@ -11,6 +11,7 @@
                                            dice of p > 0.5 against the target on 4 fixed crops (seeded; same crops every run). With
                                            --infer it times inference instead (forward only, Mvox/s of input).
    mega pair ...                           a registered 9 um / 2.4 um training pair with teacher ink (src/pair.c)
+   mega infer CKPT ZARR OUTDIR [--box ...]  the teacher's ink over a whole array (OUTDIR/ink.u8.zst): the validation harness
    CKPT: a ink_3d_dino_guided checkpoint (its "ema_model" weights). */
 #include <math.h>
 #include <stdio.h>
@@ -161,6 +162,44 @@ static int cmd_box(int argc, char **argv)
     return 0;
 }
 
+/* the teacher's ink probability (x 255, u8, zstd) over a whole u8 array, or a box of it: for the validation harness */
+static int cmd_infer(int argc, char **argv)
+{
+    if (argc < 5) return fprintf(stderr, "usage: mega infer CKPT ZARR OUTDIR [--box Z Y X DZ DY DX] [--tile T] [--step F]\n"), 2;
+    nt_arr *a = nt_arr_open(argv[3]);
+    if (!a) return fprintf(stderr, "mega: %s: %s\n", argv[3], nt_data_error()), 1;
+    int64_t o[3] = {0, 0, 0}, n[3], T = 256;
+    double step = 0.5;
+    nt_arr_shape(a, n);
+    for (int i = 5; i < argc; i++) {
+        if (!strcmp(argv[i], "--box") && i + 6 < argc) for (int k = 0; k < 6; k++) (k < 3 ? o : n)[k % 3] = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--tile") && i + 1 < argc) T = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--step") && i + 1 < argc) step = atof(argv[++i]);
+        else return fprintf(stderr, "mega infer: unknown %s\n", argv[i]), 2;
+    }
+    const int64_t N = n[0] * n[1] * n[2];
+    float *y = malloc(sizeof *y * (size_t)N);
+    uint8_t *u = malloc((size_t)N);
+    const double t0 = now();
+    const int64_t nw = teacher_region(argv[2], a, o, n, T, step, y);
+    if (nw < 0) return 1;
+    const double ti = now() - t0;
+    for (int64_t i = 0; i < N; i++) {
+        const double p = 1 / (1 + exp(-(double)y[i]));
+        u[i] = (uint8_t)lround(255 * p);
+    }
+    if (wfile(argv[4], "ink.u8.zst", u, (size_t)N)) return 1;
+    char b[512];
+    const int m = snprintf(b, sizeof b, "{\"ckpt\": \"%s\", \"zarr\": \"%s\", \"origin\": [%lld, %lld, %lld], \"shape\": [%lld, %lld, %lld], \"tile\": %lld, \"step\": %g, \"windows\": %lld, \"s\": %.1f}\n",
+                           argv[2], argv[3], (long long)o[0], (long long)o[1], (long long)o[2], (long long)n[0], (long long)n[1], (long long)n[2], (long long)T,
+                           step, (long long)nw, ti);
+    if (wfile(argv[4], "infer.json", b, (size_t)m)) return 1;
+    printf("mega infer: %lld x %lld x %lld, %lld windows, %.1f s (%.2f Mvox/s of output)\n", (long long)n[0], (long long)n[1], (long long)n[2], (long long)nw,
+           ti, (double)N / 1e6 / ti);
+    free(y), free(u), nt_arr_close(a);
+    return 0;
+}
+
 /* a crop of the box: u8 CT normalised into x, the target / 255 into t (either may be null) */
 static int crop2(nt_arr *ct, nt_arr *tg, const int64_t o[3], int64_t S, float *x, float *t, uint8_t *u)
 {
@@ -281,6 +320,7 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "box")) return cmd_box(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "bench")) return cmd_bench(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "pair")) return cmd_pair(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "infer")) return cmd_infer(argc, argv);
     fprintf(stderr, "usage: mega cmp|box|bench|pair ... (see src/mega.c)\n");
     return 2;
 }

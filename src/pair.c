@@ -157,7 +157,7 @@ static void mbox(const xform *t, const double o[3], double s, int64_t pad, int64
 }
 
 /* writes DIR/NAME; a NAME ending .zst is zstd-compressed (level 19: pairs are written once and fetched by every instance) */
-static int wfile(const char *dir, const char *name, const void *b, size_t n)
+int wfile(const char *dir, const char *name, const void *b, size_t n)
 {
     char p[1024];
     snprintf(p, sizeof p, "%s/%s", dir, name);
