@@ -18,10 +18,12 @@ trace + JIT neural-net compiler (pinned as the `third_party/nwc` submodule).
 ## Reserved-region check
 
     echo "PHerc0139 20250728140407 15000 0 0 15256 256 256" | build/reserved -      # ok
-    build/reserved -r boxes.txt                                                     # the prize's rule only
+    build/reserved -l logs/boxes.tsv boxes.txt                                     # the prize's rule, every box logged
+    build/reserved -s boxes.txt                                                     # strict: no Grand-Prize scroll at all
 
 Boxes are `SCROLL SCAN Z0 Y0 X0 Z1 Y1 X1` in level-0 voxels of that scan (half-open); derived volumes give their source scan's
-coordinates. Default is mega's policy (no Grand-Prize scroll at all); exit 1 when any box is reserved.
+coordinates. Default is the prize's rule, mega's policy since 2026-12-11: a Grand-Prize volume's top third and every other scan of
+those scrolls are never read; their lower two-thirds may be (self-supervised training). Exit 1 when any box is reserved.
 
 ## License
 

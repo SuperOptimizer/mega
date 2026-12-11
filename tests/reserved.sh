@@ -1,5 +1,5 @@
 #!/bin/sh
-# the reserved-region checker against hand-made boxes: exit codes and verdicts under the rule (-r) and mega's policy
+# the reserved-region checker against hand-made boxes: exit codes and verdicts under the rule (-r) (the default) and strict (-s)
 R=build/reserved
 fail=0
 t() {   # t EXPECTED_EXIT FLAGS -- BOX
@@ -7,9 +7,11 @@ t() {   # t EXPECTED_EXIT FLAGS -- BOX
     echo "$*" | $R $fl - > /dev/null 2>&1; got=$?
     [ $got = $want ] || { echo "FAIL ($got, want $want): $fl $*"; fail=1; }
 }
-t 0 -r PHerc0125 20250821151825 0 0 0 13893 100 100          # just below the reserved third
+t 0 "" PHerc0125 20250821151825 0 0 0 13893 100 100          # default (the rule): just below the reserved third
+t 0 -r PHerc0125 20250821151825 0 0 0 13893 100 100
 t 1 -r PHerc0125 20250821151825 13800 0 0 13894 100 100      # one voxel into it
-t 1 "" PHerc0125 20250821151825 0 0 0 100 100 100            # policy: none of a Grand-Prize scroll
+t 1 -s PHerc0125 20250821151825 0 0 0 100 100 100            # strict: none of a Grand-Prize scroll
+t 1 "" PHerc0125 20250821151825 13800 0 0 13894 100 100      # default: one voxel into the third
 t 1 -r PHerc0125 20261202110721 0 0 0 10 10 10               # another scan of the region: whole
 t 1 -r PHerc1203 20260319130212 0 0 0 10 10 10
 t 1 -r PHerc0800 29990101000000 0 0 0 10 10 10               # an unknown scan of a Grand-Prize scroll

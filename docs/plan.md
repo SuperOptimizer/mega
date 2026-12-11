@@ -13,8 +13,10 @@ run, $0/TB hosts preferred). 32 desk cores for data and labels.
 
 **Stack:** nwc only (our mcc, SASS, mcuda; pinned submodule). nwc bugs and perf gaps go to their owners through the coordinator.
 
-**Reserved regions:** nothing from a Grand-Prize scroll is trained on (mega's policy, stricter than the rule). Every box any stage
-reads (SSL crops, pairs, pseudo-labels) is logged and checked with `build/reserved`; the logs ship with the release.
+**Reserved regions:** the prize's rule, applied by `build/reserved` (its default): a Grand-Prize volume's top z third, and every
+other scan of those 13 scrolls, is never read. The lower two-thirds may be used for self-supervised training (user, 2026-12-11).
+Every box any stage reads (SSL crops, pairs, pseudo-labels) is checked and logged per box (`build/reserved -l`); the logs ship with
+the release.
 
 ## 0. Validation harness first (every later step is judged here)
 
@@ -41,7 +43,7 @@ reads (SSL crops, pairs, pseudo-labels) is logged and checked with `build/reserv
   scroll with two scans: 0009B, 0139, 0343P, 0500P2, 0814, 0841, 0846A, 1451 (the 24 pair regions are being built now).
 - **Up-res pretext head:** predict the registered 2.4 um intensity (x4 grid) from the 9 um input on random 64^3 sub-windows
   (`mega pair` sub-windows; nt_slice_dyn picks the window with no recompile).
-- **Data:** every non-reserved 8-9 um scroll scan plus 2.4 um scans degraded to 9 um (synthetic views, the degradation model of
+- **Data:** every scroll's non-reserved regions, the Grand-Prize volumes' lower two-thirds included, plus 2.4 um scans degraded to 9 um (synthetic views, the degradation model of
   step 2); crops sampled by an occupancy mask, read as zarr chunk ranges, cached on the instance disk; boxes logged.
 - **Compute:** the big job. Both desk GPUs and 2-4 vast PRO 6000 Max-Q, data-parallel; target ~30k steps at an effective batch of 16
   global crops (192^3) in Dec 16-27, checkpoints every 30 min to verditelabs/mega-ckpt. Throughput work (add1b): last4/full at 192-256^3
@@ -72,7 +74,7 @@ reads (SSL crops, pairs, pseudo-labels) is logged and checked with `build/reserv
 
 Labels from other scrolls (2D segment labels splatted into a recto band, fragment-IR samples) enter as extra sources of step 2's
 multi-source loss, with a per-source sampler; nothing else changes. Teacher ink (ink_3d_dino_guided on 2.4 um scans, mapped to
-9 um: `mega pair`'s ink9 / ink2) is kept as a harness diagnostic and a possible source if the user allows distillation as supervision.
+9 um: `mega pair`'s ink9 / ink2) is kept as a harness diagnostic; from M5 it may seed pseudo-labels under the same guards (decision 6).
 
 ## Baseline (old arm A)
 
@@ -95,6 +97,16 @@ SSL line has to beat.
 | Jan 10 | buffer |
 
 ## Decisions (user, 2026-12-11)
+
+3. Self-supervised first; Paris 4 is the only ink supervision for now; the U-Net fine-tune is a baseline (plan above).
+4. SSL may read every scroll's non-reserved regions, including the Grand-Prize volumes' lower two-thirds; the reserved top third
+   (and the other scans of those scrolls) is never read. `build/reserved` defaults to this rule; `-s` keeps the old strict policy.
+5. Fragments 5 and 6 are validation only.
+6. Teacher ink (ink_3d_dino_guided on 2.4 um scans) is diagnostics only until M5, where it may seed pseudo-labels under the same
+   guards.
+7. vast spend cap: up to ~$5/h during M3 (SSL pretraining), $2.50/h otherwise (with ad5a).
+8. Use add1b's nt_slice_dyn (wf/megadv) for the up-res window and compressed checkpoints (wf/zfiles). The SSL step is defined with
+   add1b by Dec 14 so it can be profiled.
 
 1. The 8-9 um DINOVOL checkpoints on scrollprize HF may be used (arm B: dinovol_8um_ps192_102126).
 2. Nearly any model may be a teacher (hecate and ink_canonical_2um included). The reserved-region ban on our own training data stays

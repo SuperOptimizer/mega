@@ -1,10 +1,11 @@
 #!/bin/sh
 # bulkpairs.sh REGIONS.TSV OUT CKPT: builds every region of tools/regions.py's table into OUT/NAME with `mega pair` (one teacher pass a
-# region, 8 up-res sub-windows). Run from the mega checkout, inside gpurun -g mega. A background fetcher pulls the next regions' S3
+# region, 8 up-res sub-windows). Run from the mega checkout, outside gpurun: each region's build is its own `$GPURUN` call (default
+# gpurun -g mega -e 1800; through env, so gpurun skips its dry run, which would redo the CPU sampling), so other mega jobs on the GPU queue get in between regions; rerunning skips built regions. A background fetcher pulls the next regions' S3
 # chunks (tools/pairfetch.py) while the GPU works; every fixed box is checked against the reserved regions before it is built and
 # both boxes after; a region's moving chunks are deleted once it is built (the fixed ones are kept: small). Times go to OUT/bulk.log.
 set -u
-T=$1 O=$2 C=$3 PY=${PY:-/data/inksdk-venv-villa/bin/python}
+T=$1 O=$2 C=$3 PY=${PY:-/data/inksdk-venv-villa/bin/python} GPURUN=${GPURUN:-sh third_party/nwc/scripts/gpurun.sh -g mega -e 1800}
 mkdir -p "$O"
 (   # fetcher
     while IFS="$(printf '\t')" read -r n s td fu mu cz cy cx r; do
@@ -25,7 +26,7 @@ while IFS="$(printf '\t')" read -r n s td fu mu cz cy cx r; do
     while [ ! -f "$O/$n/src/fetched" ]; do sleep 5; kill -0 $F 2>/dev/null || [ -f "$O/$n/src/fetched" ] || break; done
     [ -f "$O/$n/src/fetched" ] || { echo "$n fetch failed" >> "$O/bulk.log"; continue; }
     t0=$(date +%s)
-    if build/mega pair "$td" "$O/$n/src/fixed.zarr" "$O/$n/src/moving.zarr" "$cz" "$cy" "$cx" "$r" "$O/$n" --teacher "$C" > "$O/$n/pair.log" 2>&1 \
+    if $GPURUN env build/mega pair "$td" "$O/$n/src/fixed.zarr" "$O/$n/src/moving.zarr" "$cz" "$cy" "$cx" "$r" "$O/$n" --teacher "$C" > "$O/$n/pair.log" 2>&1 \
         && build/reserved "$O/$n/boxes.txt" >> "$O/$n/pair.log" 2>&1; then
         rm -r "$O/$n/src/moving.zarr"
         echo "$n built $(( $(date +%s) - t0 )) s: $(tail -2 "$O/$n/pair.log" | head -1)" >> "$O/bulk.log"

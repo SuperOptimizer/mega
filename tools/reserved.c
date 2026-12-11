@@ -1,16 +1,19 @@
 /* reserved: checks training boxes against the 3D Ink Detection Prize's reserved regions (data/reserved.tsv).
 
-   usage: reserved [-t TABLE] [-r] [BOXES|-]
+   usage: reserved [-t TABLE] [-r|-s] [-l LOG] [BOXES|-]
      BOXES: one box a line, "SCROLL SCAN Z0 Y0 X0 Z1 Y1 X1" (whitespace separated; level-0 voxels of that scan, half-open;
             '#' starts a comment). A box of a derived volume (a prediction, a downsampled or registered copy) is given in its
             source scan's coordinates.
      -t: the table (default data/reserved.tsv)
-     -r: the prize's rule only (a Grand-Prize volume's top third; every other scan of those scrolls whole). Default: mega's
-         policy, stricter: no box anywhere in one of the 13 Grand-Prize scrolls.
+     -r: the prize's rule (the default, mega's policy since 2026-12-11, user): a Grand-Prize volume's top third is reserved, and
+         every other scan of those scrolls whole; the lower two-thirds of the 13 Grand-Prize volumes may be read (SSL).
+     -s: strict: no box anywhere in one of the 13 Grand-Prize scrolls (the policy before 2026-12-11).
+     -l: append every box checked, with its verdict and the time, to LOG (the per-box record that ships with the release).
    Prints each box with ok or RESERVED and the reason; exit 0 when none is reserved, 1 when one is, 2 on bad input. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 typedef struct {
     char scroll[32], scan[32];
@@ -54,7 +57,7 @@ static const char *check(const char *scroll, const char *scan, long long z0, lon
         if (!rows[i].z0) return snprintf(why, n, "another scan of Grand-Prize scroll %s (reserved whole)", scroll), why;
         if (z1 > rows[i].z0)
             return snprintf(why, n, "z [%lld, %lld) meets the reserved top third z >= %lld of %s %s", z0, z1, rows[i].z0, scroll, scan), why;
-        if (!rule) return snprintf(why, n, "Grand-Prize scroll %s (mega policy: none of it; -r for the rule alone)", scroll), why;
+        if (!rule) return snprintf(why, n, "Grand-Prize scroll %s (strict, -s: none of it)", scroll), why;
         return nullptr;
     }
     if (gp) return snprintf(why, n, "scan %s of Grand-Prize scroll %s is not in the table: treated as reserved", scan, scroll), why;
@@ -64,17 +67,24 @@ static const char *check(const char *scroll, const char *scan, long long z0, lon
 int main(int argc, char **argv)
 {
     const char *table = "data/reserved.tsv", *in = "-";
-    int rule = 0;
+    int rule = 1;
+    const char *logp = nullptr;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-t") && i + 1 < argc) table = argv[++i];
         else if (!strcmp(argv[i], "-r")) rule = 1;
-        else if (argv[i][0] == '-' && argv[i][1]) return fprintf(stderr, "usage: reserved [-t TABLE] [-r] [BOXES|-]\n"), 2;
+        else if (!strcmp(argv[i], "-s")) rule = 0;
+        else if (!strcmp(argv[i], "-l") && i + 1 < argc) logp = argv[++i];
+        else if (argv[i][0] == '-' && argv[i][1]) return fprintf(stderr, "usage: reserved [-t TABLE] [-r|-s] [-l LOG] [BOXES|-]\n"), 2;
         else in = argv[i];
     }
     if (load(table)) return 2;
     FILE *f = strcmp(in, "-") ? fopen(in, "r") : stdin;
     if (!f) return fprintf(stderr, "reserved: cannot open %s\n", in), 2;
-    char ln[1024], why[256];
+    FILE *lg = logp ? fopen(logp, "a") : nullptr;
+    if (logp && !lg) return fprintf(stderr, "reserved: cannot open %s\n", logp), 2;
+    char ln[1024], why[256], ts[32];
+    const time_t now = time(nullptr);
+    strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%SZ", gmtime(&now));
     int bad = 0, nbox = 0, lno = 0;
     while (fgets(ln, sizeof ln, f)) {
         lno++;
@@ -92,9 +102,13 @@ int main(int argc, char **argv)
         const char *r = check(scroll, scan, b[0], b[3], rule, why, sizeof why);
         printf("%s %s %lld %lld %lld %lld %lld %lld: %s%s%s\n", scroll, scan, b[0], b[1], b[2], b[3], b[4], b[5], r ? "RESERVED (" : "ok",
                r ? r : "", r ? ")" : "");
+        if (lg)
+            fprintf(lg, "%s\t%s\t%s\t%lld %lld %lld %lld %lld %lld\t%s\t%s\n", ts, scroll, scan, b[0], b[1], b[2], b[3], b[4], b[5],
+                    r ? "RESERVED" : "ok", rule ? "rule" : "strict");
         bad += !!r;
     }
     if (f != stdin) fclose(f);
-    fprintf(stderr, "reserved: %d box%s, %d reserved (%s)\n", nbox, nbox == 1 ? "" : "es", bad, rule ? "the prize's rule" : "mega's policy");
+    if (lg) fclose(lg);
+    fprintf(stderr, "reserved: %d box%s, %d reserved (%s)\n", nbox, nbox == 1 ? "" : "es", bad, rule ? "the prize's rule" : "strict");
     return bad ? 1 : 0;
 }
