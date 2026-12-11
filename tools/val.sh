@@ -1,0 +1,23 @@
+#!/bin/sh
+# val.sh CKPT NAME [ITEMS]: mega's validation harness (M0) for a dino_guided-format checkpoint, from the mega checkout on forlindesk2:
+# `mega infer` over each item (one gpurun -g mega call each, in a 60G systemd scope), then tools/fragscore.py (thin slab, k 0..4).
+# ITEMS (default "frag5 frag6 p4h"): frag5 / frag6 = fragments 5-6 (DLS 7.91 um -> 9.362 um, /data/mega/frag/fragN);
+# p4h = the Paris 4 held-out band's boxes (ESRF 2.4 um -> 9.362 um by M1, /data/mega/p4h/bK), pooled.
+# Predictions go to <item>/pred-NAME; the table to /data/mega/val/NAME.txt.
+set -u
+C=$1 N=$2 ITEMS=${3:-frag5 frag6 p4h} D=/data/mega PY=${PY:-/data/inksdk-venv-villa/bin/python}
+G="sh third_party/nwc/scripts/gpurun.sh -g mega -e 2400"
+mkdir -p $D/val
+run() {   # run ITEMDIR
+    [ -s "$1/pred-$N/ink.u8.zst" ] && return 0
+    mkdir -p "$1/pred-$N"
+    $G systemd-run --user --scope -q -p MemoryMax=60G build/mega infer "$C" "$1/vol9.zarr" "$1/pred-$N" 2>&1 | grep "^mega"
+}
+for it in $ITEMS; do
+    case $it in
+    frag5|frag6) run $D/frag/$it; set -- $D/frag/$it $D/frag/$it/pred-$N ;;
+    p4h) set --; for b in $D/p4h/b*/; do run ${b%/}; set -- "$@" ${b%/} ${b%/}/pred-$N; done ;;
+    esac
+    echo "== $it ($N)" | tee -a $D/val/$N.txt
+    systemd-run --user --scope -q -p MemoryMax=40G nice $PY tools/fragscore.py "$@" | tee -a $D/val/$N.txt
+done

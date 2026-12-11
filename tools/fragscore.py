@@ -1,4 +1,5 @@
-"""fragscore.py FRAGDIR PREDDIR [--k K,...] [--png OUT.png]: scores a 3D ink prediction (PREDDIR/ink.u8.zst over FRAGDIR/vol9.zarr,
+"""fragscore.py FRAGDIR PREDDIR [FRAGDIR PREDDIR ...] [--k K,...] [--png OUT.png] (several pairs are scored as one pooled set, e.g.
+the Paris 4 band's boxes): scores a 3D ink prediction (PREDDIR/ink.u8.zst over FRAGDIR/vol9.zarr,
 from `mega infer`) against the fragment's IR ink on its surface (FRAGDIR/surf.npz, tools/fragprep.py). For each surface point the
 prediction is sampled (trilinear) along the normal at offsets -k..+k voxels (step 0.5) and the maximum kept: a thin slab around the
 surface (the normal's sign is not trusted, so the slab is symmetric). Prints AUC, the best F1 and F1 at p 0.5, per k; the PNG
@@ -7,18 +8,24 @@ import json, subprocess, sys
 import numpy as np
 from scipy.ndimage import map_coordinates
 
-fd, pd = sys.argv[1], sys.argv[2]
 ks = [0, 1, 2, 3, 4]
 png = None
-for i, a in enumerate(sys.argv):
-    if a == "--k": ks = [float(v) for v in sys.argv[i + 1].split(",")]
-    if a == "--png": png = sys.argv[i + 1]
-S = np.load(fd + "/surf.npz")
-pos, nrm, ink, ij, shp = S["pos"], S["nrm"], S["ink"].astype(bool), S["ij"], S["shape"]
-j = json.load(open(pd + "/infer.json"))
-pos = pos - np.array(j["origin"], np.float32)
-pr = np.frombuffer(subprocess.run(["zstd", "-dqc", pd + "/ink.u8.zst"], capture_output=True, check=True).stdout, np.uint8).reshape(j["shape"])
-inside = np.all((pos >= 0) & (pos <= np.array(j["shape"]) - 1), 1)
+args, i = [], 1
+while i < len(sys.argv):
+    if sys.argv[i] == "--k": ks = [float(v) for v in sys.argv[i + 1].split(",")]; i += 2
+    elif sys.argv[i] == "--png": png = sys.argv[i + 1]; i += 2
+    else: args.append(sys.argv[i]); i += 1
+sets = []
+for fd, pd in zip(args[0::2], args[1::2]):
+    S = np.load(fd + "/surf.npz")
+    j = json.load(open(pd + "/infer.json"))
+    pos = S["pos"] - np.array(j["origin"], np.float32)
+    pr = np.frombuffer(subprocess.run(["zstd", "-dqc", pd + "/ink.u8.zst"], capture_output=True, check=True).stdout, np.uint8).reshape(j["shape"])
+    inside = np.all((pos >= 0) & (pos <= np.array(j["shape"]) - 1), 1)
+    sets.append((pos, S["nrm"], S["ink"].astype(bool), inside, pr, S["ij"], S["shape"]))
+fd = " + ".join(args[0::2])
+ink = np.concatenate([s_[2] for s_ in sets]); inside = np.concatenate([s_[3] for s_ in sets])
+pos = np.concatenate([s_[0] for s_ in sets])
 
 def auc(s, y):
     o = np.argsort(s, kind="stable"); r = np.empty(len(s)); r[o] = np.arange(1, len(s) + 1)
@@ -29,10 +36,13 @@ def f1(pred, y):
 print(f"{fd}: {inside.sum()} of {len(pos)} surface points inside the prediction, ink {ink[inside].mean():.4f}")
 first = None
 for k in ks:
-    best = np.zeros(len(pos), np.float32)
-    for t in np.arange(-k, k + 0.25, 0.5):
-        q = (pos + t * nrm).T
-        best = np.maximum(best, map_coordinates(pr, q, order=1, mode="nearest").astype(np.float32) / 255)
+    parts = []
+    for p_, n_, _, _, pr_, _, _ in sets:
+        b_ = np.zeros(len(p_), np.float32)
+        for t in np.arange(-k, k + 0.25, 0.5):
+            b_ = np.maximum(b_, map_coordinates(pr_, (p_ + t * n_).T, order=1, mode="nearest").astype(np.float32) / 255)
+        parts.append(b_)
+    best = np.concatenate(parts)
     s, y = best[inside], ink[inside]
     ths = np.linspace(0.02, 0.98, 49)
     f1s = [f1(s > t, y) for t in ths]
@@ -41,6 +51,7 @@ for k in ks:
     if first is None: first = best
 if png:
     from PIL import Image
+    _, _, _, _, _, ij, shp = sets[0]; first = first[:len(sets[0][0])]; ink = sets[0][2]
     a = np.zeros(tuple(shp), np.uint8); b = np.zeros(tuple(shp), np.uint8)
     a[ij[:, 0], ij[:, 1]] = (first * 255).astype(np.uint8); b[ij[:, 0], ij[:, 1]] = ink * 255
     Image.fromarray(np.concatenate([a, b], 1)).save(png)
