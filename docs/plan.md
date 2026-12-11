@@ -70,6 +70,9 @@ the release.
     through HF) fits 1.9M in ~8 days.
   - **Cap:** M3 at ~$550 of the $1,000 (the ink head, self-training and reserve keep ~$450). Pick the box by measured samples/$ once
     full-DP runs; stop on the probe trend.
+  - **Precision (a7da, on vast 5090s):** fp8 / mx4 lines for the full SSL step (accept: 500-step loss block means within bf16's band,
+    no collapse, >= 5% saving) and for ink inference (float-map r >= 0.999, max |dp| <= 0.05, fragment-5 scores unchanged via
+    tools/fragscore.py); accepted lines re-size the cost above.
   - **Emergency fallback only:** the last-6 recipe (968 ms/step/5090, 89% DP at x4: ~13.2k samples/h on a 4x5090, 1.9M for ~$215).
 - **Judged by:** a frozen-encoder light-decoder probe trained on Paris 4 for a fixed budget, scored on harness items 1-3, every
   checkpoint (about twice a day).
