@@ -1,99 +1,97 @@
 # mega plan: 3D Ink Detection Prize
 
-**Deadline: 2027-01-10 23:59 PT.** It is now 2026-12-11, so we have 30 days. The submission form, the open release (code, weights,
-training-data coordinates, under CC BY-NC) and the write-up are all due by then.
+**Deadline: 2027-01-10 23:59 PT.** It is now 2026-12-11: 30 days. The submission, the open release (code, weights, training-data
+coordinates; code MIT, weights and data CC BY-NC) and the write-up are all due by then.
 
-**Hardware:** forlindesk2 gpu1, a 16 GB RTX 5060 Ti dedicated to mega. No pods unless the user says so.
+**Direction (user, 2026-12-11): self-supervised first.** Paris 4 is the only ink supervision for now; the model has to generalise to
+other scrolls mostly through self-supervised learning. Labels from other scrolls arrive later and must plug in without a redesign.
+The upstream U-Net fine-tune (old arm A) is a baseline only.
 
-**Stack:**
-- nwc only: our mcc, our SASS and mcuda. nwc is pinned as a submodule.
-- Bugs and perf gaps in nwc go to their owners through the coordinator.
+**Hardware:** forlindesk2 gpu1 now; gpu0 joins mega once gates run on vast (ad5a); vast RTX PRO 6000 Max-Q bids for the SSL run
+(interruptible, checkpoints and resume through verditelabs/mega-ckpt; data fetched on the instance from S3 / private HF, ~35-48 GB a
+run, $0/TB hosts preferred). 32 desk cores for data and labels.
 
-## Target
+**Stack:** nwc only (our mcc, SASS, mcuda; pinned submodule). nwc bugs and perf gaps go to their owners through the coordinator.
 
-**Model input and output:** a 256^3 crop of a ~9 um scan in. Out: 3D ink at 9 um, plus optionally 2.4 um ink and super-resolved CT.
+**Reserved regions:** nothing from a Grand-Prize scroll is trained on (mega's policy, stricter than the rule). Every box any stage
+reads (SSL crops, pairs, pseudo-labels) is logged and checked with `build/reserved`; the logs ship with the release.
 
-**Whole volumes:** run with overlapping crops and Gaussian blending.
+## 0. Validation harness first (every later step is judged here)
 
-**Sheet-local ink:** a surface/sheet head is trained alongside ink, and an ink loss that is weighted toward the sheet keeps the ink on one sheet.
+1. **Fragments 5 and 6** (IR ink photographs, aligned to their surfaces): CT resampled to 9 um with the same degradation as a 9 um
+   scroll scan; the IR mask mapped to the recto surface; the 3D prediction scored in a thin recto slab (F1, AUC, at a slab
+   thickness chosen on fragment 5 and frozen). The one ground truth off Paris 4.
+2. **Paris 4 held-out regions:** spatially separate blocks (whole segments, a guard band from training crops), scored the same way.
+3. **Label-free proxies on every scroll** (no reserved regions):
+   - random-head ensemble agreement: several light heads with different seeds on the frozen encoder; disagreement where they
+     extrapolate;
+   - text-structure statistics: ink mass within +-2 voxels of a sheet (sheet-local thin layers), connected-component sizes in the
+     letter range (~0.5-4 mm), periodicity of line spacing along the sheet;
+   - agreement with the 2.4 um teacher on the real 9 / 2.4 um pairs (a diagnostic, not a target).
+4. `mega val CKPT`: all of the above in one fixed run (fixed boxes, seeds, slab), one table, timed. Also the throughput lines of
+   `mega bench` (training Mvox/s, steps/h, full-volume inference Mvox/s).
 
-## Arms (judged on held-out, non-reserved text regions)
+## 1. SSL core: continued DINOVOL pretraining on all scrolls
 
-**A. Upstream 3D ink model, fine-tuned at 9 um.** This is the fastest baseline.
-- Candidates:
-  - Our ink96-im1 (a 9.6 um 3D U-Net), if its lineage audit is clean.
-  - Otherwise the ink3d ResEnc architecture trained at 9 um from labels distilled from ink_3d_dino_guided.
-- ink_3d_dino_guided itself is a 2.4 um model. It is the 2.4 um teacher, not a 9 um starting point.
+- **Start:** dinovol_8um_ps192_102126 (v3, 165M, patch 8, conv stem). Keep its DINO + iBOT losses (EMA teacher, multi-crop).
+- **Add a dense masked-reconstruction term** (a light decoder reconstructing masked voxels; OpenMind 2025: reconstruction pretraining
+  transfers best to segmentation).
+- **Cross-scan / cross-resolution views:** the same physical region at 9 um and at 2.4 um (and other scans of the same scroll),
+  through the published transforms, as positive views (DINO across the pair; token-level iBOT on aligned tokens). Free on every
+  scroll with two scans: 0009B, 0139, 0343P, 0500P2, 0814, 0841, 0846A, 1451 (the 24 pair regions are being built now).
+- **Up-res pretext head:** predict the registered 2.4 um intensity (x4 grid) from the 9 um input on random 64^3 sub-windows
+  (`mega pair` sub-windows; nt_slice_dyn picks the window with no recompile).
+- **Data:** every non-reserved 8-9 um scroll scan plus 2.4 um scans degraded to 9 um (synthetic views, the degradation model of
+  step 2); crops sampled by an occupancy mask, read as zarr chunk ranges, cached on the instance disk; boxes logged.
+- **Compute:** the big job. Both desk GPUs and 2-4 vast PRO 6000 Max-Q, data-parallel; target ~30k steps at an effective batch of 16
+  global crops (192^3) in Dec 16-27, checkpoints every 30 min to verditelabs/mega-ckpt. Throughput work (add1b): last4/full at 192-256^3
+  in 16 GB (bf16 activations, stem recompute), attention at 32k tokens.
+- **Judged by:** a frozen-encoder light-decoder probe trained on Paris 4 for a fixed budget, scored on harness items 1-3, every
+  checkpoint (about twice a day).
 
-**B. DINOVOL encoder with a high-resolution U-Net decoder and up-resolution heads.**
-- Encoder: dinovol_8um_ps192 (480 wide, conv stem, patch 8); allowed (decisions below).
-- Decoder: nnU-Net style over the stem's stride 1/2/4/8 skips plus the tokens, back to stride 1 (9 um).
-- Heads at 9 um: ink and sheet surface (surface_m7 as teacher; ATLAS-15k outside reserved regions).
-- Up-resolution branch: x4 to ~2.4 um on random 64^3 sub-windows of the 9 um features (256^3 at 2.4 um). It has two heads:
-  1. Super-resolved CT intensity. Self-supervised, from the registered 2.4 um scans, and 1.1 um as an extra.
-  2. Ink at 2.4 um, distilled from ink_3d_dino_guided (and gambiarra) run on the 2.4 um scans.
-- Fit on 16 GB:
-  - bf16, nwc recompute.
-  - The encoder is partly frozen at first (the first ~6 of 10 blocks); adapters if memory needs them.
-  - B1-2 at 256^3.
+## 2. Ink head on the SSL encoder (Paris 4)
 
-## Labels (the pipeline comes early: labels likely matter more than the architecture)
+- Light decoder (nnU-Net style over the stem's stride 1/2/4/8 skips and the tokens) plus a sheet head. Early stages frozen, the
+  upper blocks at a low LR (OpenMind: fully frozen loses 12-42 Dice).
+- **Paris 4 is 2.4 um only:** its training inputs are 2.4 um CT degraded to 9 um by a fitted physics model, so the 9 um domain is
+  bridged by the model, and fragments 5-6 check it. The model is fitted on the real pairs: PSF (blur of block-averaged 2.4 um vs 9 um),
+  noise PSD, ring artefacts, intensity response.
+- **Robustness:** RandConv and intensity randomisation; test-time histogram matching to a fixed reference, applied identically to
+  every scroll.
+- **Multi-source by design (step 4):** a loss summed over sources, each with its own weight and sampler; Paris 4 is source 0.
 
-**1. 2D ink on known segments, projected into 3D.**
-- Sources: the human 2D labels plus allowed 2D teachers (ink_9um, reader-v3/v4) on published segments of non-reserved scrolls:
-  Paris4, 0139, 1667, 0009B, 0500P2, 0814, 0841, MAN5.
-- Splat along the segment normal into a recto band. ultra's `label` already does this; its band was +1..+3 voxels for 0343P.
+## 3. Self-training on unlabeled scrolls (2-3 rounds)
 
-**2. Fragment-IR 3D labels:** ultra samples of 0343P and 0500P2, and the DLS Paris2 fragment.
+- EMA teacher; MIC-style masked consistency (the student sees masked crops, matches the teacher on full crops).
+- Pseudo-labels gated to the sheet (sheet head), class-normalised per scroll, with ink-fraction bounds per scroll.
+- A frozen Paris 4 anchor (the supervised loss stays in every round) and stop rules: a round is kept only if fragments 5-6 and the
+  Paris 4 holdout do not drop and the proxies improve.
+- Nothing from reserved regions; every round's weights released.
 
-**3. 2.4 um teacher ink:** ink_3d_dino_guided run on every non-reserved 2.4 um scan, then mapped onto the 9 um grid with the published
-transforms, certified boxes only. This gives dense 3D targets at 9 um and the 2.4 um ink head's targets.
+## 4. Later labels
 
-**4. Pairs for super-resolved CT:**
-- Real pairs: 9 um with registered 2.4 um in 8 scrolls: 0009B, 0139, 0343P, 0500P2, 0814, 0841, 0846A, 1451.
-- Synthetic pairs: 2.4 um downsampled to 8-9 um with the PSF and noise measured on real 9 um scans. Used for the 2.4-only scrolls.
-- Mix real and synthetic pairs; validation tracks real pairs separately.
+Labels from other scrolls (2D segment labels splatted into a recto band, fragment-IR samples) enter as extra sources of step 2's
+multi-source loss, with a per-source sampler; nothing else changes. Teacher ink (ink_3d_dino_guided on 2.4 um scans, mapped to
+9 um: `mega pair`'s ink9 / ink2) is kept as a harness diagnostic and a possible source if the user allows distillation as supervision.
 
-**5. Reserved-region guard:** every training box and every derived volume is checked by `build/reserved`. That covers its source
-scan's coordinates, under mega's policy: no Grand-Prize scroll at all.
+## Baseline (old arm A)
 
-## Validation (no reserved data)
+ink_3d_dino_guided (ported, matched) and a fine-tune of it at 9 um on Paris 4 degraded inputs, scored on the harness: the bar the
+SSL line has to beat.
 
-**Held-out regions with text:**
-- PHerc0139 w039 and a Paris4 region: ink96-im1's holdouts, F1 0.45 and 0.68.
-- One segment each of 1667 and 0814, held out.
+## Milestones
 
-**Metrics:**
-- F1 and AUC against 2D labels after rendering the 3D prediction on the segment (thin slab around the recto).
-- Sheet-locality: the share of ink mass within +-2 voxels of the labelled sheet.
-- Agreement with the 2.4 um teacher on real pairs.
-
-**Legibility:** visual checks of renders, the final judge.
-
-**Development runs on reserved regions:** allowed by the rules for inspection only. Never fed back into training.
-
-## Benchmark (perf is judged end to end)
-
-`mega bench` is a fixed, reproducible run on gpu1 via nwc's gpurun, with a fixed commit, NWC_TUNE=cached and a fixed seed and data
-manifest. It reports:
-- Training throughput in Mvox/s (input voxels) and steps/hour, at the arm's crop, batch and precision.
-- Validation metrics at fixed steps (for example 500, 1000, 2000) on the held-out regions, and the time to reach a target F1.
-- Full-volume inference throughput in Mvox/s (256^3 crops, 50% overlap, blending), and the wall time for one Grand-Prize-sized volume.
-
-Batch, crop size, LR schedule and precision are perf choices too, judged by time to target quality. add1b and a950 tune against this
-benchmark.
-
-## Schedule
-
-| dates | work |
+| dates | milestone |
 |---|---|
-| Dec 11-12 | repo, inventory, reserved checker (done) |
-| Dec 12-16 | baseline: port ink_3d_dino_guided into nwc, CPU-match PyTorch, run on gpu1 over a Paris4 box, compare with the published v3-78k-fullsup prediction; ink96-im1 lineage audit; `mega bench` skeleton |
-| Dec 13-18 | label pipeline: segment splats, fragment-IR samples, teacher ink on 2.4 um scans mapped to 9 um; PSF and noise measured on real 9 um |
-| Dec 15-22 | arm A fine-tune at 9 um; arm B encoder + decoder (add1b's port and timing), 9 um heads |
-| Dec 20-28 | arm B up-res heads (SR CT, 2.4 um ink), real + synthetic pairs; pick the arm on held-out regions |
-| Dec 28-Jan 4 | final training run(s); full-volume inference on the Grand-Prize volumes for inspection; slab thickness choice |
-| Jan 4-9 | release: weights, code, inference script (whole volume / z-ROI), training box list (checked), write-up; submit |
+| Dec 11-12 | done: repo, inventory, reserved checker, dino_guided port (CPU match, Paris 4 box r 0.95), `mega bench`, `mega pair`; 24 pair regions building |
+| Dec 12-14 | **M0 harness:** fragments 5-6 fetched, resampled, IR masks on the recto; Paris 4 holdout split; proxies; `mega val` on the baseline and on a frozen-DINOVOL probe |
+| Dec 13-15 | **M1 degradation model** fitted on the 24 pair regions (PSF, noise PSD, rings); synthetic 9 um Paris 4; validated: synthetic vs real 9 um statistics on the pairs |
+| Dec 14-16 | **M2 SSL trainer** in nwc: DINO + iBOT + masked reconstruction + cross-resolution views + up-res head; data-parallel, resume from NWC_CKPT_DIR / TRAIN_RESUME_URL; box logging; smoke run on gpu1, then 1 vast instance |
+| Dec 16-27 | **M3 SSL pretraining** (desk GPUs + vast); probe on the harness every ~12 h; stop or change the loss mix on the probe trend |
+| Dec 19-24 | **M4 ink head v1** on an interim SSL checkpoint (Paris 4, partial freeze, randomisation, histogram matching); baseline scored alongside |
+| Dec 27-Jan 3 | **M5 self-training**, rounds 1-3 (~2 days each), stop rules on the harness |
+| Jan 3-6 | **M6 final model:** pick on the harness; whole-volume inference on Grand-Prize volumes for inspection only; inference throughput |
+| Jan 6-9 | **M7 release:** weights of every stage, code, inference script, box logs (checked), write-up; submit by Jan 9 |
 | Jan 10 | buffer |
 
 ## Decisions (user, 2026-12-11)
