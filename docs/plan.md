@@ -34,7 +34,9 @@ the release.
    - text-structure statistics: ink mass within +-2 voxels of a sheet (sheet-local thin layers), connected-component sizes in the
      letter range (~0.5-4 mm), periodicity of line spacing along the sheet;
    - agreement with the 2.4 um teacher on the real 9 / 2.4 um pairs (a diagnostic, not a target).
-4. `mega val CKPT`: all of the above in one fixed run (fixed boxes, seeds, slab), one table, timed. Also the throughput lines of
+4. **Official ink9um validation masks** (0139 w016, 0814 46527, 1667 w029; validation only, inventory section 7) join as a fourth
+   item once fetched.
+5. `tools/val.sh CKPT NAME`: all of the above in one fixed run (fixed boxes, seeds, slab), one table, timed. Also the throughput lines of
    `mega bench` (training Mvox/s, steps/h, full-volume inference Mvox/s).
 
 ## 1. SSL core: continued DINOVOL pretraining on all scrolls

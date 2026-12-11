@@ -204,3 +204,22 @@ Teacher provenance is not pursued further; the notes above stay for the write-up
     transforms/. Validation only.
 - **PHerc0139, 1667, 0814, 0009B, 0500P2:** published segments with 2D labels, plus our ink96-im1 renders (forrest/ink3d/.../renders).
 - **Holdout used by ink96-im1:** PHerc0139 w039 and a Paris4 region (F1 0.45 and 0.68). We keep them as mega's validation regions.
+
+## 7. Public ink-label sources for M4 and later (coordinator's survey, 2026-12-11; each to verify before use)
+
+Use: per-source supervision with per-source weights and samplers (plan step 4); fragments 5-6 and the official ink9um validation
+masks are validation only. Warnings (scrollprize): pseudo-labels drift off the surface and across layers, recto lines are offset in
+places, ink9um seam regions were masked in an earlier upload (re-uploaded 2026-08-18).
+
+| # | source | what | status |
+|---|---|---|---|
+| 1 | HF bucket scrollprize/datasets `ink/` (README scrollprize.org/data/datasets/ink-labels-README.md) | binary ink masks on surface volumes, folders phercparis4, 0009b, 0139, 0500p2, 1667, 814, 841, man5 (manual), unused; ~804 GB, 2.38M files; hand strokes refined by pseudo-labelling; likely the labels behind ink_3d_dino_guided | README read; the bucket's file listing not yet reached (the HF dataset scrollprize/ink-labels is 401 anonymous, 404 with our token) |
+| 2 | Paris 4 human 3D labels | gambiarra scribbles (paris4_ink_scribbles.vc3d.json, 2,929 ink / 6,698 no-ink at 4.8 um); dl.ash2txt other/dev/volumetric_ink (4 Paris 4 segments, inklabels + 2D/3D vol labels); community-uploads/bruniss/labels/ink/s1/masked_labels (12,982 3D tiles, voxel size unverified) | to verify |
+| 3 | cross-scroll eval (validation only) | official ink9um validation masks 0139 w016, 0814 46527, 1667 w029 (Nieuwlaar/ink9um-dense-native, scrollprize/ink_9um); bruniss train_ink_eval (100 tiles, 2 um) | to add to the harness |
+| 4 | 0139 at 9.36 um native (113 keV) | manual native label sets; dense pseudo-labels (biased to the 78 keV teacher) | to verify |
+| 5 | hard cases | bruniss crackle-annotated (49); ink_train_patches (auto-grown, 1667 / 172) | to verify |
+| 6 | sheet prior (not ink) | Scroll1 volumetric-instance-labels (harmonized) | for the sheet head |
+
+Never for training: our ink96 prediction volumes on dl.ash2txt of reserved scrolls (0358, 0800, 0813, 0826, 1203, 1447, 1545), and any
+higher-resolution scan of a Grand-Prize scroll or data derived from it (the rule's text), beyond the SSL regions `build/reserved`
+allows. Paris 4's current labels (/vesuvius/ultra/labels/ink-segments/PHercParis4, 8 segments with meshes on the 2.4 um scan) are in use.
