@@ -22,12 +22,13 @@ $(B)/mega: src/mega.c $(SRC) $(NWCLIB) Makefile
 	@mkdir -p $(B)
 	$(MCC) $(CFLAGS) -o $@ src/mega.c $(SRC) $(NWCLIB) $(LIBS)
 
-# nwc's library (its own Makefile, the same mcc); rebuilt when the submodule moves
-$(NWCLIB): $(NWC)/.git
+# nwc's library: its own Makefile (the same mcc) decides what is stale, every build
+$(NWCLIB): FORCE
 	$(MAKE) -C $(NWC) MCC=$(MCC) build/libnwc.a
+FORCE:
 
 test: $(B)/reserved
 	sh tests/reserved.sh
 
 -include $(B)/*.d
-.PHONY: all test
+.PHONY: all test FORCE
