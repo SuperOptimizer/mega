@@ -1,0 +1,31 @@
+/* The vesuvius ResEnc U-Net (villa NetworkFromConfig / nnU-Net ResidualEncoderUNet, 3D): a conv3 + IN + LeakyReLU stem,
+   BasicBlockD stages, a decoder of ConvTranspose3d + concat + conv3 + IN + LeakyReLU, 1^3 heads. Parameters carry the PyTorch
+   state-dict names (shared_encoder.*, shared_decoder.*, task_heads.<name>.*), so nt_load_pt(ckpt, "ema_model", nullptr) fills them. */
+#ifndef MEGA_RESENC_H
+#define MEGA_RESENC_H
+#include <stdint.h>
+#include "nt.h"
+
+enum { RESENC_MAXS = 8, RESENC_MAXH = 4 };
+typedef struct {
+    int ns;                         /* stages */
+    int feat[RESENC_MAXS], blocks[RESENC_MAXS], stride[RESENC_MAXS];
+    int dconv;                      /* convs per decoder stage */
+    int nheads;
+    const char *head[RESENC_MAXH];  /* task_heads.<head> */
+    int hout[RESENC_MAXH];
+} resenc_cfg;
+
+/* ink_3d_dino_guided (scrollprize HF, ckpt_78k_fullsup.pth): autoconfigured for 256^3, 141.9M parameters, one ink head */
+extern const resenc_cfg RESENC_DINO_GUIDED;
+
+/* x [N][1][D][H][W] (D, H, W multiples of the total stride, 64 here; at least 128 so the bottleneck has more than one voxel);
+   heads[h]: [N][hout][D][H][W] logits. Returns the last decoder features [N][feat0][D][H][W]. */
+nt resenc_forward(const resenc_cfg *, nt x, nt *heads);
+int resenc_params(nt *p, const char **names);   /* the parameters made so far (null: the count) */
+int64_t resenc_count(void);                     /* their elements */
+
+/* villa's percentile_minmax (vc_reader Normalize('percentile', lower, upper)): clipped to the crop's own numpy-linear lower / upper
+   percentiles, scaled to [0, 1]; a span under 1e-6 gives zeros */
+void resenc_norm_pct(const uint8_t *src, int64_t n, float *dst, double lower, double upper);
+#endif
