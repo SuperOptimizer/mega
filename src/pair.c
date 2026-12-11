@@ -1,19 +1,21 @@
-/* Registered pairs: a ~9 um crop of the fixed scan, and from the registered high-resolution (moving) scan its CT and the teacher's
-   ink resampled onto the fixed grid (published ufsm-reg transforms, forrest/volcomp/SCROLL/transforms/MOVING_to_FIXED).
+/* Registered pairs: a ~9 um region of the fixed scan, and from the registered high-resolution (moving) scan the teacher's ink over the
+   whole region (one teacher pass, shared by every crop of it) and the CT and ink on a fine grid over K sub-windows (published ufsm-reg
+   transforms, forrest/volcomp/SCROLL/transforms/MOVING_to_FIXED).
 
-   mega pair TDIR FIXED_ZARR MOVING_ZARR CZ CY CX S OUTDIR [--teacher CKPT] [--sub FS] [--fine F] [--no-ink9]
+   mega pair TDIR FIXED_ZARR MOVING_ZARR CZ CY CX R OUTDIR --teacher CKPT [--sub FS] [--fine F] [--nsub K]
      TDIR: a transform directory (transform.json, field.json, field.f32); FIXED_ZARR / MOVING_ZARR: level-0 u8 arrays of its fixed
-     and moving scans (local copies holding at least the chunks the crop needs). The fixed crop is S^3 centred at (CZ, CY, CX)
-     (fixed level-0 voxels). Writes to OUTDIR (volumes zstd-compressed u8, C order z y x):
-       ct9.u8.zst  [S]^3 the fixed scan's crop (the net's input)
-       ct2.u8.zst  [FS F]^3 the moving scan's CT on the fixed grid refined F times (default 4: ~2.3 um), over the central FS^3
-                   (default 64) of the crop: the super-resolution target
-       ink2.u8.zst [FS F]^3 the teacher's ink probability x 255 on the same fine grid (with --teacher)
-       ink9.u8.zst [S]^3 the teacher's ink probability x 255 averaged over 2^3 points of each fixed voxel (with --teacher; not with
-                   --no-ink9, which runs the teacher on the sub-window's moving region only)
-       boxes.txt   the fixed and moving boxes read, for build/reserved (SCROLL SCAN Z0 Y0 X0 Z1 Y1 X1)
-       pair.json   the parameters and timings */
+     and moving scans (local copies holding at least the chunks the region needs). The region is R^3 centred at (CZ, CY, CX) (fixed
+     level-0 voxels). Writes to OUTDIR (volumes zstd-compressed u8, C order z y x):
+       ct9.u8.zst        [R]^3 the fixed scan's region (the net's input; public, so instances fetch it from S3 instead)
+       ink9.u8.zst       [R]^3 the teacher's ink probability x 255, averaged over 2^3 points of each fixed voxel
+       subNN_ct2.u8.zst  [FS F]^3 the moving scan's CT on the fixed grid refined F times (default 4: ~2.3 um) over sub-window NN
+                         (FS^3 fixed voxels, default 64): the super-resolution target
+       subNN_ink2.u8.zst [FS F]^3 the teacher's ink probability x 255 on the same fine grid
+       boxes.txt         the fixed and moving boxes read, for build/reserved (SCROLL SCAN Z0 Y0 X0 Z1 Y1 X1)
+       pair.json         the parameters, the sub-windows' fixed origins (z y x, region-relative) and timings
+     Sub-windows (default K 8, on an FS grid, not overlapping): half the most inked, half the most papyrus of the rest. */
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -180,20 +182,86 @@ static int wfile(const char *dir, const char *name, const void *b, size_t n)
 static uint8_t q8(double p) { return (uint8_t)(p <= 0 ? 0 : p >= 1 ? 255 : lround(255 * p)); }
 static double sig(double x) { return 1 / (1 + exp(-x)); }
 
+/* a parallel for over [0, n): fn(ctx, i) on every core */
+typedef struct { void (*fn)(void *, int64_t); void *ctx; int64_t n, *next; pthread_mutex_t *mu; } pjob;
+static void *pwork(void *a)
+{
+    pjob *j = a;
+    for (;;) {
+        pthread_mutex_lock(j->mu);
+        const int64_t i = (*j->next)++;
+        pthread_mutex_unlock(j->mu);
+        if (i >= j->n) return nullptr;
+        j->fn(j->ctx, i);
+    }
+}
+static void pfor(int64_t n, void (*fn)(void *, int64_t), void *ctx)
+{
+    enum { NT = 32 };
+    pthread_t th[NT];
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    int64_t next = 0;
+    pjob j = {fn, ctx, n, &next, &mu};
+    for (int i = 0; i < NT; i++) pthread_create(&th[i], nullptr, pwork, &j);
+    for (int i = 0; i < NT; i++) pthread_join(th[i], nullptr);
+}
+
+typedef struct {
+    const xform *t;
+    const float *tp, *mct;
+    int64_t to[3], tn[3], mo[3], mn[3];
+    int64_t o[3], S, F;          /* fixed origin (z y x) and size of the grid sampled, its refinement */
+    uint8_t *ink, *ct;
+} samp;
+/* ink9: z slice i of the region, 2^3 points a fixed voxel */
+static void s_ink9(void *c, int64_t z)
+{
+    const samp *q = c;
+    for (int64_t y = 0; y < q->S; y++)
+        for (int64_t x = 0; x < q->S; x++) {
+            double s = 0;
+            for (int k = 0; k < 8; k++) {
+                const double p[3] = {(double)(q->o[2] + x) + (k & 1 ? 0.25 : -0.25), (double)(q->o[1] + y) + (k >> 1 & 1 ? 0.25 : -0.25),
+                                     (double)(q->o[0] + z) + (k >> 2 & 1 ? 0.25 : -0.25)};
+                double m[3];
+                f2m(q->t, p, m);
+                s += sig(tri(q->tp, q->to, q->tn, m));
+            }
+            q->ink[(z * q->S + y) * q->S + x] = q8(s / 8);
+        }
+}
+/* the fine grid: fixed voxel centres at integers, fine point a of voxel v at v - 1/2 + (a + 1/2) / F */
+static void s_fine(void *c, int64_t z)
+{
+    const samp *q = c;
+    const int64_t N = q->S * q->F;
+    const double F = (double)q->F;
+    for (int64_t y = 0; y < N; y++)
+        for (int64_t x = 0; x < N; x++) {
+            const double p[3] = {(double)q->o[2] - 0.5 + ((double)x + 0.5) / F, (double)q->o[1] - 0.5 + ((double)y + 0.5) / F,
+                                 (double)q->o[0] - 0.5 + ((double)z + 0.5) / F};
+            double m[3];
+            f2m(q->t, p, m);
+            const double v = tri(q->mct, q->mo, q->mn, m);
+            q->ct[(z * N + y) * N + x] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : lround(v));
+            q->ink[(z * N + y) * N + x] = q8(sig(tri(q->tp, q->to, q->tn, m)));
+        }
+}
+
 int cmd_pair(int argc, char **argv)
 {
-    if (argc < 10) return fprintf(stderr, "usage: mega pair TDIR FIXED_ZARR MOVING_ZARR CZ CY CX S OUTDIR [--teacher CKPT] [--sub FS] [--fine F] [--no-ink9]\n"), 2;
+    if (argc < 10) return fprintf(stderr, "usage: mega pair TDIR FIXED_ZARR MOVING_ZARR CZ CY CX R OUTDIR --teacher CKPT [--sub FS] [--fine F] [--nsub K]\n"), 2;
     const char *tdir = argv[2], *out = argv[9], *ckpt = nullptr;
     const int64_t c[3] = {atoll(argv[5]), atoll(argv[6]), atoll(argv[7])}, S = atoll(argv[8]);
-    int64_t FS = 64, F = 4, T = 256;
-    int ink9 = 1;
+    int64_t FS = 64, F = 4, T = 256, K = 8;
     for (int i = 10; i < argc; i++) {
         if (!strcmp(argv[i], "--teacher") && i + 1 < argc) ckpt = argv[++i];
         else if (!strcmp(argv[i], "--sub") && i + 1 < argc) FS = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--fine") && i + 1 < argc) F = atoll(argv[++i]);
-        else if (!strcmp(argv[i], "--no-ink9")) ink9 = 0;
+        else if (!strcmp(argv[i], "--nsub") && i + 1 < argc) K = atoll(argv[++i]);
         else return fprintf(stderr, "mega pair: unknown %s\n", argv[i]), 2;
     }
+    if (!ckpt) return fprintf(stderr, "mega pair: --teacher CKPT is required\n"), 2;
     xform t;
     if (xform_load(&t, tdir)) return 1;
     nt_arr *fa = nt_arr_open(argv[3]), *ma = nt_arr_open(argv[4]);
@@ -212,78 +280,81 @@ int cmd_pair(int argc, char **argv)
         }
     }
     const double t0 = now();
-    /* the fixed crop */
     const int64_t fo[3] = {c[0] - S / 2, c[1] - S / 2, c[2] - S / 2}, S3 = S * S * S;
-    uint8_t *ct9 = malloc((size_t)S3);
+    uint8_t *ct9 = malloc((size_t)S3), *i9 = malloc((size_t)S3);
     if (nt_arr_read(fa, (int64_t[]){fo[0], fo[1], fo[2], S, S, S}, NT_D_U8, ct9)) return fprintf(stderr, "mega: %s\n", nt_data_error()), 1;
     if (wfile(out, "ct9.u8.zst", ct9, (size_t)S3)) return 1;
-    /* the sub-window's fine grid: fixed voxel centres at integers, fine point (a) of voxel v at v - 1/2 + (a + 1/2) / F */
-    const int64_t so[3] = {c[0] - FS / 2, c[1] - FS / 2, c[2] - FS / 2}, NF = FS * F, NF3 = NF * NF * NF;
-    const double scale = sqrt(fabs(t.Ai[0][0] * t.Ai[1][1] - t.Ai[0][1] * t.Ai[1][0]));   /* moving voxels per fixed voxel, ~ */
-    int64_t mo[3], mn[3];
-    mbox(&t, (double[]){(double)so[0] - 1, (double)so[1] - 1, (double)so[2] - 1}, (double)FS + 2, 4, mo, mn);
-    int64_t m3 = mn[0] * mn[1] * mn[2];
-    float *mct = malloc(sizeof *mct * (size_t)m3);
-    if (nt_arr_read(ma, (int64_t[]){mo[0], mo[1], mo[2], mn[0], mn[1], mn[2]}, NT_D_F32, mct)) return fprintf(stderr, "mega: %s\n", nt_data_error()), 1;
-    uint8_t *ct2 = malloc((size_t)NF3), *ink2 = malloc((size_t)NF3);
-    /* the teacher over a moving region: the sub-window's, or (ink9) the whole crop's */
-    int64_t to[3], tn[3], nw = 0;
-    float *tp = nullptr;
-    double tt = 0;
-    if (ckpt) {
-        if (ink9) mbox(&t, (double[]){(double)fo[0] - 1, (double)fo[1] - 1, (double)fo[2] - 1}, (double)S + 2, 4, to, tn);
-        else memcpy(to, mo, sizeof to), memcpy(tn, mn, sizeof tn);
-        for (int k = 0; k < 3; k++)   /* at least a window, grown symmetrically */
-            if (tn[k] < T) to[k] -= (T - tn[k]) / 2, tn[k] = T;
-        tp = malloc(sizeof *tp * (size_t)(tn[0] * tn[1] * tn[2]));
-        const double t1 = now();
-        if ((nw = teacher_region(ckpt, ma, to, tn, T, 0.5, tp)) < 0) return 1;
-        tt = now() - t1;
-    }
-    for (int64_t z = 0; z < NF; z++)
-        for (int64_t y = 0; y < NF; y++)
-            for (int64_t x = 0; x < NF; x++) {
-                const double p[3] = {(double)so[2] - 0.5 + ((double)x + 0.5) / (double)F, (double)so[1] - 0.5 + ((double)y + 0.5) / (double)F,
-                                     (double)so[0] - 0.5 + ((double)z + 0.5) / (double)F};
-                double m[3];
-                f2m(&t, p, m);
-                const double v = tri(mct, mo, mn, m);
-                ct2[(z * NF + y) * NF + x] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : lround(v));
-                if (tp) ink2[(z * NF + y) * NF + x] = q8(sig(tri(tp, to, tn, m)));
+    /* the teacher, once, over the moving image of the whole region */
+    samp q = {.t = &t, .F = F};
+    mbox(&t, (double[]){(double)fo[0] - 1, (double)fo[1] - 1, (double)fo[2] - 1}, (double)S + 2, 4, q.to, q.tn);
+    for (int k = 0; k < 3; k++)
+        if (q.tn[k] < T) q.to[k] -= (T - q.tn[k]) / 2, q.tn[k] = T;
+    float *tp = malloc(sizeof *tp * (size_t)(q.tn[0] * q.tn[1] * q.tn[2]));
+    const double t1 = now();
+    const int64_t nw = teacher_region(ckpt, ma, q.to, q.tn, T, 0.5, tp);
+    if (nw < 0) return 1;
+    const double tt = now() - t1;
+    q.tp = tp;
+    memcpy(q.o, fo, sizeof q.o), q.S = S, q.ink = i9;
+    pfor(S, s_ink9, &q);
+    if (wfile(out, "ink9.u8.zst", i9, (size_t)S3)) return 1;
+    /* sub-windows on an FS grid: score ink (voxels > 0.5) and papyrus (CT over the region's median) */
+    const int64_t G = S / FS, G3 = G * G * G;
+    int64_t *ink = calloc((size_t)G3, sizeof *ink), *pap = calloc((size_t)G3, sizeof *pap), hist[256] = {0}, med = 0, acc = 0;
+    for (int64_t i = 0; i < S3; i++) hist[ct9[i]]++;
+    for (int64_t nz = S3 - hist[0]; med < 255 && (acc += med ? hist[med] : 0) < nz / 2; med++) {}
+    for (int64_t z = 0; z < G * FS; z++)
+        for (int64_t y = 0; y < G * FS; y++)
+            for (int64_t x = 0; x < G * FS; x++) {
+                const int64_t g = ((z / FS) * G + y / FS) * G + x / FS, v = (z * S + y) * S + x;
+                ink[g] += i9[v] > 127, pap[g] += ct9[v] > med;
             }
-    if (wfile(out, "ct2.u8.zst", ct2, (size_t)NF3) || (tp && wfile(out, "ink2.u8.zst", ink2, (size_t)NF3))) return 1;
-    if (tp && ink9) {
-        uint8_t *i9 = malloc((size_t)S3);
-        for (int64_t z = 0; z < S; z++)
-            for (int64_t y = 0; y < S; y++)
-                for (int64_t x = 0; x < S; x++) {
-                    double s = 0;
-                    for (int q = 0; q < 8; q++) {
-                        const double p[3] = {(double)(fo[2] + x) + (q & 1 ? 0.25 : -0.25), (double)(fo[1] + y) + (q >> 1 & 1 ? 0.25 : -0.25),
-                                             (double)(fo[0] + z) + (q >> 2 & 1 ? 0.25 : -0.25)};
-                        double m[3];
-                        f2m(&t, p, m);
-                        s += sig(tri(tp, to, tn, m));
-                    }
-                    i9[(z * S + y) * S + x] = q8(s / 8);
-                }
-        if (wfile(out, "ink9.u8.zst", i9, (size_t)S3)) return 1;
-        free(i9);
+    int64_t *pick = malloc(sizeof *pick * (size_t)K), np = 0;
+    char *used = calloc((size_t)G3, 1);
+    for (int pass = 0; pass < 2; pass++)
+        for (; np < (pass ? K : K / 2) && np < G3; np++) {
+            int64_t b = -1;
+            for (int64_t g = 0; g < G3; g++)
+                if (!used[g] && (b < 0 || (pass ? pap[g] > pap[b] : ink[g] > ink[b]))) b = g;
+            if (b < 0 || (!pass && !ink[b])) break;
+            used[b] = 1, pick[np] = b;
+        }
+    const int64_t NF = FS * F, NF3 = NF * NF * NF;
+    uint8_t *ct2 = malloc((size_t)NF3), *ink2 = malloc((size_t)NF3);
+    char js[8192];
+    int jn = 0;
+    for (int64_t k = 0; k < np; k++) {
+        const int64_t g = pick[k], so[3] = {fo[0] + g / (G * G) * FS, fo[1] + g / G % G * FS, fo[2] + g % G * FS};
+        mbox(&t, (double[]){(double)so[0] - 1, (double)so[1] - 1, (double)so[2] - 1}, (double)FS + 2, 4, q.mo, q.mn);
+        float *mct = malloc(sizeof *mct * (size_t)(q.mn[0] * q.mn[1] * q.mn[2]));
+        if (nt_arr_read(ma, (int64_t[]){q.mo[0], q.mo[1], q.mo[2], q.mn[0], q.mn[1], q.mn[2]}, NT_D_F32, mct))
+            return fprintf(stderr, "mega: %s\n", nt_data_error()), 1;
+        q.mct = mct, memcpy(q.o, so, sizeof q.o), q.S = FS, q.ink = ink2, q.ct = ct2;
+        pfor(NF, s_fine, &q);
+        char n1[64], n2[64];
+        snprintf(n1, sizeof n1, "sub%02lld_ct2.u8.zst", (long long)k), snprintf(n2, sizeof n2, "sub%02lld_ink2.u8.zst", (long long)k);
+        if (wfile(out, n1, ct2, (size_t)NF3) || wfile(out, n2, ink2, (size_t)NF3)) return 1;
+        jn += snprintf(js + jn, sizeof js - (size_t)jn, "%s[%lld, %lld, %lld]", k ? ", " : "", (long long)(so[0] - fo[0]), (long long)(so[1] - fo[1]),
+                       (long long)(so[2] - fo[2]));
+        free(mct);
     }
-    char b[2048];
+    int64_t ni = 0;
+    for (int64_t i = 0; i < S3; i++) ni += i9[i] > 127;
+    char b[16384];
     int n = snprintf(b, sizeof b, "%s %s %lld %lld %lld %lld %lld %lld\n%s %s %lld %lld %lld %lld %lld %lld\n", scroll, fscan, (long long)fo[0],
                      (long long)fo[1], (long long)fo[2], (long long)(fo[0] + S), (long long)(fo[1] + S), (long long)(fo[2] + S), scroll, mscan,
-                     (long long)(tp ? to[0] : mo[0]), (long long)(tp ? to[1] : mo[1]), (long long)(tp ? to[2] : mo[2]),
-                     (long long)((tp ? to[0] : mo[0]) + (tp ? tn[0] : mn[0])), (long long)((tp ? to[1] : mo[1]) + (tp ? tn[1] : mn[1])),
-                     (long long)((tp ? to[2] : mo[2]) + (tp ? tn[2] : mn[2])));
+                     (long long)q.to[0], (long long)q.to[1], (long long)q.to[2], (long long)(q.to[0] + q.tn[0]), (long long)(q.to[1] + q.tn[1]),
+                     (long long)(q.to[2] + q.tn[2]));
     if (wfile(out, "boxes.txt", b, (size_t)n)) return 1;
     n = snprintf(b, sizeof b,
-                 "{\"scroll\": \"%s\", \"fixed\": \"%s\", \"moving\": \"%s\", \"centre_zyx\": [%lld, %lld, %lld], \"S\": %lld, \"sub\": %lld, \"fine\": %lld,\n"
-                 " \"moving_per_fixed\": %.4f, \"teacher\": \"%s\", \"teacher_windows\": %lld, \"teacher_s\": %.1f, \"total_s\": %.1f}\n",
-                 scroll, fscan, mscan, (long long)c[0], (long long)c[1], (long long)c[2], (long long)S, (long long)FS, (long long)F, 1 / scale,
-                 ckpt ? ckpt : "", (long long)nw, tt, now() - t0);
+                 "{\"scroll\": \"%s\", \"fixed\": \"%s\", \"moving\": \"%s\", \"centre_zyx\": [%lld, %lld, %lld], \"R\": %lld, \"sub\": %lld, \"fine\": %lld,\n"
+                 " \"subs_zyx\": [%s],\n \"ink9_fraction\": %.4f, \"teacher\": \"%s\", \"teacher_windows\": %lld, \"teacher_s\": %.1f, \"total_s\": %.1f}\n",
+                 scroll, fscan, mscan, (long long)c[0], (long long)c[1], (long long)c[2], (long long)S, (long long)FS, (long long)F, js,
+                 (double)ni / (double)S3, ckpt, (long long)nw, tt, now() - t0);
     if (wfile(out, "pair.json", b, (size_t)n)) return 1;
-    printf("mega pair: %s %s -> %s at (%lld, %lld, %lld): %lld^3 + fine %lld^3, teacher %lld windows %.1f s, %.1f s in all\n", scroll, mscan, fscan,
-           (long long)c[0], (long long)c[1], (long long)c[2], (long long)S, (long long)NF, (long long)nw, tt, now() - t0);
+    printf("mega pair: %s %s -> %s at (%lld, %lld, %lld): %lld^3, ink %.2f%%, %lld sub-windows; teacher %lld windows %.1f s, %.1f s in all\n", scroll, mscan,
+           fscan, (long long)c[0], (long long)c[1], (long long)c[2], (long long)S, 100.0 * (double)ni / (double)S3, (long long)np, (long long)nw, tt, now() - t0);
+    free(tp), free(ct9), free(i9), free(ct2), free(ink2), free(ink), free(pap), free(pick), free(used), free(t.D);
+    nt_arr_close(fa), nt_arr_close(ma);
     return 0;
 }

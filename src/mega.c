@@ -81,7 +81,8 @@ static int cmd_cmp(int argc, char **argv)
 
 /* the teacher's ink logits over the region o + [0, n) of a u8 zarr: T^3 windows `step` of a tile apart along each axis (the last at
    n - T; nnU-Net's sliding window), each normalised on its own (percentile_minmax, p1 / p99), blended with a gaussian (sigma T / 8),
-   as villa's inference does. out: n[0] n[1] n[2] floats. Returns the windows run, or -1. */
+   as villa's inference does; a window that is almost all zeros (outside the scan's mask) is skipped, and voxels no window covers get
+   logit -20. out: n[0] n[1] n[2] floats. Returns the windows run, or -1. */
 int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const int64_t n[3], int64_t T, double step, float *out)
 {
     int64_t ns[3], pos[3][256];
@@ -108,12 +109,15 @@ int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const in
         for (int64_t i = 0; i < T3; i++) g[i] = g[i] > 0 ? g[i] : (float)mn;
     }
     memset(out, 0, sizeof *out * (size_t)N3);
-    int64_t nw = 0;
+    int64_t nw = 0, skipped = 0;
     for (int64_t iz = 0; iz < ns[0]; iz++)
         for (int64_t iy = 0; iy < ns[1]; iy++)
             for (int64_t ix = 0; ix < ns[2]; ix++) {
                 const int64_t crop[6] = {o[0] + pos[0][iz], o[1] + pos[1][iy], o[2] + pos[2][ix], T, T, T};
                 if (nt_arr_read(a, crop, NT_D_U8, u)) return fprintf(stderr, "mega: read: %s\n", nt_data_error()), -1;
+                int64_t nz = 0;
+                for (int64_t i = 0; i < T3; i++) nz += u[i] != 0;
+                if (nz < T3 / 200) { skipped++; continue; }   /* outside the scan's mask (zeros): no papyrus to read */
                 resenc_norm_pct(u, T3, x, 1.0, 99.0);
                 run(ckpt, x, T, y);
                 nw++;
@@ -123,7 +127,8 @@ int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const in
                         for (int64_t xx = 0; xx < T; xx++) out[d + xx] += g[s + xx] * y[s + xx], wsum[d + xx] += g[s + xx];
                     }
             }
-    for (int64_t i = 0; i < N3; i++) out[i] /= wsum[i];
+    for (int64_t i = 0; i < N3; i++) out[i] = wsum[i] > 0 ? out[i] / wsum[i] : -20.0f;   /* no window read it: masked, no ink */
+    if (skipped) fprintf(stderr, "mega: teacher: %lld of %lld windows outside the mask, skipped\n", (long long)skipped, (long long)(nw + skipped));
     free(g), free(x), free(y), free(wsum), free(u);
     return nw;
 }

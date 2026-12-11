@@ -1,5 +1,5 @@
 """pairfetch.py TDIR FIXED_URL MOVING_URL CZ CY CX S DST: fetches the fixed crop's chunks and its moving region's (the affine image
-of the crop grown by 3% + 64 voxels) into DST/fixed.zarr and DST/moving.zarr (zarr v2 '/' chunks, curl), and prints both boxes"""
+of the crop grown by 1% + 48 voxels) into DST/fixed.zarr and DST/moving.zarr (zarr v2 '/' chunks, curl), and prints both boxes"""
 import json, os, subprocess, sys
 import numpy as np
 tdir, fu, mu, cz, cy, cx, S, dst = sys.argv[1:9]
@@ -10,7 +10,7 @@ lo = np.array([cx - S // 2, cy - S // 2, cz - S // 2], float); hi = lo + S
 pts = np.array([[x, y, z, 1] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]).T
 m = (Mi @ pts)[:3]
 mlo, mhi = m.min(1), m.max(1)
-g = 0.03 * (mhi - mlo) + 64 + 256   # (the teacher region grows to whole windows)
+g = 0.01 * (mhi - mlo) + 48   # (the displacement field: a few fixed voxels; the teacher pads its region 4 more)
 mlo, mhi = np.floor(mlo - g).astype(int), np.ceil(mhi + g).astype(int)
 def fetch(url, d, zyx0, zyx1, c=128):
     os.makedirs(d, exist_ok=True)
