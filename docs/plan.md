@@ -26,8 +26,7 @@ training-data coordinates, under CC BY-NC) and the write-up are all due by then.
 - ink_3d_dino_guided itself is a 2.4 um model. It is the 2.4 um teacher, not a 9 um starting point.
 
 **B. DINOVOL encoder with a high-resolution U-Net decoder and up-resolution heads.**
-- Encoder: dinovol_8um_ps192 (480 wide, conv stem, patch 8), if the organizers confirm it is allowed (see inventory, section 4).
-  Otherwise ps8_352500, or our own SSL on non-reserved data.
+- Encoder: dinovol_8um_ps192 (480 wide, conv stem, patch 8); allowed (decisions below).
 - Decoder: nnU-Net style over the stem's stride 1/2/4/8 skips plus the tokens, back to stride 1 (9 um).
 - Heads at 9 um: ink and sheet surface (surface_m7 as teacher; ATLAS-15k outside reserved regions).
 - Up-resolution branch: x4 to ~2.4 um on random 64^3 sub-windows of the 9 um features (256^3 at 2.4 um). It has two heads:
@@ -88,7 +87,7 @@ benchmark.
 
 | dates | work |
 |---|---|
-| Dec 11-12 | repo, inventory, reserved checker (done); ask organizers about DINOVOL-on-reserved and hecate / canonical_2um as teachers |
+| Dec 11-12 | repo, inventory, reserved checker (done) |
 | Dec 12-16 | baseline: port ink_3d_dino_guided into nwc, CPU-match PyTorch, run on gpu1 over a Paris4 box, compare with the published v3-78k-fullsup prediction; ink96-im1 lineage audit; `mega bench` skeleton |
 | Dec 13-18 | label pipeline: segment splats, fragment-IR samples, teacher ink on 2.4 um scans mapped to 9 um; PSF and noise measured on real 9 um |
 | Dec 15-22 | arm A fine-tune at 9 um; arm B encoder + decoder (add1b's port and timing), 9 um heads |
@@ -97,9 +96,8 @@ benchmark.
 | Jan 4-9 | release: weights, code, inference script (whole volume / z-ROI), training box list (checked), write-up; submit |
 | Jan 10 | buffer |
 
-## Open questions (for the organizers, through the user)
+## Decisions (user, 2026-12-11)
 
-1. DINOVOL checkpoints pretrained on every Grand-Prize volume, including the reserved thirds (dinovol_ps8_9.6um_101626,
-   dinovol_8um_ps192_102126): are they allowed as initialisations? The rules allow DINOVOL "in any way".
-2. May teachers outside the listed set be used at training time? These are ink_3d_dino_guided and gambiarra (trained on non-reserved
-   scrolls), and hecate and ink_canonical_2um (training scrolls not fully documented).
+1. The 8-9 um DINOVOL checkpoints on scrollprize HF may be used (arm B: dinovol_8um_ps192_102126).
+2. Nearly any model may be a teacher (hecate and ink_canonical_2um included). The reserved-region ban on our own training data stays
+   in full.

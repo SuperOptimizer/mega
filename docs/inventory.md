@@ -136,9 +136,10 @@ predictions, and the provenance of each with respect to the reserved regions.
 - examples/nets/dinovol.c is the 480-wide 'deeper' model.
 - examples/nets/dinovol_vit.c is the 864-wide ViT.
 
-**Open question for the organizers:** may DINOVOL checkpoints whose pretraining included the reserved thirds be used?
-- The rules allow DINOVOL "in any way" while also banning models trained on reserved data as initialisations.
-- Until they answer, arm B is built so the backbone can be swapped: 8um_ps192 if allowed; otherwise ps8_352500 fed 2.4 um-equivalent input, or our own SSL on non-reserved data.
+**Decided (user, 2026-12-11):** the 8-9 um DINOVOL checkpoints may be used.
+- They are the scrollprize Hugging Face ones (huggingface.co/scrollprize/dinovol_8um_ps192_102126 and dinovol_ps8_9.6um_101626).
+- The rules' DINOVOL exception ("in any way") covers them, even though their pretraining saw the reserved thirds.
+- The provenance notes above stay on record for the write-up.
 
 ### Upstream 3D ink models
 
@@ -155,6 +156,10 @@ predictions, and the provenance of each with respect to the reserved regions.
 | ours: ink96-im1-14000 (ufsm, 9.6 um 3D U-Net 16..256) | 7-level 3D U-Net | raw u8 at ~9.6 um | 2D labels of Paris4, 0139, 1667, 0009B, 0500P2, 0814, MAN5 + reader-v2 maps of 0139, 0814, 0009B, 0500P2, 0343P splatted into 3D; base ink96-wk1 learned from the published Paris4 3D prediction | label sources are clean; **the ink96 / wk1 lineage needs an audit** (ufsm trained other heads on many scans) | arm A starting point at 9 um, if the audit is clean |
 
 **Never usable for training: our ink96-im1 predictions on Grand-Prize scans** (forrest/ink3d/ink96-im1-14000/PHerc0125..., PHerc0211, 0358, 0800, 0813, 0826, 1203, 1447, 1545). They are derived from reserved scans.
+
+**Teachers (user, 2026-12-11):** nearly any model may act as a teacher at training time, hecate and ink_canonical_2um included.
+Teacher provenance is not pursued further; the notes above stay for the write-up. The reserved-region ban on our own training data
+(every box, every derived volume) applies in full.
 
 ## 5. Labels and samples on forlindesk2
 
