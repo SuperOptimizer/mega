@@ -101,3 +101,15 @@ benchmark.
 1. The 8-9 um DINOVOL checkpoints on scrollprize HF may be used (arm B: dinovol_8um_ps192_102126).
 2. Nearly any model may be a teacher (hecate and ink_canonical_2um included). The reserved-region ban on our own training data stays
    in full.
+
+## Status (2026-12-11)
+- Baseline (arm A start): ink_3d_dino_guided ported (src/resenc.c); CPU vs PyTorch at 128^3 rel rms 2.0e-6. Paris4 2.4 um 512^3 box on
+  gpu1 vs the published v3-78k-fullsup prediction: r 0.953, mean |dp| 0.019, dice 0.896 (p > 0.5).
+- `mega bench` (RTX 5060 Ti, 150 W, nwc prec auto), dino_guided at 256^3 B1: train 4.25 s a step (3.95 Mvox/s, 848 steps/h);
+  infer 0.46 s a window (36.5 Mvox/s of input; ~8.8 Mvox/s of blended output at 50% overlap).
+- Arm B (add1b, examples/megadv.c, dinovol_8um_ps192 + decoder) at 256^3 B1: infer 1.43 s, frozen 1.98 s, last4 2.90 s, full 10.2 s
+  (half host traffic: activations offloaded); +uphr 0.3 s. B2 fits for infer / frozen only.
+- Pairs: `mega pair` (src/pair.c) + tools/pairfetch.py (chunks from S3) + tools/viewpair.py. First pair, PHerc0814 9.362 um <- 2.399 um
+  at (6156, 2944, 2944): ct9 vs block-averaged ct2 r 0.941 (0.680 one voxel off), teacher ink 3.0% at 9 um and 2.4 um; 271 s, of
+  which the teacher 261 s (512 windows over the moving crop's ~1040^3). The teacher cost is the pipeline's bottleneck: one teacher pass
+  per moving scan region, shared by overlapping crops, is next.
