@@ -20,14 +20,14 @@ F=$!
 while IFS="$(printf '\t')" read -r n s td fu mu cz cy cx r; do
     [ -f "$O/$n/pair.json" ] && continue
     fs=$(basename "$td" | sed 's/.*_to_//')
-    if ! echo "$s $fs $((cz - r / 2)) $((cy - r / 2)) $((cx - r / 2)) $((cz + r / 2)) $((cy + r / 2)) $((cx + r / 2))" | build/reserved - > /dev/null; then
+    if ! echo "$s $fs $((cz - r / 2)) $((cy - r / 2)) $((cx - r / 2)) $((cz + r / 2)) $((cy + r / 2)) $((cx + r / 2))" | build/reserved -l "$O/boxes.log" - > /dev/null; then
         echo "$n RESERVED (fixed box): skipped" >> "$O/bulk.log"; continue
     fi
     while [ ! -f "$O/$n/src/fetched" ]; do sleep 5; kill -0 $F 2>/dev/null || [ -f "$O/$n/src/fetched" ] || break; done
     [ -f "$O/$n/src/fetched" ] || { echo "$n fetch failed" >> "$O/bulk.log"; continue; }
     t0=$(date +%s)
     if $GPURUN env build/mega pair "$td" "$O/$n/src/fixed.zarr" "$O/$n/src/moving.zarr" "$cz" "$cy" "$cx" "$r" "$O/$n" --teacher "$C" > "$O/$n/pair.log" 2>&1 \
-        && build/reserved "$O/$n/boxes.txt" >> "$O/$n/pair.log" 2>&1; then
+        && build/reserved -l "$O/boxes.log" "$O/$n/boxes.txt" >> "$O/$n/pair.log" 2>&1; then
         rm -r "$O/$n/src/moving.zarr"
         echo "$n built $(( $(date +%s) - t0 )) s: $(tail -2 "$O/$n/pair.log" | head -1)" >> "$O/bulk.log"
     else
