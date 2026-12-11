@@ -1,0 +1,24 @@
+# The 3D Ink Detection Prize's reserved regions (scrollprize.org/prizes, read 2026-12-11): the highest third of the z range of each
+# 8-9 um volume of the 2027 Grand Prize list, plus every other scan, at any resolution, of the same physical region.
+# shape: level-0 [z, y, x] of the volume's zarr (/0), read from vesuvius-challenge-open-data 2026-12-11.
+# reserved_z0: floor(2 z / 3) (conservative: the reserved third, rounded down); the range is [reserved_z0, z).
+# mega's own policy is stricter: no voxel of any scan of these 13 scrolls (or anything derived from one) is used for training.
+#scroll	scan	um	z	y	x	reserved_z0	volume
+PHerc0125	20250821151825	9.362	20840	8387	8387	13893	PHerc0125/volumes/20250821151825-9.362um-1.2m-113keV-masked.zarr
+PHerc0191	20250821151635	9.362	18977	8387	8387	12651	PHerc0191/volumes/20250821151635-9.362um-1.2m-113keV-masked.zarr
+PHerc0211	20250821151803	9.362	19416	7948	7948	12944	PHerc0211/volumes/20250821151803-9.362um-1.2m-113keV-masked.zarr
+PHerc0257	20250821151750	9.362	18872	8388	8388	12581	PHerc0257/volumes/20250821151750-9.362um-1.2m-113keV-masked.zarr
+PHerc0268	20251110183117	8.640	14833	12145	12145	9888	PHerc0268/volumes/20251110183117-8.640um-1.2m-116keV-masked.zarr
+PHerc0358	20250821151737	9.362	14744	7783	7783	9829	PHerc0358/volumes/20250821151737-9.362um-1.2m-113keV-masked.zarr
+PHerc0800	20250521135224	8.640	24298	9867	9867	16198	PHerc0800/volumes/20250521135224-8.640um-1.2m-116keV-masked.zarr
+PHerc0813	20250821151723	9.362	16993	7947	7947	11328	PHerc0813/volumes/20250821151723-9.362um-1.2m-113keV-masked.zarr
+PHerc0826	20250821151701	9.362	16920	8169	8169	11280	PHerc0826/volumes/20250821151701-9.362um-1.2m-113keV-masked.zarr
+PHerc1203	20250820131727	9.362	18977	6844	6844	12651	PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr
+PHerc1218	20250521120456	8.640	23247	7593	7593	15498	PHerc1218/volumes/20250521120456-8.640um-1.2m-116keV-masked.zarr
+PHerc1447	20250521151220	8.640	24297	8343	8343	16198	PHerc1447/volumes/20250521151220-8.640um-1.2m-116keV-masked.zarr
+PHerc1545	20250821151648	9.362	20961	7506	7506	13974	PHerc1545/volumes/20250821151648-9.362um-1.2m-113keV-masked.zarr
+# other scans of those scrolls on open data (2026-12-11): reserved wherever they image the reserved third; mega treats them as
+# wholly reserved. PHerc1203's 2.4 um scan is registered to the 9.362 um one (forrest/volcomp/PHerc1203/transforms/
+# 20260319130212_to_20250820131727, p50 0.51 um): with that map its reserved part is exact, should it ever matter.
+PHerc0125	20261202110721	9.362	20976	8387	8387	0	PHerc0125/volumes/20261202110721-9.362um-1.2m-113keV-vctomo-pag1000-masked.zarr
+PHerc1203	20260319130212	2.403	15137	26493	26493	0	PHerc1203/volumes/20260319130212-2.403um-0.2m-77keV-masked.zarr

@@ -1,0 +1,28 @@
+# mega
+
+Our entry for the Vesuvius Challenge 3D Ink Detection Prize: ink detected directly in the ~9 um CT volume, one crop (at most 2.5 mm a
+side) at a time, without segmentation. Built in C23 by microc's `mcc`, on [nwc](https://github.com/SuperOptimizer/nwc), our
+trace + JIT neural-net compiler (pinned as the `third_party/nwc` submodule).
+
+- docs/plan.md: the plan, arms, labels, validation, benchmark and dates (deadline 2027-01-10 23:59 PT)
+- docs/inventory.md: scans, registrations, models, labels and their provenance against the reserved regions
+- data/reserved.tsv + tools/reserved.c: the prize's reserved regions and the checker every training box goes through
+
+## Build
+
+    git submodule update --init
+    make MCC=~/.local/mcc-<rev>/mcc          # build/reserved
+    make nwc MCC=...                         # third_party/nwc/build/libnwc.a
+    make test
+
+## Reserved-region check
+
+    echo "PHerc0139 20250728140407 15000 0 0 15256 256 256" | build/reserved -      # ok
+    build/reserved -r boxes.txt                                                     # the prize's rule only
+
+Boxes are `SCROLL SCAN Z0 Y0 X0 Z1 Y1 X1` in level-0 voxels of that scan (half-open); derived volumes give their source scan's
+coordinates. Default is mega's policy (no Grand-Prize scroll at all); exit 1 when any box is reserved.
+
+## License
+
+Code: MIT. Weights and training data derived from Vesuvius Challenge CT: CC BY-NC 4.0.
