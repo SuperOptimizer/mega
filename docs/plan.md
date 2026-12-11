@@ -49,9 +49,13 @@ the release.
   (`mega pair` sub-windows; nt_slice_dyn picks the window with no recompile).
 - **Data:** every scroll's non-reserved regions (ESRF scans first; DLS 2023 scans as extra views), the Grand-Prize volumes' lower two-thirds included, plus 2.4 um scans degraded to 9 um (synthetic views, the degradation model of
   step 2); crops sampled by an occupancy mask, read as zarr chunk ranges, cached on the instance disk; boxes logged.
-- **Compute:** the big job. Both desk GPUs and 2-4 vast PRO 6000 Max-Q, data-parallel; target ~30k steps at an effective batch of 16
-  global crops (192^3) in Dec 16-27, checkpoints every 30 min to verditelabs/mega-ckpt. Throughput work (add1b): last4/full at 192-256^3
-  in 16 GB (bf16 activations, stem recompute), attention at 32k tokens.
+- **Compute and budget (user, 2026-12-11):** ~$100 of vast credit covers all testing and setup (smoke runs, short scaling tests,
+  harness probes); the full SSL pretraining plus final training gets ~$1,000, topped up when we are ready. Main work stays on the desk
+  GPUs until then. The full run is sized from steps/h measured on a multi-GPU box (in-box data-parallel; replicas across boxes only
+  with DiLoCo-style averaging through HF): e.g. an 8x5090 bid at ~$2.67/h is ~370 box-hours for $1,000, a 4x5090 at ~$1.49/h ~670,
+  less preemption losses (checkpoints every 30 min to verditelabs/mega-ckpt, compressed). Budget split to fix after the scaling test:
+  roughly 70% SSL, 20% ink head and self-training, 10% reserve. Throughput work (add1b): the SSL step (megadv `ssl` mode), bf16
+  activations, stem recompute, attention at 32k tokens.
 - **Judged by:** a frozen-encoder light-decoder probe trained on Paris 4 for a fixed budget, scored on harness items 1-3, every
   checkpoint (about twice a day).
 
@@ -98,7 +102,7 @@ SSL line has to beat.
 | Dec 12-14 | **M0 harness:** fragments 5-6 fetched, resampled, IR masks on the recto; Paris 4 holdout split; proxies; `mega val` on the baseline and on a frozen-DINOVOL probe |
 | Dec 13-15 | **M1 realistic downscale (critical path):** ESRF 2.4 um -> 9.362 um plus PSF, noise and rings, fitted on the 24 pair regions; validated against the real ESRF 8-9 um scans of those regions by noise PSD and histogram; it makes the Paris 4 training inputs and the fragments' primary harness inputs |
 | Dec 14-16 | **M2 SSL trainer** in nwc: DINO + iBOT + masked reconstruction + cross-resolution views + up-res head; data-parallel, resume from NWC_CKPT_DIR / TRAIN_RESUME_URL; box logging; smoke run on gpu1, then 1 vast instance |
-| Dec 16-27 | **M3 SSL pretraining** (desk GPUs + vast); probe on the harness every ~12 h; stop or change the loss mix on the probe trend |
+| Dec 16-27 | **M3 SSL pretraining** (desk GPUs; then the ~$1,000 run on a multi-GPU vast box, sized from a measured scaling test); probe on the harness every ~12 h; stop or change the loss mix on the probe trend |
 | Dec 19-24 | **M4 ink head v1** on an interim SSL checkpoint (Paris 4, partial freeze, randomisation, histogram matching); baseline scored alongside |
 | Dec 27-Jan 3 | **M5 self-training**, rounds 1-3 (~2 days each), stop rules on the harness |
 | Jan 3-6 | **M6 final model:** pick on the harness; whole-volume inference on Grand-Prize volumes for inspection only; inference throughput |
