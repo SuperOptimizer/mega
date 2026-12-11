@@ -193,6 +193,9 @@ Teacher provenance is not pursued further; the notes above stay for the write-up
 ## 6. Predictions to compare against (non-reserved, known text)
 
 - **PHercParis4 2.4 um:** ink_3d_dino_guided v3-78k-fullsup and gambiarra student-v12A-25000, both on open data, plus our ink96-im1 (forrest/ink3d).
-  - Paris4 has no 8-9 um scan. The 9 um evaluation there uses 2.4 um level 2 (9.6 um), the same as ink96 and ink_9um.
+  - **Correction (2026-12-11):** Paris4 is Scroll 1 and has a real 7.91 um scan, 20230205180739 (54 keV, u8 zarr, 14376 x 7888 x 8096:
+    dl.ash2txt.org/full-scrolls/Scroll1/PHercParis4.volpkg/volumes_zarr_standardized/54keV_7.91um_Scroll1A.zarr). Not on the 2027
+    Grand Prize list (`build/reserved -r`: ok, the whole volume; data/reserved.tsv has no PHercParis4 row). All 8 Paris4 label
+    segments carry a mesh on it (`mesh/*-on-20230205180739-7.91um.tifxyz`) beside their 2D labels.
 - **PHerc0139, 1667, 0814, 0009B, 0500P2:** published segments with 2D labels, plus our ink96-im1 renders (forrest/ink3d/.../renders).
 - **Holdout used by ink96-im1:** PHerc0139 w039 and a Paris4 region (F1 0.45 and 0.68). We keep them as mega's validation regions.

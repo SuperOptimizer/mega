@@ -2,7 +2,8 @@
 # 8-9 um volume of the 2027 Grand Prize list, plus every other scan, at any resolution, of the same physical region.
 # shape: level-0 [z, y, x] of the volume's zarr (/0), read from vesuvius-challenge-open-data 2026-12-11.
 # reserved_z0: floor(2 z / 3) (conservative: the reserved third, rounded down); the range is [reserved_z0, z).
-# mega's own policy is stricter: no voxel of any scan of these 13 scrolls (or anything derived from one) is used for training.
+# mega's policy (user, 2026-12-11) is the rule itself: SSL may read these volumes' lower two-thirds; `reserved -s` keeps the old
+# strict policy (no voxel of any scan of these 13 scrolls).
 #scroll	scan	um	z	y	x	reserved_z0	volume
 PHerc0125	20250821151825	9.362	20840	8387	8387	13893	PHerc0125/volumes/20250821151825-9.362um-1.2m-113keV-masked.zarr
 PHerc0191	20250821151635	9.362	18977	8387	8387	12651	PHerc0191/volumes/20250821151635-9.362um-1.2m-113keV-masked.zarr

@@ -20,10 +20,11 @@ the release.
 
 ## 0. Validation harness first (every later step is judged here)
 
-1. **Fragments 5 and 6** (IR ink photographs, aligned to their surfaces): CT resampled to 9 um with the same degradation as a 9 um
-   scroll scan; the IR mask mapped to the recto surface; the 3D prediction scored in a thin recto slab (F1, AUC, at a slab
+1. **Fragments 5 and 6** (IR ink photographs, aligned to their surfaces): each fragment's real 7.91 um scan resampled to 9.362 um;
+   the 3.24 um surface map and IR ink carried over by the published 3.24 -> 7.91 affine (tools/fragfetch.sh, fragprep.py); the 3D prediction scored in a thin recto slab (F1, AUC, at a slab
    thickness chosen on fragment 5 and frozen). The one ground truth off Paris 4.
-2. **Paris 4 held-out regions:** spatially separate blocks (whole segments, a guard band from training crops), scored the same way.
+2. **Paris 4 held-out band:** z 6000-7500 of Scroll 1's 7.91 um scan (resampled to 9.362 um), training kept 128 voxels clear, scored
+   the same way on the labelled segments' surfaces inside the band.
 3. **Label-free proxies on every scroll** (no reserved regions):
    - random-head ensemble agreement: several light heads with different seeds on the frozen encoder; disagreement where they
      extrapolate;
@@ -55,9 +56,12 @@ the release.
 
 - Light decoder (nnU-Net style over the stem's stride 1/2/4/8 skips and the tokens) plus a sheet head. Early stages frozen, the
   upper blocks at a low LR (OpenMind: fully frozen loses 12-42 Dice).
-- **Paris 4 is 2.4 um only:** its training inputs are 2.4 um CT degraded to 9 um by a fitted physics model, so the 9 um domain is
-  bridged by the model, and fragments 5-6 check it. The model is fitted on the real pairs: PSF (blur of block-averaged 2.4 um vs 9 um),
-  noise PSD, ring artefacts, intensity response.
+- **Paris 4 at ~8 um is real:** Scroll 1's 7.91 um scan (20230205180739), resampled to 9.362 um, with the 8 segments' 2D labels
+  splatted along their meshes on that volume into a recto band. Not on the Grand Prize list (`build/reserved -r`: ok). The fitted
+  degradation model (PSF, noise PSD, rings, intensity response, from the real pairs) is augmentation and the synthetic
+  cross-resolution views for SSL, not the bridge to 9 um.
+- **Paris 4 holdout:** z 6000-7500 of the 7.91 um volume, training crops kept 128 voxels clear of it (every segment wraps the whole
+  scroll, so whole-segment holdouts can't be kept apart from training).
 - **Robustness:** RandConv and intensity randomisation; test-time histogram matching to a fixed reference, applied identically to
   every scroll.
 - **Multi-source by design (step 4):** a loss summed over sources, each with its own weight and sampler; Paris 4 is source 0.
@@ -87,7 +91,7 @@ SSL line has to beat.
 |---|---|
 | Dec 11-12 | done: repo, inventory, reserved checker, dino_guided port (CPU match, Paris 4 box r 0.95), `mega bench`, `mega pair`; 24 pair regions building |
 | Dec 12-14 | **M0 harness:** fragments 5-6 fetched, resampled, IR masks on the recto; Paris 4 holdout split; proxies; `mega val` on the baseline and on a frozen-DINOVOL probe |
-| Dec 13-15 | **M1 degradation model** fitted on the 24 pair regions (PSF, noise PSD, rings); synthetic 9 um Paris 4; validated: synthetic vs real 9 um statistics on the pairs |
+| Dec 13-15 | **M1 degradation model** (augmentation and synthetic SSL views; no longer the bridge to 9 um: Paris 4 has a real 7.91 um scan) fitted on the 24 pair regions (PSF, noise PSD, rings); synthetic 9 um Paris 4; validated: synthetic vs real 9 um statistics on the pairs |
 | Dec 14-16 | **M2 SSL trainer** in nwc: DINO + iBOT + masked reconstruction + cross-resolution views + up-res head; data-parallel, resume from NWC_CKPT_DIR / TRAIN_RESUME_URL; box logging; smoke run on gpu1, then 1 vast instance |
 | Dec 16-27 | **M3 SSL pretraining** (desk GPUs + vast); probe on the harness every ~12 h; stop or change the loss mix on the probe trend |
 | Dec 19-24 | **M4 ink head v1** on an interim SSL checkpoint (Paris 4, partial freeze, randomisation, histogram matching); baseline scored alongside |
