@@ -4,12 +4,12 @@
    mega pair TDIR FIXED_ZARR MOVING_ZARR CZ CY CX S OUTDIR [--teacher CKPT] [--sub FS] [--fine F] [--no-ink9]
      TDIR: a transform directory (transform.json, field.json, field.f32); FIXED_ZARR / MOVING_ZARR: level-0 u8 arrays of its fixed
      and moving scans (local copies holding at least the chunks the crop needs). The fixed crop is S^3 centred at (CZ, CY, CX)
-     (fixed level-0 voxels). Writes to OUTDIR:
-       ct9.u8      [S]^3 the fixed scan's crop (the net's input)
-       ct2.u8      [FS F]^3 the moving scan's CT on the fixed grid refined F times (default 4: ~2.3 um), over the central FS^3
+     (fixed level-0 voxels). Writes to OUTDIR (volumes zstd-compressed u8, C order z y x):
+       ct9.u8.zst  [S]^3 the fixed scan's crop (the net's input)
+       ct2.u8.zst  [FS F]^3 the moving scan's CT on the fixed grid refined F times (default 4: ~2.3 um), over the central FS^3
                    (default 64) of the crop: the super-resolution target
-       ink2.u8     [FS F]^3 the teacher's ink probability x 255 on the same fine grid (with --teacher)
-       ink9.u8     [S]^3 the teacher's ink probability x 255 averaged over 2^3 points of each fixed voxel (with --teacher; not with
+       ink2.u8.zst [FS F]^3 the teacher's ink probability x 255 on the same fine grid (with --teacher)
+       ink9.u8.zst [S]^3 the teacher's ink probability x 255 averaged over 2^3 points of each fixed voxel (with --teacher; not with
                    --no-ink9, which runs the teacher on the sub-window's moving region only)
        boxes.txt   the fixed and moving boxes read, for build/reserved (SCROLL SCAN Z0 Y0 X0 Z1 Y1 X1)
        pair.json   the parameters and timings */
@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zstd.h>
 #include "mega.h"
 
 typedef struct {
@@ -153,12 +154,27 @@ static void mbox(const xform *t, const double o[3], double s, int64_t pad, int64
     }
 }
 
+/* writes DIR/NAME; a NAME ending .zst is zstd-compressed (level 19: pairs are written once and fetched by every instance) */
 static int wfile(const char *dir, const char *name, const void *b, size_t n)
 {
     char p[1024];
     snprintf(p, sizeof p, "%s/%s", dir, name);
+    const size_t L = strlen(name);
+    void *z = nullptr;
+    if (L > 4 && !strcmp(name + L - 4, ".zst")) {
+        const size_t cap = ZSTD_compressBound(n);
+        z = malloc(cap);
+        ZSTD_CCtx *c = ZSTD_createCCtx();
+        ZSTD_CCtx_setParameter(c, ZSTD_c_compressionLevel, 19);
+        ZSTD_CCtx_setParameter(c, ZSTD_c_nbWorkers, 8);
+        const size_t r = ZSTD_compress2(c, z, cap, b, n);
+        ZSTD_freeCCtx(c);
+        if (ZSTD_isError(r)) return fprintf(stderr, "mega: zstd %s: %s\n", p, ZSTD_getErrorName(r)), free(z), -1;
+        b = z, n = r;
+    }
     FILE *f = fopen(p, "wb");
-    if (!f || fwrite(b, 1, n, f) != n) return fprintf(stderr, "mega: cannot write %s\n", p), -1;
+    if (!f || fwrite(b, 1, n, f) != n) return fprintf(stderr, "mega: cannot write %s\n", p), free(z), -1;
+    free(z);
     return fclose(f);
 }
 static uint8_t q8(double p) { return (uint8_t)(p <= 0 ? 0 : p >= 1 ? 255 : lround(255 * p)); }
@@ -200,7 +216,7 @@ int cmd_pair(int argc, char **argv)
     const int64_t fo[3] = {c[0] - S / 2, c[1] - S / 2, c[2] - S / 2}, S3 = S * S * S;
     uint8_t *ct9 = malloc((size_t)S3);
     if (nt_arr_read(fa, (int64_t[]){fo[0], fo[1], fo[2], S, S, S}, NT_D_U8, ct9)) return fprintf(stderr, "mega: %s\n", nt_data_error()), 1;
-    if (wfile(out, "ct9.u8", ct9, (size_t)S3)) return 1;
+    if (wfile(out, "ct9.u8.zst", ct9, (size_t)S3)) return 1;
     /* the sub-window's fine grid: fixed voxel centres at integers, fine point (a) of voxel v at v - 1/2 + (a + 1/2) / F */
     const int64_t so[3] = {c[0] - FS / 2, c[1] - FS / 2, c[2] - FS / 2}, NF = FS * F, NF3 = NF * NF * NF;
     const double scale = sqrt(fabs(t.Ai[0][0] * t.Ai[1][1] - t.Ai[0][1] * t.Ai[1][0]));   /* moving voxels per fixed voxel, ~ */
@@ -235,7 +251,7 @@ int cmd_pair(int argc, char **argv)
                 ct2[(z * NF + y) * NF + x] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : lround(v));
                 if (tp) ink2[(z * NF + y) * NF + x] = q8(sig(tri(tp, to, tn, m)));
             }
-    if (wfile(out, "ct2.u8", ct2, (size_t)NF3) || (tp && wfile(out, "ink2.u8", ink2, (size_t)NF3))) return 1;
+    if (wfile(out, "ct2.u8.zst", ct2, (size_t)NF3) || (tp && wfile(out, "ink2.u8.zst", ink2, (size_t)NF3))) return 1;
     if (tp && ink9) {
         uint8_t *i9 = malloc((size_t)S3);
         for (int64_t z = 0; z < S; z++)
@@ -251,7 +267,7 @@ int cmd_pair(int argc, char **argv)
                     }
                     i9[(z * S + y) * S + x] = q8(s / 8);
                 }
-        if (wfile(out, "ink9.u8", i9, (size_t)S3)) return 1;
+        if (wfile(out, "ink9.u8.zst", i9, (size_t)S3)) return 1;
         free(i9);
     }
     char b[2048];

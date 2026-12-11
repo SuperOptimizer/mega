@@ -1,13 +1,14 @@
 """viewpair.py OUTDIR: PNG of a pair's mid z slices: ct9 sub-window (nearest-upsampled), ct2, ink2, and ct9 full with ink9; plus
 registration agreement: correlation of ct9 with ct2 block-averaged to the fixed grid over the sub-window"""
-import json, sys, numpy as np
+import json, subprocess, sys, numpy as np
+def rd(path): return np.frombuffer(subprocess.run(["zstd", "-dqc", path], capture_output=True, check=True).stdout, np.uint8)
 from PIL import Image
 d = sys.argv[1]; j = json.load(open(d + "/pair.json"))
 S, FS, F = j["S"], j["sub"], j["fine"]; NF = FS * F
-ct9 = np.fromfile(d + "/ct9.u8", np.uint8).reshape(S, S, S)
-ct2 = np.fromfile(d + "/ct2.u8", np.uint8).reshape(NF, NF, NF)
-ink2 = np.fromfile(d + "/ink2.u8", np.uint8).reshape(NF, NF, NF)
-ink9 = np.fromfile(d + "/ink9.u8", np.uint8).reshape(S, S, S)
+ct9 = rd(d + "/ct9.u8.zst").reshape(S, S, S)
+ct2 = rd(d + "/ct2.u8.zst").reshape(NF, NF, NF)
+ink2 = rd(d + "/ink2.u8.zst").reshape(NF, NF, NF)
+ink9 = rd(d + "/ink9.u8.zst").reshape(S, S, S)
 a = S // 2 - FS // 2
 sub9 = ct9[a:a + FS, a:a + FS, a:a + FS].astype(float)
 blk = ct2.reshape(FS, F, FS, F, FS, F).mean((1, 3, 5))
