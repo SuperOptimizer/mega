@@ -1,23 +1,24 @@
-"""viewpair.py OUTDIR: PNG of a pair's mid z slices: ct9 sub-window (nearest-upsampled), ct2, ink2, and ct9 full with ink9; plus
-registration agreement: correlation of ct9 with ct2 block-averaged to the fixed grid over the sub-window"""
+"""viewpair.py OUTDIR: checks a `mega pair` region and writes OUTDIR/view.png. Prints, for each sub-window, the correlation of ct9
+with ct2 block-averaged to the fixed grid (registration: aligned vs one voxel off in x), and the ink fractions. PNG rows: per the
+first 4 sub-windows, ct9 (nearest-upsampled) | ct2 | ink2 at the middle z; last tile: the region's middle z with ink9 in red."""
 import json, subprocess, sys, numpy as np
-def rd(path): return np.frombuffer(subprocess.run(["zstd", "-dqc", path], capture_output=True, check=True).stdout, np.uint8)
 from PIL import Image
+def rd(path): return np.frombuffer(subprocess.run(["zstd", "-dqc", path], capture_output=True, check=True).stdout, np.uint8)
+def r(u, v): u = u - u.mean(); v = v - v.mean(); return float((u * v).sum() / max(np.sqrt((u * u).sum() * (v * v).sum()), 1e-9))
 d = sys.argv[1]; j = json.load(open(d + "/pair.json"))
-S, FS, F = j["S"], j["sub"], j["fine"]; NF = FS * F
-ct9 = rd(d + "/ct9.u8.zst").reshape(S, S, S)
-ct2 = rd(d + "/ct2.u8.zst").reshape(NF, NF, NF)
-ink2 = rd(d + "/ink2.u8.zst").reshape(NF, NF, NF)
-ink9 = rd(d + "/ink9.u8.zst").reshape(S, S, S)
-a = S // 2 - FS // 2
-sub9 = ct9[a:a + FS, a:a + FS, a:a + FS].astype(float)
-blk = ct2.reshape(FS, F, FS, F, FS, F).mean((1, 3, 5))
-def r(u, v): u = u - u.mean(); v = v - v.mean(); return float((u * v).sum() / np.sqrt((u * u).sum() * (v * v).sum()))
-print("ct9 vs ct2 (block-averaged) r %.3f; shifted by 1 voxel in x: r %.3f" % (r(sub9, blk), r(sub9[:, :, 1:], blk[:, :, :-1])))
-print("ink9 fraction > 0.5: %.4f, ink2: %.4f" % ((ink9 > 127).mean(), (ink2 > 127).mean()))
-z = NF // 2
-up = np.kron(sub9[FS // 2], np.ones((F, F))).astype(np.uint8)
-row = np.concatenate([up, ct2[z], ink2[z]], 1)
-over = np.stack([ct9[S // 2]] * 3, -1).astype(float); over[..., 0] = np.maximum(over[..., 0], ink9[S // 2])
-im = Image.fromarray(row); im2 = Image.fromarray(over.astype(np.uint8)).resize((NF, NF))
-c = Image.new("RGB", (row.shape[1] + NF, NF)); c.paste(im.convert("RGB"), (0, 0)); c.paste(im2, (row.shape[1], 0)); c.save(d + "/view.png")
+R, FS, F = j["R"], j["sub"], j["fine"]; NF = FS * F
+ct9 = rd(d + "/ct9.u8.zst").reshape(R, R, R); ink9 = rd(d + "/ink9.u8.zst").reshape(R, R, R)
+print("%s: ink9 > 0.5 %.4f" % (d, (ink9 > 127).mean()))
+rows = []
+for k, (z0, y0, x0) in enumerate(j["subs_zyx"]):
+    ct2 = rd(d + "/sub%02d_ct2.u8.zst" % k).reshape(NF, NF, NF); ink2 = rd(d + "/sub%02d_ink2.u8.zst" % k).reshape(NF, NF, NF)
+    s9 = ct9[z0:z0 + FS, y0:y0 + FS, x0:x0 + FS].astype(float)
+    blk = ct2.reshape(FS, F, FS, F, FS, F).mean((1, 3, 5))
+    print("  sub%02d at %s: r %.3f (one voxel off %.3f), ink2 %.4f" % (k, [z0, y0, x0], r(s9, blk), r(s9[:, :, 1:], blk[:, :, :-1]), (ink2 > 127).mean()))
+    if k < 4:
+        rows.append(np.concatenate([np.kron(s9[FS // 2], np.ones((F, F))).astype(np.uint8), ct2[NF // 2], ink2[NF // 2]], 1))
+ov = np.stack([ct9[R // 2]] * 3, -1).astype(float); ov[..., 0] = np.maximum(ov[..., 0], ink9[R // 2])
+ov = np.array(Image.fromarray(ov.astype(np.uint8)).resize((NF * len(rows), NF * len(rows)) if rows else (R, R)))
+left = np.concatenate(rows, 0) if rows else np.zeros((R, 0), np.uint8)
+c = Image.new("RGB", (left.shape[1] + ov.shape[1], max(left.shape[0], ov.shape[0])))
+c.paste(Image.fromarray(left).convert("RGB"), (0, 0)); c.paste(Image.fromarray(ov), (left.shape[1], 0)); c.save(d + "/view.png")
