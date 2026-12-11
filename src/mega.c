@@ -4,6 +4,12 @@
    mega box CKPT ZARR Z Y X N OUT.f32      ink logits over the N^3 box at (Z, Y, X) of a u8 zarr (level-0 voxels): 256^3 windows
             [--tile T] [--step F]          F of a tile apart (default 0.5), each normalised on its own (percentile_minmax, p1 / p99),
                                            blended with a gaussian (sigma T / 8), as villa's inference does
+   mega bench CKPT --ct ZARR --target ZARR --box Z Y X N [--side S] [--batch B] [--steps K] [--warm W] [--val-every V] [--lr LR]
+                                           the fixed training benchmark: the dino_guided net fine-tuned (AdamW) on random S^3 crops of
+                                           the box, its target the TARGET zarr's u8 / 255 (e.g. a published prediction: distillation),
+                                           soft BCE + dice; prints step ms and input Mvox/s over the steps after W, and every V steps the
+                                           dice of p > 0.5 against the target on 4 fixed crops (seeded; same crops every run). With
+                                           --infer it times inference instead (forward only, Mvox/s of input).
    CKPT: a ink_3d_dino_guided checkpoint (its "ema_model" weights). */
 #include <math.h>
 #include <stdio.h>
@@ -134,10 +140,125 @@ static int cmd_box(int argc, char **argv)
     return 0;
 }
 
+/* a crop of the box: u8 CT normalised into x, the target / 255 into t (either may be null) */
+static int crop2(nt_arr *ct, nt_arr *tg, const int64_t o[3], int64_t S, float *x, float *t, uint8_t *u)
+{
+    const int64_t c[6] = {o[0], o[1], o[2], S, S, S}, n = S * S * S;
+    if (x) {
+        if (nt_arr_read(ct, c, NT_D_U8, u)) return fprintf(stderr, "mega: read: %s\n", nt_data_error()), -1;
+        resenc_norm_pct(u, n, x, 1.0, 99.0);
+    }
+    if (t) {
+        if (nt_arr_read(tg, c, NT_D_U8, u)) return fprintf(stderr, "mega: read: %s\n", nt_data_error()), -1;
+        for (int64_t i = 0; i < n; i++) t[i] = (float)u[i] / 255.0f;
+    }
+    return 0;
+}
+static uint64_t rng(uint64_t *s)
+{
+    *s ^= *s << 13, *s ^= *s >> 7, *s ^= *s << 17;
+    return *s;
+}
+static int cmp_d(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+
+static int cmd_bench(int argc, char **argv)
+{
+    const char *ckpt = argc > 2 ? argv[2] : nullptr, *ctp = nullptr, *tgp = nullptr;
+    int64_t o[3] = {0}, N = 0, S = 256;
+    int B = 1, steps = 20, warm = 3, ve = 0, infer = 0;
+    double lr = 1e-4;
+    for (int i = 3; i < argc; i++) {
+        if (!strcmp(argv[i], "--ct") && i + 1 < argc) ctp = argv[++i];
+        else if (!strcmp(argv[i], "--target") && i + 1 < argc) tgp = argv[++i];
+        else if (!strcmp(argv[i], "--box") && i + 4 < argc) o[0] = atoll(argv[++i]), o[1] = atoll(argv[++i]), o[2] = atoll(argv[++i]), N = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--side") && i + 1 < argc) S = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--batch") && i + 1 < argc) B = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--steps") && i + 1 < argc) steps = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--warm") && i + 1 < argc) warm = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--val-every") && i + 1 < argc) ve = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--lr") && i + 1 < argc) lr = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--infer")) infer = 1;
+        else return fprintf(stderr, "mega bench: unknown %s\n", argv[i]), 2;
+    }
+    if (!ckpt || !ctp || (!tgp && !infer) || N < S) return fprintf(stderr, "usage: see src/mega.c (mega bench)\n"), 2;
+    nt_arr *ct = nt_arr_open(ctp), *tg = tgp ? nt_arr_open(tgp) : nullptr;
+    if (!ct || (tgp && !tg)) return fprintf(stderr, "mega: %s\n", nt_data_error()), 1;
+    const int64_t n = S * S * S, nb = (int64_t)B * n;
+    float *x = malloc(sizeof *x * (size_t)nb), *t = malloc(sizeof *t * (size_t)nb), *y = malloc(sizeof *y * (size_t)n);
+    uint8_t *u = malloc((size_t)n);
+    uint64_t seed = 0x9E3779B97F4A7C15ull;
+    const resenc_cfg *c = &RESENC_DINO_GUIDED;
+    nt_opt opt = {0};
+    int loaded = 0;
+    double *ms = malloc(sizeof *ms * (size_t)(steps + 1));
+    int nms = 0;
+    const int64_t vo[4][3] = {{0, 0, 0}, {N - S, N - S, 0}, {N - S, 0, N - S}, {0, N - S, N - S}};
+    for (int st = 0; st < steps; st++) {
+        const double t0 = now();   /* (end to end: the crops' read and normalisation included) */
+        for (int b = 0; b < B; b++) {   /* random crops of the box (a pure function of the seed) */
+            int64_t q[3];
+            for (int k = 0; k < 3; k++) q[k] = o[k] + (int64_t)(rng(&seed) % (uint64_t)(N - S + 1));
+            if (crop2(ct, tg, q, S, x + b * n, infer ? nullptr : t + b * n, u)) return 1;
+        }
+        nt_step_begin();
+        nt in = nt_input(NT_F32, 5, (int64_t[]){B, 1, S, S, S}, x);
+        nt h[RESENC_MAXH];
+        resenc_forward(c, in, h);
+        if (!loaded) {
+            if (nt_load_pt(ckpt, "ema_model", nullptr) != resenc_params(nullptr, nullptr)) return fprintf(stderr, "mega: %s: not every parameter loaded\n", ckpt), 1;
+            loaded = 1;
+        }
+        float loss = 0;
+        if (infer) nt_out(nt_sum_all(h[0]), &loss);
+        else {
+            const int np = resenc_params(nullptr, nullptr);
+            nt *p = malloc(sizeof *p * (size_t)np), *g = malloc(sizeof *g * (size_t)np);
+            resenc_params(p, nullptr);
+            if (!opt.n) nt_opt_init(&opt, NT_ADAMW, np, p), opt.lr = lr, opt.wd = 0;
+            nt l = nt_soft_bce_dice(h[0], nt_input(NT_F32, 5, (int64_t[]){B, 1, S, S, S}, t), nullptr, 1.0, 1.0);
+            nt_out(l, &loss);
+            nt_grad(l, np, p, g);
+            nt_opt_step(&opt, g);
+            free(p), free(g);
+        }
+        nt_step_end();
+        const double dt = now() - t0;
+        if (st >= warm) ms[nms++] = 1e3 * dt;
+        printf("step %d %s %.5f %.1f ms\n", st, infer ? "sum" : "loss", loss, 1e3 * dt);
+        if (!infer && ve && (st + 1) % ve == 0) {   /* dice of p > 0.5 against the target on the fixed crops */
+            double inter = 0, sp = 0, stt = 0;
+            for (int v = 0; v < 4; v++) {
+                int64_t q[3] = {o[0] + vo[v][0], o[1] + vo[v][1], o[2] + vo[v][2]};
+                if (crop2(ct, tg, q, S, x, t, u)) return 1;
+                nt_step_begin();
+                nt hv[RESENC_MAXH];
+                resenc_forward(c, nt_input(NT_F32, 5, (int64_t[]){1, 1, S, S, S}, x), hv);
+                nt_out(hv[0], y);
+                nt_step_end();
+                for (int64_t i = 0; i < n; i++) {
+                    const int a = y[i] > 0, bb = t[i] > 0.5f;
+                    inter += a && bb, sp += a, stt += bb;
+                }
+            }
+            printf("val step %d dice %.4f (4 fixed %lld^3 crops of the box vs target > 0.5)\n", st + 1, 2 * inter / (sp + stt > 0 ? sp + stt : 1), (long long)S);
+        }
+    }
+    if (nms) {
+        qsort(ms, (size_t)nms, sizeof *ms, cmp_d);
+        double sum = 0;
+        for (int i = 0; i < nms; i++) sum += ms[i];
+        const double med = ms[nms / 2];
+        printf("mega bench %s: side %lld batch %d: step ms min %.1f median %.1f mean %.1f over %d; %.2f Mvox/s (input, at the median); %.0f steps/h\n",
+               infer ? "infer" : "train", (long long)S, B, ms[0], med, sum / nms, nms, (double)nb / 1e6 / (med / 1e3), 3.6e6 / med);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && !strcmp(argv[1], "cmp")) return cmd_cmp(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "box")) return cmd_box(argc, argv);
-    fprintf(stderr, "usage: mega cmp|box ... (see src/mega.c)\n");
+    if (argc >= 2 && !strcmp(argv[1], "bench")) return cmd_bench(argc, argv);
+    fprintf(stderr, "usage: mega cmp|box|bench ... (see src/mega.c)\n");
     return 2;
 }
