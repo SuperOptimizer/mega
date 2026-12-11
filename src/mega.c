@@ -10,6 +10,7 @@
                                            soft BCE + dice; prints step ms and input Mvox/s over the steps after W, and every V steps the
                                            dice of p > 0.5 against the target on 4 fixed crops (seeded; same crops every run). With
                                            --infer it times inference instead (forward only, Mvox/s of input).
+   mega pair ...                           a registered 9 um / 2.4 um training pair with teacher ink (src/pair.c)
    CKPT: a ink_3d_dino_guided checkpoint (its "ema_model" weights). */
 #include <math.h>
 #include <stdio.h>
@@ -19,8 +20,9 @@
 #include "nt.h"
 #include "nt_data.h"
 #include "resenc.h"
+#include "mega.h"
 
-static double now(void)
+double now(void)
 {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -77,25 +79,21 @@ static int cmd_cmp(int argc, char **argv)
     return 0;
 }
 
-static int cmd_box(int argc, char **argv)
+/* the teacher's ink logits over the region o + [0, n) of a u8 zarr: T^3 windows `step` of a tile apart along each axis (the last at
+   n - T; nnU-Net's sliding window), each normalised on its own (percentile_minmax, p1 / p99), blended with a gaussian (sigma T / 8),
+   as villa's inference does. out: n[0] n[1] n[2] floats. Returns the windows run, or -1. */
+int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const int64_t n[3], int64_t T, double step, float *out)
 {
-    if (argc < 9) return fprintf(stderr, "usage: mega box CKPT ZARR Z Y X N OUT.f32 [--tile T] [--step F]\n"), 2;
-    const char *ckpt = argv[2], *out = argv[8];
-    const int64_t o[3] = {atoll(argv[4]), atoll(argv[5]), atoll(argv[6])}, N = atoll(argv[7]);
-    int64_t T = 256;
-    double step = 0.5;
-    for (int i = 9; i < argc; i++) {
-        if (!strcmp(argv[i], "--tile") && i + 1 < argc) T = atoll(argv[++i]);
-        else if (!strcmp(argv[i], "--step") && i + 1 < argc) step = atof(argv[++i]);
+    int64_t ns[3], pos[3][256];
+    for (int k = 0; k < 3; k++) {
+        if (n[k] < T) return fprintf(stderr, "mega: region %lld under the tile %lld\n", (long long)n[k], (long long)T), -1;
+        ns[k] = (int64_t)ceil((double)(n[k] - T) / ((double)T * step)) + 1;
+        if (ns[k] > 256) return fprintf(stderr, "mega: region too large\n"), -1;
+        for (int64_t i = 0; i < ns[k]; i++) pos[k][i] = ns[k] > 1 ? (int64_t)llround((double)i * (double)(n[k] - T) / (double)(ns[k] - 1)) : 0;
     }
-    if (N < T) return fprintf(stderr, "mega box: N %lld under the tile %lld\n", (long long)N, (long long)T), 2;
-    nt_arr *a = nt_arr_open(argv[3]);
-    if (!a) return fprintf(stderr, "mega: %s: %s\n", argv[3], nt_data_error()), 1;
-    /* window origins along an axis: evenly spaced, the last at N - T (nnU-Net's compute_steps_for_sliding_window) */
-    const int64_t T3 = T * T * T, ns = (int64_t)ceil((double)(N - T) / ((double)T * step)) + 1;
-    int64_t pos[256];
-    for (int64_t i = 0; i < ns; i++) pos[i] = ns > 1 ? (int64_t)llround((double)i * (double)(N - T) / (double)(ns - 1)) : 0;
+    const int64_t T3 = T * T * T, N3 = n[0] * n[1] * n[2];
     float *g = malloc(sizeof *g * (size_t)T3), *x = malloc(sizeof *x * (size_t)T3), *y = malloc(sizeof *y * (size_t)T3);
+    float *wsum = calloc((size_t)N3, sizeof *wsum);
     uint8_t *u = malloc((size_t)T3);
     {   /* gaussian importance (sigma T / 8, max 1, zeros raised to the smallest positive) */
         const double sg = (double)T / 8, c = (double)(T - 1) / 2;
@@ -109,33 +107,51 @@ static int cmd_box(int argc, char **argv)
                 }
         for (int64_t i = 0; i < T3; i++) g[i] = g[i] > 0 ? g[i] : (float)mn;
     }
-    const int64_t N3 = N * N * N;
-    float *acc = calloc((size_t)N3, sizeof *acc), *wsum = calloc((size_t)N3, sizeof *wsum);
-    const double t0 = now();
-    double tfirst = 0;
+    memset(out, 0, sizeof *out * (size_t)N3);
     int64_t nw = 0;
-    for (int64_t iz = 0; iz < ns; iz++)
-        for (int64_t iy = 0; iy < ns; iy++)
-            for (int64_t ix = 0; ix < ns; ix++) {
-                const int64_t crop[6] = {o[0] + pos[iz], o[1] + pos[iy], o[2] + pos[ix], T, T, T};
-                if (nt_arr_read(a, crop, NT_D_U8, u)) return fprintf(stderr, "mega: read: %s\n", nt_data_error()), 1;
+    for (int64_t iz = 0; iz < ns[0]; iz++)
+        for (int64_t iy = 0; iy < ns[1]; iy++)
+            for (int64_t ix = 0; ix < ns[2]; ix++) {
+                const int64_t crop[6] = {o[0] + pos[0][iz], o[1] + pos[1][iy], o[2] + pos[2][ix], T, T, T};
+                if (nt_arr_read(a, crop, NT_D_U8, u)) return fprintf(stderr, "mega: read: %s\n", nt_data_error()), -1;
                 resenc_norm_pct(u, T3, x, 1.0, 99.0);
                 run(ckpt, x, T, y);
-                if (!nw++) tfirst = now() - t0;
+                nw++;
                 for (int64_t z = 0; z < T; z++)
                     for (int64_t yy = 0; yy < T; yy++) {
-                        const int64_t d = ((pos[iz] + z) * N + pos[iy] + yy) * N + pos[ix], s = (z * T + yy) * T;
-                        for (int64_t xx = 0; xx < T; xx++) acc[d + xx] += g[s + xx] * y[s + xx], wsum[d + xx] += g[s + xx];
+                        const int64_t d = ((pos[0][iz] + z) * n[1] + pos[1][iy] + yy) * n[2] + pos[2][ix], s = (z * T + yy) * T;
+                        for (int64_t xx = 0; xx < T; xx++) out[d + xx] += g[s + xx] * y[s + xx], wsum[d + xx] += g[s + xx];
                     }
             }
-    for (int64_t i = 0; i < N3; i++) acc[i] /= wsum[i];
+    for (int64_t i = 0; i < N3; i++) out[i] /= wsum[i];
+    free(g), free(x), free(y), free(wsum), free(u);
+    return nw;
+}
+
+static int cmd_box(int argc, char **argv)
+{
+    if (argc < 9) return fprintf(stderr, "usage: mega box CKPT ZARR Z Y X N OUT.f32 [--tile T] [--step F]\n"), 2;
+    const char *ckpt = argv[2], *out = argv[8];
+    const int64_t o[3] = {atoll(argv[4]), atoll(argv[5]), atoll(argv[6])}, N = atoll(argv[7]), n[3] = {N, N, N};
+    int64_t T = 256;
+    double step = 0.5;
+    for (int i = 9; i < argc; i++) {
+        if (!strcmp(argv[i], "--tile") && i + 1 < argc) T = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--step") && i + 1 < argc) step = atof(argv[++i]);
+    }
+    nt_arr *a = nt_arr_open(argv[3]);
+    if (!a) return fprintf(stderr, "mega: %s: %s\n", argv[3], nt_data_error()), 1;
+    const int64_t N3 = N * N * N;
+    float *acc = malloc(sizeof *acc * (size_t)N3);
+    const double t0 = now();
+    const int64_t nw = teacher_region(ckpt, a, o, n, T, step, acc);
+    if (nw < 0) return 1;
     FILE *f = fopen(out, "wb");
     if (!f || fwrite(acc, sizeof *acc, (size_t)N3, f) != (size_t)N3) return fprintf(stderr, "mega: cannot write %s\n", out), 1;
     fclose(f);
     const double tt = now() - t0;
-    printf("mega box: %lld^3 at (%lld, %lld, %lld), %lld windows of %lld^3, %.1f s (first %.1f s; then %.2f s a window, %.2f Mvox/s of output)\n",
-           (long long)N, (long long)o[0], (long long)o[1], (long long)o[2], (long long)nw, (long long)T, tt, tfirst,
-           nw > 1 ? (tt - tfirst) / (double)(nw - 1) : 0.0, nw > 1 ? (double)N3 / 1e6 / (tt - tfirst) * (double)(nw - 1) / (double)nw : 0.0);
+    printf("mega box: %lld^3 at (%lld, %lld, %lld), %lld windows of %lld^3, %.1f s (%.2f s a window, %.2f Mvox/s of output; the first compiles)\n",
+           (long long)N, (long long)o[0], (long long)o[1], (long long)o[2], (long long)nw, (long long)T, tt, tt / (double)nw, (double)N3 / 1e6 / tt);
     nt_arr_close(a);
     return 0;
 }
@@ -259,6 +275,7 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "cmp")) return cmd_cmp(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "box")) return cmd_box(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "bench")) return cmd_bench(argc, argv);
-    fprintf(stderr, "usage: mega cmp|box|bench ... (see src/mega.c)\n");
+    if (argc >= 2 && !strcmp(argv[1], "pair")) return cmd_pair(argc, argv);
+    fprintf(stderr, "usage: mega cmp|box|bench|pair ... (see src/mega.c)\n");
     return 2;
 }

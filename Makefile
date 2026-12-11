@@ -10,7 +10,7 @@ CFLAGS = -static -std=c23 -Wall -Wextra -Wconversion -Werror -O2 -march=native -
          -Isrc -I$(NWC)/include -isystem $(CUDA)/include -isystem $(EXT)/include
 LIBS = -L$(CUDA)/lib64 -L$(EXT)/lib -lcudart -lblosc -lzstd -llz4 -lz -lm -lpthread
 NWCLIB = $(NWC)/build/libnwc.a
-SRC = src/resenc.c
+SRC = src/resenc.c src/pair.c
 
 all: $(B)/reserved $(B)/mega
 
@@ -18,7 +18,7 @@ $(B)/reserved: tools/reserved.c
 	@mkdir -p $(B)
 	$(MCC) -std=c23 -Wall -Wextra -Wconversion -Werror -O2 -g -D_GNU_SOURCE $< -o $@
 
-$(B)/mega: src/mega.c $(SRC) $(NWCLIB) Makefile
+$(B)/mega: src/mega.c $(SRC) src/*.h $(NWCLIB) Makefile
 	@mkdir -p $(B)
 	$(MCC) $(CFLAGS) -o $@ src/mega.c $(SRC) $(NWCLIB) $(LIBS)
 
