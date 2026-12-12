@@ -14,6 +14,17 @@ SRC = src/resenc.c src/pair.c src/status.c
 
 all: $(B)/reserved $(B)/mega
 
+# With microbuild on PATH or in ~/.local/bin (github.com/SuperOptimizer/microbuild; or MB=path) and B=build, the two
+# programs come from BUILD (the same commands and bytes, cached by content); MB= or not installed: the rules below.
+# nwc's library is made by nwc's own make first either way (FORCE).
+MB ?= $(firstword $(shell command -v microbuild 2>/dev/null) $(wildcard $(HOME)/.local/bin/microbuild))
+ifneq ($(and $(strip $(MB)),$(filter build,$(B))),)
+$(B)/reserved $(B)/mega: mb ;
+mb: $(NWCLIB)
+	@MCC='$(MCC)' NWC='$(NWC)' CUDA='$(CUDA)' EXT='$(EXT)' MEGA_SHA='$(shell git rev-parse --short=12 HEAD 2>/dev/null)$(shell git diff --quiet HEAD 2>/dev/null || echo +)' \
+	  NWC_SHA='$(shell git -C $(NWC) rev-parse --short=12 HEAD 2>/dev/null)' $(MB) $(if $(findstring s,$(firstword -$(MAKEFLAGS))),-s) $(patsubst -j,,$(filter -j%,$(MAKEFLAGS))) :default
+.PHONY: mb
+else
 $(B)/reserved: tools/reserved.c
 	@mkdir -p $(B)
 	$(MCC) -std=c23 -Wall -Wextra -Wconversion -Werror -O2 -g -D_GNU_SOURCE $< -o $@
@@ -22,6 +33,8 @@ $(B)/mega: src/mega.c $(SRC) src/*.h $(NWCLIB) Makefile
 	@mkdir -p $(B)
 	$(MCC) $(CFLAGS) -DMEGA_SHA='"$(shell git rev-parse --short=12 HEAD 2>/dev/null)$(shell git diff --quiet HEAD 2>/dev/null || echo +)"' \
 	  -DNWC_SHA='"$(shell git -C $(NWC) rev-parse --short=12 HEAD 2>/dev/null)"' -o $@ src/mega.c $(SRC) $(NWCLIB) $(LIBS)
+
+endif
 
 # nwc's library: its own Makefile (the same mcc) decides what is stale, every build
 $(NWCLIB): FORCE
