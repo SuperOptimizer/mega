@@ -1,17 +1,19 @@
 """fragfetchir.py VOLPKG_URL SURFDIR ZARR LEVEL DST: a fragment with IR for the dense-IR ink targets (Frag1-4: training; 5-6 stay
 validation only): the surface map and its images (SURFDIR/{result.ppm, ir.png, inklabels.png, mask.png}) and, of the CT zarr's
-pyramid level LEVEL, only the chunks within 2 chunks of the surface (the fragment is a thin sheet), into DST/{...,volsrc.zarr}.
+pyramid level LEVEL (6th argument: other names for those four files), only the chunks within 2 chunks of the surface (the fragment is a thin sheet), into DST/{...,volsrc.zarr}.
 DST/fetch.json records the level and its voxel size factor (2^LEVEL of the surface map's voxels).
   e.g. fragfetchir.py https://dl.ash2txt.org/fragments/Frag1/PHercParis2Fr47.volpkg working/54keV_exposed_surface \\
                       volumes_zarr/54keV_3.24um_.zarr 1 /data/mega/frag/frag1"""
 import json, os, subprocess, sys
 import numpy as np
 U, SD, Z, L, D = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
+# optional 6th argument: other file names in SURFDIR, e.g. Frag4's "result.ppm=extras/X.ppm,ir.png=extras/X_ir.png,inklabels.png=X_inklabels.png,mask.png=X_mask.png"
+NAMES = dict(kv.split("=", 1) for kv in sys.argv[6].split(",")) if len(sys.argv) > 6 else {}
 os.makedirs(D + "/volsrc.zarr", exist_ok=True)
 def get(u, p):
     if not os.path.exists(p) or os.path.getsize(p) == 0: subprocess.run(["curl", "-sfL", "--retry", "3", "-o", p, u], check=True)
 for x in ["result.ppm", "ir.png", "inklabels.png", "mask.png"]:
-    get(f"{U}/{SD}/{x}", f"{D}/{x}")
+    get(f"{U}/{SD}/{NAMES.get(x, x)}", f"{D}/{x}")
 get(f"{U}/{Z}/{L}/.zarray", f"{D}/volsrc.zarr/.zarray")
 za = json.load(open(f"{D}/volsrc.zarr/.zarray")); ch = np.array(za["chunks"]); shp = np.array(za["shape"])
 # surface points (every 16th pixel) -> level-L voxels (z y x) -> chunk keys within 2 chunks
