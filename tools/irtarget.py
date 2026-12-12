@@ -10,8 +10,8 @@ in vol9 voxels) and vol9.zarr (9.362 um).
    1 at the p99.7 of ink-like pixels).
 2. The CT face: vol9 sampled along each surface point's normal (t = -6..+4); the papyrus side and depth are where the mean profile
    peaks (fragments: t -3..-2 on the -normal side). The face image (CT mean over the peak +-1) on the surface grid.
-3. Registration check: tile NCC (128 px tiles of the surface grid, gradient magnitudes) of the CT face against the IR ink map:
-   shifts and their median / p90 (um). (The non-rigid fix, fragir's reg2d port, comes next if the residual needs it.)
+3. Registration check: the IR ink map shifted (+-8 grid px, 9.7 um each) against the CT face over the ink band (the ink's faint CT
+   signal): the correlation peak's shift, globally and per 384 px tile (median / p90, um). (The non-rigid fix, fragir's reg2d port, comes next if the residual needs it.)
 4. Targets: per surface point the IR ink (3x3 canvas mean), a confidence (inside the mask, >= 60 um from its edge), and a 3D target
    zarr on vol9's grid: ink splatted along the normal over the papyrus-side depth band (peak -1 .. peak +1), u8 = 1 + 254 ink,
    0 = no target (FRAGDIR/irtarget.zarr; irconf.zarr: 255 confident).
@@ -62,7 +62,7 @@ edge = distance_transform_edt(mb) * px >= 60
 S = np.load(D + "/surf.npz")
 ij = S["ij"]; pos = S["pos"]; nrm = S["nrm"]
 cv, cu = np.minimum(ij[:, 0] * STEP // 2, irink.shape[0] - 1), np.minimum(ij[:, 1] * STEP // 2, irink.shape[1] - 1)
-ir_pt = irink[cv, cu].astype(np.float32); conf = edge[cv, cu]
+ir_pt = irink[cv, cu].astype(np.float32); conf = edge[cv, cu]; ir_flat = inv[cv, cu].astype(np.float32)
 
 # 2. the CT profile along the normal
 v9 = zarr.open(D + "/vol9.zarr", mode="r")
@@ -117,27 +117,33 @@ face = np.zeros(sh, np.float32); irg = np.zeros(sh, np.float32); fm = np.zeros(s
 fv = prof[[list(ts).index(t) for t in band if t in ts]].mean(0)
 face[ij[sel, 0], ij[sel, 1]] = fv; fm[ij[sel, 0], ij[sel, 1]] = True
 face = ncv(face, fm.astype(np.float32), 1.0)
-irg[ij[:, 0], ij[:, 1]] = ir_pt
-g1 = np.hypot(sobel(gaussian_filter(face, 1.5), 0), sobel(gaussian_filter(face, 1.5), 1)); g2 = np.hypot(sobel(gaussian_filter(irg, 1.5), 0), sobel(gaussian_filter(irg, 1.5), 1))
+ink_img = np.zeros(sh, np.float32); ink_img[ij[:, 0], ij[:, 1]] = ir_pt
 full = np.zeros(sh, bool); full[ij[:, 0], ij[:, 1]] = True
-T_, R_ = 128, 12
-sh_list = []
-for a in range(0, sh[0] - T_, T_):
-    for c in range(0, sh[1] - T_, T_):
-        if full[a:a + T_, c:c + T_].mean() < 0.8: continue
-        A = g1[a:a + T_, c:c + T_]; best = (-2, 0, 0)
-        for dy in range(-R_, R_ + 1, 2):
-            for dx in range(-R_, R_ + 1, 2):
-                a2, c2 = a + dy, c + dx
-                if a2 < 0 or c2 < 0 or a2 + T_ > sh[0] or c2 + T_ > sh[1]: continue
-                Bm = g2[a2:a2 + T_, c2:c2 + T_]
-                r_ = np.corrcoef(A.ravel(), Bm.ravel())[0, 1]
-                if r_ > best[0]: best = (r_, dy, dx)
-        sh_list.append(best)
-if sh_list:
-    arr = np.array(sh_list); d = np.hypot(arr[:, 1], arr[:, 2]) * STEP * PX
-    res["reg_tiles"] = len(arr); res["reg_ncc_median"] = round(float(np.median(arr[:, 0])), 3)
-    res["reg_shift_um_median"] = round(float(np.median(d)), 1); res["reg_shift_um_p90"] = round(float(np.percentile(d, 90)), 1)
+cm = np.zeros(sh, bool); cm[ij[sel, 0], ij[sel, 1]] = conf[sel]
+# the IR ink map shifted against the CT face (the ink's faint CT signal): the correlation peak's shift, globally and per 384 px tile
+def corr_at(dy, dx, r0, r1, c0, c1):
+    a0, a1, b0_, b1_ = max(r0, -dy, 0), min(r1, sh[0] - dy, sh[0]), max(c0, -dx, 0), min(c1, sh[1] - dx, sh[1])
+    if a1 - a0 < 16 or b1_ - b0_ < 16: return np.nan
+    f = face[a0:a1, b0_:b1_]; k = ink_img[a0 + dy:a1 + dy, b0_ + dx:b1_ + dx]; m_ = cm[a0:a1, b0_:b1_] & fm[a0:a1, b0_:b1_]
+    if m_.sum() < 2000: return np.nan
+    return float(np.corrcoef(f[m_], k[m_])[0, 1])
+RS = 8
+def best(r0, r1, c0, c1):
+    g = np.array([[corr_at(dy, dx, r0, r1, c0, c1) for dx in range(-RS, RS + 1)] for dy in range(-RS, RS + 1)])
+    if np.all(np.isnan(g)): return None
+    i = np.nanargmax(g); dy, dx = np.unravel_index(i, g.shape)
+    return float(g[dy, dx]), int(dy - RS), int(dx - RS), float(g[RS, RS])
+gb = best(0, sh[0], 0, sh[1])
+if gb:
+    res["reg_global"] = {"corr_at_0": round(gb[3], 4), "corr_best": round(gb[0], 4), "shift_um": [round(gb[1] * STEP * PX, 1), round(gb[2] * STEP * PX, 1)]}
+tl = []
+for r0 in range(0, sh[0], 384):
+    for c0 in range(0, sh[1], 384):
+        t_ = best(r0, min(r0 + 384, sh[0]), c0, min(c0 + 384, sh[1]))
+        if t_ and t_[0] > 0.02: tl.append(t_)
+if tl:
+    d = np.array([np.hypot(t_[1], t_[2]) for t_ in tl]) * STEP * PX
+    res["reg_tiles"] = len(tl); res["reg_shift_um_median"] = round(float(np.median(d)), 1); res["reg_shift_um_p90"] = round(float(np.percentile(d, 90)), 1)
 np.savez_compressed(D + "/irt.npz", pos=pos, nrm=nrm, ir_ink=ir_pt.astype(np.float16), conf=conf, ij=ij, shape=S["shape"])
 json.dump(res, open(D + "/irtarget.json", "w"), indent=1)
 print(D, json.dumps(res))
@@ -149,8 +155,9 @@ if PNG:
     Image.fromarray((irink * 255).astype(np.uint8)[::sc, ::sc]).save(D + "/irt_irink.png")
     Image.fromarray(n8(face, full)[::2, ::2]).save(D + "/irt_ctface.png")
     ov = np.stack([n8(face, full), n8(face, full), n8(face, full)], -1).astype(np.float32)
-    ov[..., 0] = np.maximum(ov[..., 0], irg * 255)
+    ink_img = np.zeros(sh, np.float32); ink_img[ij[:, 0], ij[:, 1]] = ir_pt
+    ov[..., 0] = np.maximum(ov[..., 0], ink_img * 255)
     Image.fromarray(ov.astype(np.uint8)[::2, ::2]).save(D + "/irt_overlay.png")
     if "ink" in S:
         lab = np.zeros(sh, np.uint8); lab[ij[:, 0], ij[:, 1]] = S["ink"] * 255
-        Image.fromarray(np.concatenate([(irg * 255).astype(np.uint8), lab], 1)[::2, ::2]).save(D + "/irt_vs_labels.png")
+        Image.fromarray(np.concatenate([(ink_img * 255).astype(np.uint8), lab], 1)[::2, ::2]).save(D + "/irt_vs_labels.png")
