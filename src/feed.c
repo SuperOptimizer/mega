@@ -22,7 +22,8 @@
    up to 32 voxels, flipped / transposed / gamma'd; 4 locals of 96^3 inside global 1 (also augmented); iBOT block masks over the
    24^3 patch tokens (30-50%); the stats (p1, p99, median, MAD of the u8 values); xres 0 (no cross-resolution pairs yet); the up-res
    window at (64, 64, 64) in global 1 for every sample (megadv takes one offset a micro-batch) with its target, the fine level
-   resampled on the x4 grid (256^3, 2.34 um), upw 1 where the block has it. A view made from a finer scan's pyramid (level > 0) gets
+   resampled on the x4 grid (256^3, 2.34 um), upw 1 where the block has it and the target agrees with global 1's window (4^3 means: correlation >= 0.6, mean ratio
+   0.6-1.6, as much papyrus; else upw 0: missing chunks or another scale are not trained on). A view made from a finer scan's pyramid (level > 0) gets
    M1's degradation (--deg, data/degmodel-v0.json: the anisotropic gaussian and the fitted noise spectrum and level; not the
    intensity curve, which was fitted to one scan) so it looks like a real ~9 um scan.
 
@@ -77,7 +78,7 @@ static FILE *logf_;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER, logmu = PTHREAD_MUTEX_INITIALIZER;
 static blk_t **pool;
 static atomic_int filled, stop;
-static atomic_llong seqn, files_done, claimed, blocks_done, bytes_fetched, rejected;
+static atomic_llong seqn, files_done, claimed, blocks_done, bytes_fetched, rejected, upskipped;
 /* M1 degradation */
 static double sig_xy = 0.6, sig_z = 0.8, level_bin = 32;
 static double sd_lv[16];
@@ -645,6 +646,7 @@ static int64_t count_files(void)
     return n;
 }
 
+static int upcheck(const uint8_t *ut, const uint8_t *g);
 static void *worker(void *arg)
 {
     uint64_t rng = SEED * 0xD1B54A32D192ED03ull + (uint64_t)(intptr_t)arg * 0x9E3779B97F4A7C15ull + 3;
@@ -695,8 +697,10 @@ static void *worker(void *arg)
                 double w[3];
                 for (int i = 0; i < 3; i++) w[i] = g1[i] + UPO * VS;
                 resample(k->f, k->fn, s->flum, k->fo_um, w, VS / UF, US, fv);
-                to_u8(fv, US, 0, &rng, buf + AOFF[6] + (int64_t)b * US * US * US, tmpf);
-                upw = 1;
+                uint8_t *ut = buf + AOFF[6] + (int64_t)b * US * US * US;
+                to_u8(fv, US, 0, &rng, ut, tmpf);
+                upw = upcheck(ut, gl) ? 1.0f : 0.0f;
+                if (!upw) memset(ut, 0, (size_t)US * US * US), upskipped++;
                 logbox(s, w, FS * VS);
             }
             memcpy(buf + AOFF[7] + (int64_t)b * 4, &upw, 4);
@@ -717,6 +721,31 @@ static void *worker(void *arg)
     ZSTD_freeCCtx(cc);
     free(buf), free(tmp8), free(fv), free(tmpf), free(z);
     return nullptr;
+}
+
+/* the up-res target must agree with global 1's window (its 4^3 means against the window's voxels): a target that is mostly
+   missing (chunks absent, outside the scan) or of another scale is dropped (upw 0) rather than trained on */
+static int upcheck(const uint8_t *ut, const uint8_t *g)
+{
+    double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+    int64_t nz = 0, gnz = 0, n = 0;
+    for (int64_t z = 0; z < FS; z++)
+        for (int64_t y = 0; y < FS; y++)
+            for (int64_t x = 0; x < FS; x++) {
+                double m = 0;
+                for (int a = 0; a < UF; a++)
+                    for (int b = 0; b < UF; b++)
+                        for (int c = 0; c < UF; c++) m += ut[((z * UF + a) * US + y * UF + b) * US + x * UF + c];
+                m /= UF * UF * UF;
+                const double v = g[((z + UPO) * G + y + UPO) * G + x + UPO];
+                nz += m > 0.5, gnz += v > 0, n++;
+                sa += m, sb += v, saa += m * m, sbb += v * v, sab += m * v;
+            }
+    if ((double)nz < 0.9 * (double)gnz) return 0;
+    const double cov = sab / (double)n - sa * sb / ((double)n * (double)n), va = saa / (double)n - sa * sa / ((double)n * (double)n),
+                 vb = sbb / (double)n - sb * sb / ((double)n * (double)n);
+    const double r = va > 1e-6 && vb > 1e-6 ? cov / sqrt(va * vb) : 0, ratio = sb > 0 ? sa / sb : 0;
+    return r >= 0.6 && ratio > 0.6 && ratio < 1.6;
 }
 
 static void onterm(int s) { (void)s; stop = 1; }
@@ -785,9 +814,9 @@ int cmd_feed(int argc, char **argv)
         usleep(200000);
         if (now() - tl >= 60) {
             const long long fd = files_done;
-            status_line("step", "\"step\": %lld, \"sps\": %.3f, \"blocks\": %lld, \"rejected\": %lld, \"fetched_gb\": %.3f, \"pool\": %d, \"waiting\": %lld",
+            status_line("step", "\"step\": %lld, \"sps\": %.3f, \"blocks\": %lld, \"rejected\": %lld, \"fetched_gb\": %.3f, \"pool\": %d, \"waiting\": %lld, \"up_dropped\": %lld",
                         fd, (double)(fd - fl) * B / (now() - tl), (long long)blocks_done, (long long)rejected, (double)bytes_fetched / 1e9, (int)filled,
-                        (long long)count_files());
+                        (long long)count_files(), (long long)upskipped);
             fl = fd, tl = now();
         }
     }
