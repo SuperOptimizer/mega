@@ -12,7 +12,19 @@
 #include <unistd.h>
 #include "mega.h"
 
+#ifndef MEGA_SHA
+#define MEGA_SHA ""
+#endif
+#ifndef NWC_SHA
+#define NWC_SHA ""
+#endif
 static FILE *sf;
+static int sargc;
+static char **sargv;
+
+/* the start line also carries argv, the build's shas (mega, nwc), parent (MEGA_PARENT) and data (MEGA_DATA: a JSON object of
+   manifest name -> sha256), for the coordinator's run tracker */
+void status_argv(int argc, char **argv) { sargc = argc, sargv = argv; }
 static char srun[160], skind[32], shost[96];
 
 static void clean(char *s)
@@ -51,6 +63,21 @@ void status_line(const char *event, const char *fmt, ...)
             event, shost);
     const char *q = getenv("NWCQ_JOB");
     if (q && *q) fprintf(sf, ", \"nwcq\": \"%s\"", q);
+    if (!strcmp(event, "start")) {
+        fputs(", \"argv\": [", sf);
+        for (int i = 0; i < sargc; i++) {
+            fputc('"', sf);
+            for (const char *c = sargv[i]; *c; c++) {
+                if (*c == '"' || *c == '\\') fputc('\\', sf);
+                if ((unsigned char)*c >= 0x20) fputc(*c, sf);
+            }
+            fprintf(sf, "\"%s", i + 1 < sargc ? ", " : "");
+        }
+        fprintf(sf, "], \"shas\": {\"mega\": \"%s\", \"nwc\": \"%s\"}", MEGA_SHA, NWC_SHA);
+        const char *pa = getenv("MEGA_PARENT"), *da = getenv("MEGA_DATA");
+        fprintf(sf, ", \"parent\": \"%s\"", pa ? pa : "");
+        if (da && *da == '{') fprintf(sf, ", \"data\": %s", da);
+    }
     if (fmt) {
         va_list ap;
         va_start(ap, fmt);

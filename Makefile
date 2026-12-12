@@ -20,7 +20,8 @@ $(B)/reserved: tools/reserved.c
 
 $(B)/mega: src/mega.c $(SRC) src/*.h $(NWCLIB) Makefile
 	@mkdir -p $(B)
-	$(MCC) $(CFLAGS) -o $@ src/mega.c $(SRC) $(NWCLIB) $(LIBS)
+	$(MCC) $(CFLAGS) -DMEGA_SHA='"$(shell git rev-parse --short=12 HEAD 2>/dev/null)$(shell git diff --quiet HEAD 2>/dev/null || echo +)"' \
+	  -DNWC_SHA='"$(shell git -C $(NWC) rev-parse --short=12 HEAD 2>/dev/null)"' -o $@ src/mega.c $(SRC) $(NWCLIB) $(LIBS)
 
 # nwc's library: its own Makefile (the same mcc) decides what is stale, every build
 $(NWCLIB): FORCE

@@ -14,5 +14,6 @@ int cmd_pair(int argc, char **argv);
 int wfile(const char *dir, const char *name, const void *b, size_t n);
 /* status.c: the status page's JSONL lines (see there) */
 void status_open(const char *kind, const char *name);
+void status_argv(int argc, char **argv);
 void status_line(const char *event, const char *fmt, ...);
 #endif
