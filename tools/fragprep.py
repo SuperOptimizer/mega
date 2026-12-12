@@ -47,23 +47,24 @@ n9 /= np.maximum(np.linalg.norm(n9, axis=1, keepdims=True), 1e-9)
 zyx9, nz = xyz9[:, ::-1], n9[:, ::-1]
 
 src = zarr.open(D + "/vol79.zarr", mode="r")
+r = VS9 / VS79   # 9.362 um voxel index -> 7.91 um voxel index
 lo = np.maximum(np.floor(zyx9.min(0)).astype(int) - MARGIN, 0)
-hi = np.minimum(np.ceil(zyx9.max(0)).astype(int) + MARGIN, np.floor((np.array(src.shape) - 1) / s).astype(int))
+hi = np.minimum(np.ceil(zyx9.max(0)).astype(int) + MARGIN, np.floor((np.array(src.shape) - 1) / r).astype(int))
 shape = hi - lo
 # the 7.91 um block that covers it, then the window, then the resample slab by slab
-b0 = np.maximum(np.floor(lo * s).astype(int) - 2, 0)
-b1 = np.minimum(np.ceil(hi * s).astype(int) + 3, np.array(src.shape))
+b0 = np.maximum(np.floor(lo * r).astype(int) - 2, 0)
+b1 = np.minimum(np.ceil(hi * r).astype(int) + 3, np.array(src.shape))
 blk = src[b0[0]:b1[0], b0[1]:b1[1], b0[2]:b1[2]]
 nzv = blk[blk > 0][::97]
 w0, w1 = np.percentile(nzv, 0.5), np.percentile(nzv, 99.9)
 out = zarr.open(D + "/vol9.zarr", mode="w", shape=tuple(int(v) for v in shape), chunks=(128, 128, 128), dtype="u1",
                 compressor=Blosc(cname="zstd", clevel=5, shuffle=Blosc.BITSHUFFLE), zarr_format=2)
-yy, xx = np.meshgrid((np.arange(shape[1]) + lo[1]) * s - b0[1], (np.arange(shape[2]) + lo[2]) * s - b0[2], indexing="ij")
+yy, xx = np.meshgrid((np.arange(shape[1]) + lo[1]) * r - b0[1], (np.arange(shape[2]) + lo[2]) * r - b0[2], indexing="ij")
 for z0 in range(0, shape[0], 128):
     z1 = min(z0 + 128, shape[0])
     sl = np.empty((z1 - z0, shape[1], shape[2]), np.uint8)
     for z in range(z0, z1):
-        zz = np.full(yy.shape, (z + lo[0]) * s - b0[0])
+        zz = np.full(yy.shape, (z + lo[0]) * r - b0[0])
         v = map_coordinates(blk, [zz, yy, xx], order=1, mode="nearest").astype(np.float32)
         sl[z - z0] = np.clip((v - w0) / (w1 - w0) * 255 + 0.5, 0, 255).astype(np.uint8) * (v > 0)
     out[z0:z1] = sl
