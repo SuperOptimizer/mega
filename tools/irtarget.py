@@ -4,8 +4,8 @@ Input (tools/fragfetchir.py or fragfetch.sh, then tools/fragprep.py): FRAGDIR/{i
 canvas (3.24 um px; the published IR is already aligned to it), FRAGDIR/surf.npz (the canvas's every 3rd pixel: positions and normals
 in vol9 voxels) and vol9.zarr (9.362 um).
 
-1. IR preprocessing on the canvas (papyrus = mask): flat field (the IR over a normalised gaussian of 0.65 mm), inverted so carbon ink
-   is high; the papyrus baseline (normalised gaussian of 0.5 mm over the pixels not yet called ink, twice) subtracted, which takes out
+1. IR preprocessing on the canvas (papyrus = mask): flat field (the IR over a normalised gaussian of IRT_FLAT_MM, 10 mm), inverted so
+   carbon ink is high; the papyrus baseline (normalised gaussian of IRT_BASE_MM, 5 mm, over the pixels not yet called ink, twice) subtracted, which takes out
    albedo and slow shading; the fibre texture smoothed (gaussian 2 px); scaled per fragment to [0, 1] (0 at the papyrus median,
    1 at the p99.7 of ink-like pixels).
 2. The CT face: vol9 sampled along each surface point's normal (t = -6..+4); the papyrus side and depth are where the mean profile
@@ -27,6 +27,7 @@ from scipy.ndimage import gaussian_filter, map_coordinates, binary_erosion, dist
 Image.MAX_IMAGE_PIXELS = None
 D = sys.argv[1]; PNG = "--png" in sys.argv
 PX = 3.24; STEP = 3
+FLAT_MM, BASE_MM = float(os.environ.get("IRT_FLAT_MM", 10.0)), float(os.environ.get("IRT_BASE_MM", 5.0))   # (flat field, papyrus baseline widths)
 
 def ncv(a, m, s):   # normalised convolution: the gaussian mean of a over m
     return gaussian_filter(a * m, s) / np.maximum(gaussian_filter(m.astype(np.float32), s), 1e-3)
@@ -44,16 +45,16 @@ b = lambda a: a[:h // 2 * 2, :w // 2 * 2].reshape(h // 2, 2, w // 2, 2).mean((1,
 irb, mb = b(ir), b(mk.astype(np.float32)) > 0.5
 px = 2 * PX
 m = mb.astype(np.float32)
-flat = irb / np.maximum(ncv(irb, m, 650 / px), 1)
+flat = irb / np.maximum(ncv(irb, m, FLAT_MM * 1000 / px), 1)
 inv = (1 - flat) * m
 inv = gaussian_filter(inv, 2 / 2) * m
 pap = m.copy()
 for _ in range(2):
-    base = ncv(inv, pap, 500 / px)
+    base = ncv(inv, pap, BASE_MM * 1000 / px)
     ink0 = (inv - base) * m
     thr = np.percentile(ink0[mb], 80)
     pap = (mb & (ink0 < thr)).astype(np.float32)
-base = ncv(inv, pap, 500 / px)
+base = ncv(inv, pap, BASE_MM * 1000 / px)
 ink0 = (inv - base) * m
 med = np.median(ink0[mb]); hi = np.percentile(ink0[mb], 99.7)
 irink = np.clip((ink0 - med) / max(hi - med, 1e-6), 0, 1) * m
@@ -63,6 +64,10 @@ S = np.load(D + "/surf.npz")
 ij = S["ij"]; pos = S["pos"]; nrm = S["nrm"]
 cv, cu = np.minimum(ij[:, 0] * STEP // 2, irink.shape[0] - 1), np.minimum(ij[:, 1] * STEP // 2, irink.shape[1] - 1)
 ir_pt = irink[cv, cu].astype(np.float32); conf = edge[cv, cu]; ir_flat = inv[cv, cu].astype(np.float32)
+if os.environ.get("IRT_AUC_ONLY"):   # (a quick look at the preprocessing: the AUC against the binary labels and stop)
+    y = S["ink"].astype(bool)
+    print(f"{D} flat {FLAT_MM} mm base {BASE_MM} mm: AUC ir_ink {auc(ir_pt, y):.4f}, raw IR {auc(-S['ir'].astype(np.float32), y) if 'ir' in S else float('nan'):.4f}, ink mean {ir_pt.mean():.3f}")
+    sys.exit(0)
 
 # 2. the CT profile along the normal
 v9 = zarr.open(D + "/vol9.zarr", mode="r")
