@@ -59,7 +59,7 @@ if os.environ.get("MEGA_STATUS_RUN"):
     run = "".join(c if c.isalnum() or c in "._-" else "-" for c in os.environ["MEGA_STATUS_RUN"])
     item = os.environ.get("MEGA_STATUS_ITEM", os.path.basename(args[0].rstrip("/")))
     line = {"t": round(time.time(), 1), "run": run, "kind": "val", "event": "probe", "host": socket.gethostname(),
-            "scores": {item: best}}
+            "scores": {item: best}, "ckpt": os.environ.get("MEGA_STATUS_CKPT", "")}
     if os.environ.get("NWCQ_JOB"): line["nwcq"] = os.environ["NWCQ_JOB"]
     with open(f"{d}/{run}.jsonl", "a") as f: f.write(json.dumps(line) + "\n")
 if png:
