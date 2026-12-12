@@ -26,7 +26,9 @@ from scipy.ndimage import gaussian_filter, map_coordinates, binary_erosion, dist
 
 Image.MAX_IMAGE_PIXELS = None
 D = sys.argv[1]; PNG = "--png" in sys.argv
-PX = 3.24; STEP = 3
+PJ = json.load(open(D + "/prep.json")) if os.path.exists(D + "/prep.json") else {}
+PX = PJ.get("canvas_um", 3.24); STEP = PJ.get("pixel_step", 3)   # canvas px (um), surf.npz's points every STEP-th canvas px
+BN = 2 if PX < 5 else 1   # binning for the IR filters (to >= 6.48 um)
 FLAT_MM, BASE_MM = float(os.environ.get("IRT_FLAT_MM", 10.0)), float(os.environ.get("IRT_BASE_MM", 5.0))   # (flat field, papyrus baseline widths)
 
 def ncv(a, m, s):   # normalised convolution: the gaussian mean of a over m
@@ -41,13 +43,13 @@ ir = np.array(Image.open(D + "/ir.png").convert("L"), np.float32)
 mk = np.array(Image.open(D + "/mask.png").convert("L")) > 127
 h, w = min(ir.shape[0], mk.shape[0]), min(ir.shape[1], mk.shape[1])
 ir, mk = ir[:h, :w], mk[:h, :w]
-b = lambda a: a[:h // 2 * 2, :w // 2 * 2].reshape(h // 2, 2, w // 2, 2).mean((1, 3))
+b = lambda a: a[:h // BN * BN, :w // BN * BN].reshape(h // BN, BN, w // BN, BN).mean((1, 3))
 irb, mb = b(ir), b(mk.astype(np.float32)) > 0.5
-px = 2 * PX
+px = BN * PX
 m = mb.astype(np.float32)
 flat = irb / np.maximum(ncv(irb, m, FLAT_MM * 1000 / px), 1)
 inv = (1 - flat) * m
-inv = gaussian_filter(inv, 2 / 2) * m
+inv = gaussian_filter(inv, 6.48 / px) * m
 pap = m.copy()
 for _ in range(2):
     base = ncv(inv, pap, BASE_MM * 1000 / px)
@@ -62,7 +64,7 @@ edge = distance_transform_edt(mb) * px >= 60
 # back to the full canvas grid's every 3rd pixel (surf.npz's ij) by nearest
 S = np.load(D + "/surf.npz")
 ij = S["ij"]; pos = S["pos"]; nrm = S["nrm"]
-cv, cu = np.minimum(ij[:, 0] * STEP // 2, irink.shape[0] - 1), np.minimum(ij[:, 1] * STEP // 2, irink.shape[1] - 1)
+cv, cu = np.minimum(ij[:, 0] * STEP // BN, irink.shape[0] - 1), np.minimum(ij[:, 1] * STEP // BN, irink.shape[1] - 1)
 ir_pt = irink[cv, cu].astype(np.float32); conf = edge[cv, cu]; ir_flat = inv[cv, cu].astype(np.float32)
 if os.environ.get("IRT_AUC_ONLY"):   # (a quick look at the preprocessing: the AUC against the binary labels and stop)
     y = S["ink"].astype(bool)

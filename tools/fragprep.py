@@ -23,27 +23,38 @@ STEP, MARGIN, VS9, VS79 = 3, 96, 9.362, 7.91
 # fragments fetched by tools/fragfetchir.py: the CT is a pyramid level of the surface map's own scan (DST/fetch.json): no affine,
 # the source voxel 3.24 um x 2^level
 FJ = json.load(open(D + "/fetch.json")) if os.path.exists(D + "/fetch.json") else None
-if FJ: VS79 = 3.24 * FJ["scale"]
+if FJ: VS79 = FJ.get("um", 3.24) * FJ["scale"]
 
-# the surface map
-with open(D + "/result.ppm", "rb") as f:
-    hdr = {}
-    while True:
-        ln = f.readline().decode().strip()
-        if ln == "<>": break
-        k, v = ln.split(":", 1); hdr[k.strip()] = v.strip()
-    W, H, dim = int(hdr["width"]), int(hdr["height"]), int(hdr["dim"])
-    ppm = np.fromfile(f, np.float64, W * H * dim).reshape(H, W, dim)[::STEP, ::STEP]
-ink = np.array(Image.open(D + "/inklabels.png").convert("L"))[::STEP, ::STEP]
-ir = np.array(Image.open(D + "/ir.png").convert("L"))[::STEP, ::STEP] if os.path.exists(D + "/ir.png") else None
-mask = np.array(Image.open(D + "/mask.png").convert("L"))[::STEP, ::STEP]
-h, w = min(ppm.shape[0], ink.shape[0], mask.shape[0]), min(ppm.shape[1], ink.shape[1], mask.shape[1])
-ppm, ink, mask = ppm[:h, :w], ink[:h, :w], mask[:h, :w]
-if ir is not None: ir = ir[:h, :w]
-ok = (mask > 127) & np.any(ppm[..., :3] != 0, -1)
-ij = np.argwhere(ok)
-p = ppm[ok]
-xyz, n = p[:, :3], p[:, 3:6]
+# the surface map: result.ppm + the canvas pngs, or (tools/fragir/p343prep.py) surfsrc.npz: points already picked on a grid of the
+# mesh canvas, with the canvas images written here as the pngs irtarget.py reads
+CANVAS_UM = 3.24
+if os.path.exists(D + "/surfsrc.npz"):
+    SS = np.load(D + "/surfsrc.npz"); STEP = 1; CANVAS_UM = FJ["pixel_um"]
+    ij = SS["ij"]; h, w = (int(v) for v in SS["shape"]); xyz, n = SS["xyz"].astype(np.float64), SS["nrm"].astype(np.float64)
+    ok = np.zeros((h, w), bool); ok[ij[:, 0], ij[:, 1]] = True
+    ink = np.zeros((h, w), np.uint8); ink[ij[:, 0], ij[:, 1]] = SS["ink"] * 255
+    ir = SS["irimg"]; mask = SS["maskimg"] * 255
+    for nm, a in (("ir", ir), ("mask", mask), ("inklabels", ink)): Image.fromarray(a.astype(np.uint8)).save(f"{D}/{nm}.png")
+else:
+    # the surface map
+    with open(D + "/result.ppm", "rb") as f:
+        hdr = {}
+        while True:
+            ln = f.readline().decode().strip()
+            if ln == "<>": break
+            k, v = ln.split(":", 1); hdr[k.strip()] = v.strip()
+        W, H, dim = int(hdr["width"]), int(hdr["height"]), int(hdr["dim"])
+        ppm = np.fromfile(f, np.float64, W * H * dim).reshape(H, W, dim)[::STEP, ::STEP]
+    ink = np.array(Image.open(D + "/inklabels.png").convert("L"))[::STEP, ::STEP]
+    ir = np.array(Image.open(D + "/ir.png").convert("L"))[::STEP, ::STEP] if os.path.exists(D + "/ir.png") else None
+    mask = np.array(Image.open(D + "/mask.png").convert("L"))[::STEP, ::STEP]
+    h, w = min(ppm.shape[0], ink.shape[0], mask.shape[0]), min(ppm.shape[1], ink.shape[1], mask.shape[1])
+    ppm, ink, mask = ppm[:h, :w], ink[:h, :w], mask[:h, :w]
+    if ir is not None: ir = ir[:h, :w]
+    ok = (mask > 127) & np.any(ppm[..., :3] != 0, -1)
+    ij = np.argwhere(ok)
+    p = ppm[ok]
+    xyz, n = p[:, :3], p[:, 3:6]
 
 A = np.hstack([np.eye(3) / FJ["scale"], np.zeros((3, 1))]) if FJ else np.array(json.load(open(D + "/affine.json"))["params"])[:3]
 s = VS79 / VS9
@@ -81,5 +92,5 @@ for z0 in range(0, shape[0], 128):
 np.savez_compressed(D + "/surf.npz", pos=(zyx9 - lo).astype(np.float32), nrm=nz.astype(np.float32), ink=(ink[ok] > 127).astype(np.uint8),
                     ij=ij.astype(np.int32), shape=np.array([h, w], np.int32), **({"ir": ir[ok].astype(np.uint8)} if ir is not None else {}))
 json.dump({"origin_zyx_9um": lo.tolist(), "shape": shape.tolist(), "scale_79_to_9": s, "window_u16": [float(w0), float(w1)],
-           "points": int(ok.sum()), "ink_points": int((ink[ok] > 127).sum()), "pixel_step": STEP}, open(D + "/prep.json", "w"), indent=1)
+           "points": int(ok.sum()), "ink_points": int((ink[ok] > 127).sum()), "pixel_step": STEP, "canvas_um": CANVAS_UM}, open(D + "/prep.json", "w"), indent=1)
 print(D, json.load(open(D + "/prep.json")))
