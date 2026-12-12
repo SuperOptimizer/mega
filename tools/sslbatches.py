@@ -7,7 +7,7 @@ Per batch file OUT/bNNNNN.bin.zst (zstd of the raw arrays below, in this order, 
   stats    f32 [B][2][4]       each global's p1, p99, median, MAD (of its u8 values)
   locals   u8  [B][4][96^3]    local crops inside the first global's box
   masks    u8  [B][2][24^3]    iBOT block masks over the 8^3-voxel patch tokens, 30-50% masked
-  xres     f32 [B]             1 where global 2 is the 2.4 um resample (always 0 here: the regions hold 2.4 um only on sub-windows)
+  xres     u8  [B]             1 where global 2 is the 2.4 um resample (always 0 here: the regions hold 2.4 um only on sub-windows)
   upoff    i32 [B][3]          the 64^3 up-res window's offset (z y x) in global 1
   uptgt    u8  [B][256^3]      the registered 2.4 um CT on the x4 grid over that window (ct2 of a sub-window)
   upw      f32 [B]             1 where uptgt is real, 0 when no sub-window fits in global 1 (then uptgt is zeros)
@@ -81,7 +81,7 @@ for bi in range(N):
              ("stats", np.array(arr["stats"], np.float32).reshape(B, 2, 4)),
              ("locals", np.stack(arr["locals"]).reshape(B, 4, L, L, L).astype(np.uint8)),
              ("masks", np.stack(arr["masks"]).reshape(B, 2, (G // T) ** 3).astype(np.uint8)),
-             ("xres", np.array(arr["xres"], np.float32)), ("upoff", np.array(arr["upoff"], np.int32).reshape(B, 3)),
+             ("xres", np.array(arr["xres"], np.uint8)), ("upoff", np.array(arr["upoff"], np.int32).reshape(B, 3)),
              ("uptgt", np.stack(arr["uptgt"]).reshape(B, (FS * F) ** 3).astype(np.uint8)), ("upw", np.array(arr["upw"], np.float32))]
     if lay is None:
         off = 0; lay = []
