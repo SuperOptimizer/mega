@@ -1,0 +1,156 @@
+"""irtarget.py FRAGDIR [--png]: a fragment's IR photo as a dense, continuous ink target (M4's fragment-IR label source).
+
+Input (tools/fragfetchir.py or fragfetch.sh, then tools/fragprep.py): FRAGDIR/{ir.png, mask.png, inklabels.png} on the surface map's
+canvas (3.24 um px; the published IR is already aligned to it), FRAGDIR/surf.npz (the canvas's every 3rd pixel: positions and normals
+in vol9 voxels) and vol9.zarr (9.362 um).
+
+1. IR preprocessing on the canvas (papyrus = mask): flat field (the IR over a normalised gaussian of 0.65 mm), inverted so carbon ink
+   is high; the papyrus baseline (normalised gaussian of 0.5 mm over the pixels not yet called ink, twice) subtracted, which takes out
+   albedo and slow shading; the fibre texture smoothed (gaussian 2 px); scaled per fragment to [0, 1] (0 at the papyrus median,
+   1 at the p99.7 of ink-like pixels).
+2. The CT face: vol9 sampled along each surface point's normal (t = -6..+4); the papyrus side and depth are where the mean profile
+   peaks (fragments: t -3..-2 on the -normal side). The face image (CT mean over the peak +-1) on the surface grid.
+3. Registration check: tile NCC (128 px tiles of the surface grid, gradient magnitudes) of the CT face against the IR ink map:
+   shifts and their median / p90 (um). (The non-rigid fix, fragir's reg2d port, comes next if the residual needs it.)
+4. Targets: per surface point the IR ink (3x3 canvas mean), a confidence (inside the mask, >= 60 um from its edge), and a 3D target
+   zarr on vol9's grid: ink splatted along the normal over the papyrus-side depth band (peak -1 .. peak +1), u8 = 1 + 254 ink,
+   0 = no target (FRAGDIR/irtarget.zarr; irconf.zarr: 255 confident).
+5. Validation where binary labels exist: AUC of the IR ink against inklabels.png (on the surface points), and of the raw CT slab.
+Writes FRAGDIR/irt.npz (pos, nrm, ir_ink, conf, ij, shape), irtarget.json (numbers) and with --png irt_*.png."""
+import json, os, sys
+import numpy as np
+import zarr
+from numcodecs import Blosc
+from PIL import Image
+from scipy.ndimage import gaussian_filter, map_coordinates, binary_erosion, distance_transform_edt, sobel
+
+Image.MAX_IMAGE_PIXELS = None
+D = sys.argv[1]; PNG = "--png" in sys.argv
+PX = 3.24; STEP = 3
+
+def ncv(a, m, s):   # normalised convolution: the gaussian mean of a over m
+    return gaussian_filter(a * m, s) / np.maximum(gaussian_filter(m.astype(np.float32), s), 1e-3)
+
+def auc(s, y):
+    o = np.argsort(s, kind="stable"); r = np.empty(len(s)); r[o] = np.arange(1, len(s) + 1); n1 = y.sum(); n0 = len(y) - n1
+    return float((r[y].sum() - n1 * (n1 + 1) / 2) / max(n1 * n0, 1))
+
+# 1. the IR on a 2x-binned canvas (6.48 um px) for speed; filters in canvas px / 2
+ir = np.array(Image.open(D + "/ir.png").convert("L"), np.float32)
+mk = np.array(Image.open(D + "/mask.png").convert("L")) > 127
+h, w = min(ir.shape[0], mk.shape[0]), min(ir.shape[1], mk.shape[1])
+ir, mk = ir[:h, :w], mk[:h, :w]
+b = lambda a: a[:h // 2 * 2, :w // 2 * 2].reshape(h // 2, 2, w // 2, 2).mean((1, 3))
+irb, mb = b(ir), b(mk.astype(np.float32)) > 0.5
+px = 2 * PX
+m = mb.astype(np.float32)
+flat = irb / np.maximum(ncv(irb, m, 650 / px), 1)
+inv = (1 - flat) * m
+inv = gaussian_filter(inv, 2 / 2) * m
+pap = m.copy()
+for _ in range(2):
+    base = ncv(inv, pap, 500 / px)
+    ink0 = (inv - base) * m
+    thr = np.percentile(ink0[mb], 80)
+    pap = (mb & (ink0 < thr)).astype(np.float32)
+base = ncv(inv, pap, 500 / px)
+ink0 = (inv - base) * m
+med = np.median(ink0[mb]); hi = np.percentile(ink0[mb], 99.7)
+irink = np.clip((ink0 - med) / max(hi - med, 1e-6), 0, 1) * m
+edge = distance_transform_edt(mb) * px >= 60
+# back to the full canvas grid's every 3rd pixel (surf.npz's ij) by nearest
+S = np.load(D + "/surf.npz")
+ij = S["ij"]; pos = S["pos"]; nrm = S["nrm"]
+cv, cu = np.minimum(ij[:, 0] * STEP // 2, irink.shape[0] - 1), np.minimum(ij[:, 1] * STEP // 2, irink.shape[1] - 1)
+ir_pt = irink[cv, cu].astype(np.float32); conf = edge[cv, cu]
+
+# 2. the CT profile along the normal
+v9 = zarr.open(D + "/vol9.zarr", mode="r")
+rng = np.random.default_rng(0)
+sel = rng.choice(len(pos), min(len(pos), 300000), replace=False)
+lo = np.maximum(np.floor(pos[sel].min(0)).astype(int) - 8, 0); hi_ = np.minimum(np.ceil(pos[sel].max(0)).astype(int) + 9, np.array(v9.shape))
+ts = np.arange(-6, 5)
+def sample_ct(pts, nn, t, vol, o):
+    return map_coordinates(vol, (pts + t * nn - o).T, order=1, mode="nearest").astype(np.float32)
+# (the volume can be large: sample in z slabs of the selected points)
+prof = np.zeros((len(ts), len(sel)), np.float32)
+order = np.argsort(pos[sel, 0]); chunks = np.array_split(order, max(1, len(order) // 40000))
+for c in chunks:
+    p_, n_ = pos[sel][c], nrm[sel][c]
+    a = np.maximum(np.floor(p_.min(0) - 8).astype(int), 0); e = np.minimum(np.ceil(p_.max(0) + 9).astype(int), np.array(v9.shape))
+    blk = v9[a[0]:e[0], a[1]:e[1], a[2]:e[2]]
+    for i, t in enumerate(ts): prof[i, c] = sample_ct(p_, n_, t, blk, a)
+mp = prof.mean(1)
+pk = int(ts[np.argmax(mp)])
+band = [pk - 1, pk, pk + 1]
+yl = S["ink"].astype(bool)[sel] if "ink" in S else None
+ct_auc = {int(t): round(auc(prof[i], yl), 4) for i, t in enumerate(ts)} if yl is not None and yl.any() else {}
+
+# 4. targets: the 3D splat over the band (all points, in z-sorted slabs)
+tz = zarr.open(D + "/irtarget.zarr", mode="w", shape=v9.shape, chunks=(128, 128, 128), dtype="u1",
+               compressor=Blosc(cname="zstd", clevel=5, shuffle=Blosc.BITSHUFFLE), zarr_format=2)
+cz = zarr.open(D + "/irconf.zarr", mode="w", shape=v9.shape, chunks=(128, 128, 128), dtype="u1",
+               compressor=Blosc(cname="zstd", clevel=5, shuffle=Blosc.BITSHUFFLE), zarr_format=2)
+for z0 in range(0, v9.shape[0], 128):
+    z1 = min(z0 + 128, v9.shape[0])
+    T = np.zeros((z1 - z0,) + v9.shape[1:], np.uint8); C = np.zeros_like(T)
+    for t in np.arange(band[0], band[-1] + 0.01, 0.5):
+        q = np.rint(pos + t * nrm).astype(int)
+        k = (q[:, 0] >= z0) & (q[:, 0] < z1) & np.all(q >= 0, 1) & (q[:, 1] < v9.shape[1]) & (q[:, 2] < v9.shape[2])
+        val = (1 + 254 * ir_pt[k]).astype(np.uint8)
+        np.maximum.at(T, (q[k, 0] - z0, q[k, 1], q[k, 2]), val)
+        np.maximum.at(C, (q[k, 0] - z0, q[k, 1], q[k, 2]), (conf[k] * 255).astype(np.uint8))
+    tz[z0:z1] = T; cz[z0:z1] = C
+
+# 5. validation against the binary labels
+res = {"peak_t": pk, "band": band, "profile_mean": [round(float(x), 2) for x in mp], "points": int(len(pos)),
+       "confident": float(conf.mean()), "ir_ink_mean": float(ir_pt.mean())}
+if "ink" in S and S["ink"].any():
+    y = S["ink"].astype(bool)
+    res["auc_irink_vs_labels"] = round(auc(ir_pt, y), 4)
+    res["auc_irink_vs_labels_confident"] = round(auc(ir_pt[conf], y[conf]), 4)
+    res["auc_rawir_vs_labels"] = round(auc(-S["ir"].astype(np.float32), y), 4) if "ir" in S else None
+    res["auc_ct_t_vs_labels"] = ct_auc
+# 3. registration check: CT face vs IR ink, tile NCC of gradient magnitudes on the surface grid
+sh = tuple(S["shape"])
+face = np.zeros(sh, np.float32); irg = np.zeros(sh, np.float32); fm = np.zeros(sh, bool)
+fv = prof[[list(ts).index(t) for t in band if t in ts]].mean(0)
+face[ij[sel, 0], ij[sel, 1]] = fv; fm[ij[sel, 0], ij[sel, 1]] = True
+face = ncv(face, fm.astype(np.float32), 1.0)
+irg[ij[:, 0], ij[:, 1]] = ir_pt
+g1 = np.hypot(sobel(gaussian_filter(face, 1.5), 0), sobel(gaussian_filter(face, 1.5), 1)); g2 = np.hypot(sobel(gaussian_filter(irg, 1.5), 0), sobel(gaussian_filter(irg, 1.5), 1))
+full = np.zeros(sh, bool); full[ij[:, 0], ij[:, 1]] = True
+T_, R_ = 128, 12
+sh_list = []
+for a in range(0, sh[0] - T_, T_):
+    for c in range(0, sh[1] - T_, T_):
+        if full[a:a + T_, c:c + T_].mean() < 0.8: continue
+        A = g1[a:a + T_, c:c + T_]; best = (-2, 0, 0)
+        for dy in range(-R_, R_ + 1, 2):
+            for dx in range(-R_, R_ + 1, 2):
+                a2, c2 = a + dy, c + dx
+                if a2 < 0 or c2 < 0 or a2 + T_ > sh[0] or c2 + T_ > sh[1]: continue
+                Bm = g2[a2:a2 + T_, c2:c2 + T_]
+                r_ = np.corrcoef(A.ravel(), Bm.ravel())[0, 1]
+                if r_ > best[0]: best = (r_, dy, dx)
+        sh_list.append(best)
+if sh_list:
+    arr = np.array(sh_list); d = np.hypot(arr[:, 1], arr[:, 2]) * STEP * PX
+    res["reg_tiles"] = len(arr); res["reg_ncc_median"] = round(float(np.median(arr[:, 0])), 3)
+    res["reg_shift_um_median"] = round(float(np.median(d)), 1); res["reg_shift_um_p90"] = round(float(np.percentile(d, 90)), 1)
+np.savez_compressed(D + "/irt.npz", pos=pos, nrm=nrm, ir_ink=ir_pt.astype(np.float16), conf=conf, ij=ij, shape=S["shape"])
+json.dump(res, open(D + "/irtarget.json", "w"), indent=1)
+print(D, json.dumps(res))
+if PNG:
+    def n8(a, msk):
+        l, h_ = np.percentile(a[msk], [1, 99]) if msk.any() else (0, 1); return (np.clip((a - l) / max(h_ - l, 1e-6), 0, 1) * 255).astype(np.uint8)
+    sc = 4
+    Image.fromarray(n8(irb, mb)[::sc, ::sc]).save(D + "/irt_ir.png")
+    Image.fromarray((irink * 255).astype(np.uint8)[::sc, ::sc]).save(D + "/irt_irink.png")
+    Image.fromarray(n8(face, full)[::2, ::2]).save(D + "/irt_ctface.png")
+    ov = np.stack([n8(face, full), n8(face, full), n8(face, full)], -1).astype(np.float32)
+    ov[..., 0] = np.maximum(ov[..., 0], irg * 255)
+    Image.fromarray(ov.astype(np.uint8)[::2, ::2]).save(D + "/irt_overlay.png")
+    if "ink" in S:
+        lab = np.zeros(sh, np.uint8); lab[ij[:, 0], ij[:, 1]] = S["ink"] * 255
+        Image.fromarray(np.concatenate([(irg * 255).astype(np.uint8), lab], 1)[::2, ::2]).save(D + "/irt_vs_labels.png")
