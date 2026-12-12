@@ -223,3 +223,23 @@ places, ink9um seam regions were masked in an earlier upload (re-uploaded 2026-0
 Never for training: our ink96 prediction volumes on dl.ash2txt of reserved scrolls (0358, 0800, 0813, 0826, 1203, 1447, 1545), and any
 higher-resolution scan of a Grand-Prize scroll or data derived from it (the rule's text), beyond the SSL regions `build/reserved`
 allows. Paris 4's current labels (/vesuvius/ultra/labels/ink-segments/PHercParis4, 8 segments with meshes on the 2.4 um scan) are in use.
+
+## 8. Fragments with IR (for the IR-as-dense-target labels, M4) (2026-12-11, dl.ash2txt.org/fragments)
+
+The rule for using them: 5 and 6 stay held out; 0500P2 is ink9um validation and stays out; every box goes through `build/reserved`.
+
+| Fragment | CT on dl.ash2txt | IR | Already on the CT surface canvas? | Use |
+|---|---|---|---|---|
+| Frag1 PHercParis2Fr47 | DLS 3.24 um, 54 + 88 keV (zarr) | ir.png 8181 x 6330 u8 grey, plus raw 1000 nm reference tif (working/reference) | yes: working/54keV_exposed_surface has result.ppm, ir.png, inklabels.png, mask.png, alignment.psd | train (first end-to-end) |
+| Frag2 PHercParis2Fr143 | DLS 3.24 um, 54 + 88 keV | ir.png + two 1000 nm reference tifs | yes (same layout) | train |
+| Frag3 PHercParis1Fr34 | DLS 3.24 um, 54 + 88 keV | ir.png + 1000 nm reference tif | yes (same layout) | train |
+| Frag4 PHercParis1Fr39 | DLS 3.24 um, 54 + 88 keV | 1000 nm reference tif only; inklabels + mask on a surface volume, no result.ppm | no: register the IR (fragir reg2d) | train, after registration |
+| Frag5 PHerc1667Cr1Fr3 | DLS 3.24 + 7.91 um | ir.png on the 3.24 um surface | yes | validation only |
+| Frag6 PHerc51Cr4Fr8 | DLS 3.24 + 7.91 um | ir.png on the 3.24 um surface | yes | validation only |
+| PHerc0343P | ESRF 2.215 um + 4.32 um (TA) | 17-band multispectral (420 nm to 1050 nm; IR bands 700, 730, 780, 850, 940, 1050 x2) jpgs, ~17 MB each, plus PSC tif; front-surface path 2um_front_surface | no: ufsm2 fragir registered the published label canvas, residual p50 12.8 um / p90 27.7 um | train candidate |
+| PHerc0500P2 | ESRF 2.215 um + 4.317 um | 17-band multispectral | no | out (ink9um validation) |
+| PHerc0009B | 4.32 um TA | 17-band multispectral | no | out (no papyrus contrast in ultra; Grand Prize scroll, check reserved first) |
+
+Prior work (read only, never modify: /vesuvius is scroll data): /vesuvius/ufsm/ufsm2/fragir (registration of label canvases
+to CT: faces.py, reg2d.py, warp_label.py, render_mesh.py, verify.py, regmap.py) and /vesuvius/ultra/fragir (*.fill: binary labels
+projected into a band below the papyrus face). To be ported to mega/tools/fragir.
