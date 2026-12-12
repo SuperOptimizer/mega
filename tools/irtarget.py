@@ -15,6 +15,7 @@ in vol9 voxels) and vol9.zarr (9.362 um).
 4. Targets: per surface point the IR ink (3x3 canvas mean), a confidence (inside the mask, >= 60 um from its edge), and a 3D target
    zarr on vol9's grid: ink splatted along the normal over the papyrus-side depth band (peak -1 .. peak +1), u8 = 1 + 254 ink,
    0 = no target (FRAGDIR/irtarget.zarr; irconf.zarr: 255 confident).
+IRT_LABELS=1: the target is the binary inklabels.png softened (gaussian IRT_LSIG_UM, default 20 um, x1.25 clipped) instead of the IR.
 5. Validation where binary labels exist: AUC of the IR ink against inklabels.png (on the surface points), and of the raw CT slab.
 Writes FRAGDIR/irt.npz (pos, nrm, ir_ink, conf, ij, shape), irtarget.json (numbers) and with --png irt_*.png."""
 import json, os, sys
@@ -60,6 +61,9 @@ base = ncv(inv, pap, BASE_MM * 1000 / px)
 ink0 = (inv - base) * m
 med = np.median(ink0[mb]); hi = np.percentile(ink0[mb], 99.7)
 irink = np.clip((ink0 - med) / max(hi - med, 1e-6), 0, 1) * m
+if os.environ.get("IRT_LABELS"):   # softened binary labels in place of the IR (0343P: its IR barely shows the ink, AUC 0.59 vs its labels)
+    lbl = b((np.array(Image.open(D + "/inklabels.png").convert("L"))[:h, :w] > 127).astype(np.float32))
+    irink = np.clip(gaussian_filter(lbl, float(os.environ.get("IRT_LSIG_UM", 20)) / px) * 1.25, 0, 1) * m
 edge = distance_transform_edt(mb) * px >= 60
 # back to the full canvas grid's every 3rd pixel (surf.npz's ij) by nearest
 S = np.load(D + "/surf.npz")
