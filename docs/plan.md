@@ -61,15 +61,12 @@ the release.
 - **M3 recipe (user, 2026-12-11): the full model, multi-GPU.** Full encoder fine-tune, B1 of 2 x 192^3 globals + 4 x 96^3 locals per
   GPU; LR a low peak (1/10 of DINOVOL's), cosine; EMA 0.994 -> 1; the checkpoint's temperatures and KoLeo; heads cut to 16k
   prototypes; global batch 64 by accumulation. Target 1.2-1.9M samples (19-30k steps), cut short by the probe trend. Two paths:
-  - **5090 boxes** (full B1 measured 2,275 ms on one 5090; needs add1b's cut to < 32 GB or a238's offload-in-DP; ~85% DP at x4,
-    ~80% at x8 assumed): ~0.44 samples/s/GPU. 4x5090 (~$1.49/h): ~5.4k samples/h, ~3,600 samples/$ -> 1.9M in ~350 h / ~$525,
-    1.2M in ~220 h / ~$330. 8x5090 (~$2.67/h): ~10k samples/h -> 1.9M in ~190 h / ~$500, 1.2M in ~120 h / ~$320.
-  - **RTX PRO 6000 boxes** (96 GB: full B1 and B2 fit with no offload; speed to be measured by a238, assumed ~5090-class per GPU):
-    ~2,000-3,600 samples/$ depending on price -> 1.9M for ~$525-950, 1.2M for ~$330-600.
-  - **Calendar:** M3 has Dec 16-27 (~260 h). A 4x5090 fits 1.2M samples, not 1.9M; an 8x5090 (or two 4x boxes averaged DiLoCo-style
-    through HF) fits 1.9M in ~8 days.
-  - **Cap:** M3 at ~$550 of the $1,000 (the ink head, self-training and reserve keep ~$450). Pick the box by measured samples/$ once
-    full-DP runs; stop on the probe trend.
+  - **Measured (a238, 2026-12-11, wf/dp):** megadv ssl full B1, bf16 + NWC_PLAN=recompute, reduced heads, no offload: 1,525 ms a
+    step on 1x5090, 1,536 ms on 4x5090 (3.97x); f32 1,760 ms (3.99x). A 4x5090 does ~9.4k samples/h: **1.9M samples in ~200 h,
+    ~$260-300 at $1.30-1.49/h**, inside Dec 16-27 on one box; 1.2M in ~130 h, ~$170-190. (No 8x5090 or multi-GPU PRO 6000 offers
+    at the moment.) Elastic: global batch G fixed, k = G / (NWC_DEVICES x B) micro-batches, nt_grad_reduce(0) + nt_allreduce for
+    the accumulation; resume across replica counts is exact, so a preempted run can come back on a different box.
+  - **Cap:** M3 at ~$300 of the $1,000; the ink head, self-training and reserve keep ~$700.
   - **Precision (a7da, on vast 5090s):** fp8 / mx4 lines for the full SSL step (accept: 500-step loss block means within bf16's band,
     no collapse, >= 5% saving) and for ink inference (float-map r >= 0.999, max |dp| <= 0.05, fragment-5 scores unchanged via
     tools/fragscore.py); accepted lines re-size the cost above.
@@ -120,7 +117,7 @@ SSL line has to beat.
 | Dec 12-14 | **M0 harness:** fragments 5-6 fetched, resampled, IR masks on the recto; Paris 4 holdout split; proxies; `mega val` on the baseline and on a frozen-DINOVOL probe |
 | Dec 13-15 | **M1 realistic downscale (critical path):** ESRF 2.4 um -> 9.362 um plus PSF, noise and rings, fitted on the 24 pair regions; validated against the real ESRF 8-9 um scans of those regions by noise PSD and histogram; it makes the Paris 4 training inputs and the fragments' primary harness inputs |
 | Dec 14-16 | **M2 SSL trainer** in nwc: DINO + iBOT + masked reconstruction + cross-resolution views + up-res head; data-parallel, resume from NWC_CKPT_DIR / TRAIN_RESUME_URL; box logging; smoke run on gpu1, then 1 vast instance |
-| Dec 16-27 | **M3 SSL pretraining** (desk GPUs; then the full-model run on 5090 or PRO 6000 boxes, capped at ~$550); probe on the harness every ~12 h; stop or change the loss mix on the probe trend |
+| Dec 16-27 | **M3 SSL pretraining** (desk GPUs; then the full-model run on one 4x5090, ~200 h, ~$260-300); probe on the harness every ~12 h; stop or change the loss mix on the probe trend |
 | Dec 19-24 | **M4 ink head v1** on an interim SSL checkpoint (Paris 4, partial freeze, randomisation, histogram matching); baseline scored alongside |
 | Dec 27-Jan 3 | **M5 self-training**, rounds 1-3 (~2 days each), stop rules on the harness |
 | Jan 3-6 | **M6 final model:** pick on the harness; whole-volume inference on Grand-Prize volumes for inspection only; inference throughput |
