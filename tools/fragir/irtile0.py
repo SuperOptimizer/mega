@@ -2,14 +2,14 @@
 px (default 1024, 3.3 mm) spread over a canvas fragment (fetched by tools/fragfetchir.py: result.ppm is in level-0 voxels, which are
 canvas px). Per tile: fetches only the level-0 CT chunks under its surface points into FRAGDIR/vol0tiles.zarr (kept, reused), renders
 the CT face (mean over t = -3..0 voxels along the normal) on the canvas, and finds the shift of the IR (band-passed, both polarities)
-by NCC over +-48 px (155 um). Reports per tile: the shift (um), its NCC and the margin over the best peak 5+ px away (a distinct peak
+by NCC over +-IRT0_SEARCH px (default 96, 311 um), band pass IRT0_LO..IRT0_HI px (default 4..40). Reports per tile: the shift (um), its NCC and the margin over the best peak 12+ px away (a distinct peak
 has margin >= 0.03); writes FRAGDIR/irtile0.json and irtile0_K.png (CT face | IR, the tile)."""
 import json, os, subprocess, sys
 import numpy as np, zarr, scipy.fft as sf
 from PIL import Image
 from scipy.ndimage import gaussian_filter, map_coordinates
 Image.MAX_IMAGE_PIXELS = None
-D = sys.argv[1]; N = int(sys.argv[2]) if len(sys.argv) > 2 else 3; T = int(sys.argv[3]) if len(sys.argv) > 3 else 1024; S = 48
+D = sys.argv[1]; N = int(sys.argv[2]) if len(sys.argv) > 2 else 3; T = int(sys.argv[3]) if len(sys.argv) > 3 else 1024; S = int(os.environ.get('IRT0_SEARCH', 96)); B0, B1 = float(os.environ.get('IRT0_LO', 4)), float(os.environ.get('IRT0_HI', 40))
 FJ = json.load(open(D + "/fetch.json")); BASE = f'{FJ["volpkg"]}/{FJ["zarr"]}/0'
 with open(D + "/result.ppm", "rb") as f:
     hdr = {}
@@ -24,9 +24,9 @@ mk = np.array(Image.open(D + "/mask.png").convert("L")) > 127
 Z = D + "/vol0tiles.zarr"; os.makedirs(Z, exist_ok=True)
 if not os.path.exists(Z + "/.zarray"): subprocess.run(["curl", "-sfL", "--retry", "3", "-o", Z + "/.zarray", BASE + "/.zarray"], check=True)
 za = json.load(open(Z + "/.zarray")); ch = np.array(za["chunks"]); shp = np.array(za["shape"])
-def bp(a, m):   # band pass 1.5 .. 12 px inside the mask
+def bp(a, m):   # band pass B0 .. B1 px inside the mask (the published IR is softer than the 3.24 um CT)
     w = m.astype(np.float32); g = lambda s: gaussian_filter(a * w, s) / np.maximum(gaussian_filter(w, s), 1e-3)
-    return (g(1.5) - g(12)) * m
+    return (g(B0) - g(B1)) * m
 def ncc(I, t):   # valid-mode NCC of template t in I
     F = lambda a: sf.rfft2(a, I.shape); t = t - t.mean(); n = t.size; o = np.ones_like(t)
     num = sf.irfft2(F(I) * np.conj(F(t)), I.shape); s1 = sf.irfft2(F(I) * np.conj(F(o)), I.shape); s2 = sf.irfft2(F(I * I) * np.conj(F(o)), I.shape)
@@ -61,7 +61,7 @@ for a in range(N):
         for sgn in (1, -1):
             Ib = bp(sgn * ir[cy:cy + T, cx:cx + T], mk[cy:cy + T, cx:cx + T])
             c = ncc(Fb, Ib); i = np.unravel_index(c.argmax(), c.shape); pk = float(c[i])
-            c2 = c.copy(); c2[max(i[0] - 5, 0):i[0] + 6, max(i[1] - 5, 0):i[1] + 6] = -1
+            c2 = c.copy(); c2[max(i[0] - 12, 0):i[0] + 13, max(i[1] - 12, 0):i[1] + 13] = -1
             r = {"tile": [cy, cx], "polarity": sgn, "shift_um": [round((i[0] - S) * 3.24, 1), round((i[1] - S) * 3.24, 1)],
                  "ncc": round(pk, 3), "margin": round(pk - float(c2.max()), 3), "ncc_at_0": round(float(c[S, S]), 3), "chunks": len(keys)}
             if best is None or r["ncc"] > best["ncc"]: best = r
