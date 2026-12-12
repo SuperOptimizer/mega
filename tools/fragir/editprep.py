@@ -1,13 +1,13 @@
-"""fragir/editprep.py FRAGDIR [--port P]: the inputs of the IR alignment editor (tools/fragir/edit.html) for a prepped fragment, into
+"""fragir/editprep.py FRAGDIR [--serve [--port P]]: the inputs of the IR alignment editor (tools/fragir/edit.html) for a prepped fragment, into
 FRAGDIR/edit/: ct.png (the CT face: vol9 sampled along the normal over t = -2..0 on surf.npz's grid, every STEP-th canvas px; percentile
 window), ir.png (the published IR, box-averaged onto the same grid), labels.png (inklabels, same grid), meta.json (grid px um, STEP,
-the canvas size) and edit.html. With --port: serves FRAGDIR/edit on localhost:P (python http.server) for a browser through an ssh
-tunnel (ssh -L P:localhost:P forlindesk2, then http://localhost:P/edit.html). The editor saves points.json (download), which
+the canvas size) and edit.html. With --serve [--port P] (default 18732; not 8765, the coordinator dashboard's): serves FRAGDIR/edit on
+127.0.0.1:P (python http.server) for a browser through an ssh tunnel (ssh -L P:localhost:P forlindesk2, then http://localhost:P/edit.html). The editor saves points.json (download), which
 tools/fragir/applywarp.py turns into the warped IR."""
 import json, os, shutil, subprocess, sys
 import numpy as np
 from PIL import Image
-D = sys.argv[1].rstrip("/"); E = D + "/edit"; os.makedirs(E, exist_ok=True); H = os.path.dirname(os.path.abspath(__file__))
+D = sys.argv[1].rstrip("/"); E = D + "/edit"; PORT = sys.argv[sys.argv.index("--port") + 1] if "--port" in sys.argv else "18732"; os.makedirs(E, exist_ok=True); H = os.path.dirname(os.path.abspath(__file__))
 P = json.load(open(D + "/prep.json")); st = P.get("pixel_step", 3); um = P.get("canvas_um", 3.24)
 if not (os.path.exists(D + "/reg_ct.npy") and os.path.exists(D + "/reg_ir.npy")):
     subprocess.run([sys.executable, H + "/irface.py", D], check=True)
@@ -26,7 +26,7 @@ if os.path.exists(D + "/inklabels.png"):
 json.dump({"fragment": os.path.basename(D), "grid_um": st * um, "step": st, "canvas_um": um, "shape": [h, w]}, open(E + "/meta.json", "w"), indent=1)
 shutil.copy(H + "/edit.html", E + "/edit.html")
 print(f"{E}: {w} x {h} px at {st * um:.2f} um")
-if "--port" in sys.argv:
-    p = sys.argv[sys.argv.index("--port") + 1]
+if "--serve" in sys.argv or "--port" in sys.argv:
+    p = PORT
     print(f"serving on localhost:{p}: ssh -L {p}:localhost:{p} forlindesk2, then http://localhost:{p}/edit.html", flush=True)
     subprocess.run([sys.executable, "-m", "http.server", p, "--bind", "127.0.0.1", "--directory", E])
