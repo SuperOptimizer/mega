@@ -19,7 +19,7 @@ def fetch(url, d, zyx0, zyx1, c=128):
             for x in range(max(zyx0[2], 0) // c, zyx1[2] // c + 1)]
     todo = [k for k in keys if not os.path.exists(d + "/" + k)]
     for k in todo: os.makedirs(os.path.dirname(d + "/" + k), exist_ok=True)
-    p = subprocess.Popen(["xargs", "-P", "16", "-I{}", "sh", "-c", f'curl -sf -o "{d}/{{}}" "{url}/{{}}" || rm -f "{d}/{{}}"'], stdin=subprocess.PIPE, text=True)
+    p = subprocess.Popen(["xargs", "-P", "16", "-I{}", "sh", "-c", f'curl -sf --retry 3 -o "{d}/{{}}.part" "{url}/{{}}" && mv "{d}/{{}}.part" "{d}/{{}}" || rm -f "{d}/{{}}.part"'], stdin=subprocess.PIPE, text=True)
     p.communicate("\n".join(todo)); return len(keys)
 nf = fetch(fu, dst + "/fixed.zarr", [cz - S // 2, cy - S // 2, cx - S // 2], [cz + S // 2, cy + S // 2, cx + S // 2])
 nm = fetch(mu, dst + "/moving.zarr", [mlo[2], mlo[1], mlo[0]], [mhi[2], mhi[1], mhi[0]])
