@@ -19,5 +19,5 @@ for it in $ITEMS; do
     p4h) set --; for b in $D/p4h/b*/; do run ${b%/}; set -- "$@" ${b%/} ${b%/}/pred-$N; done ;;
     esac
     echo "== $it ($N)" | tee -a $D/val/$N.txt
-    systemd-run --user --scope -q -p MemoryMax=40G nice $PY tools/fragscore.py "$@" | tee -a $D/val/$N.txt
+    MEGA_STATUS_RUN=val-$N MEGA_STATUS_ITEM=$it systemd-run --user --scope -q -p MemoryMax=40G nice $PY tools/fragscore.py "$@" | tee -a $D/val/$N.txt
 done

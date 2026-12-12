@@ -180,8 +180,12 @@ static int cmd_infer(int argc, char **argv)
     const int64_t N = n[0] * n[1] * n[2];
     float *y = malloc(sizeof *y * (size_t)N);
     uint8_t *u = malloc((size_t)N);
+    status_open("infer", nullptr);
+    status_line("start", "\"cfg\": {\"ckpt\": \"%s\", \"zarr\": \"%s\", \"shape\": [%lld, %lld, %lld]}", argv[2], argv[3], (long long)n[0], (long long)n[1],
+                (long long)n[2]);
     const double t0 = now();
     const int64_t nw = teacher_region(argv[2], a, o, n, T, step, y);
+    if (nw < 0) status_line("error", "\"msg\": \"teacher_region failed\"");
     if (nw < 0) return 1;
     const double ti = now() - t0;
     for (int64_t i = 0; i < N; i++) {
@@ -194,6 +198,7 @@ static int cmd_infer(int argc, char **argv)
                            argv[2], argv[3], (long long)o[0], (long long)o[1], (long long)o[2], (long long)n[0], (long long)n[1], (long long)n[2], (long long)T,
                            step, (long long)nw, ti);
     if (wfile(argv[4], "infer.json", b, (size_t)m)) return 1;
+    status_line("end", "\"mvox_s\": %.4g, \"gpu_s\": %.1f, \"msg\": \"%lld windows, out %s\"", (double)N / 1e6 / ti, ti, (long long)nw, argv[4]);
     printf("mega infer: %lld x %lld x %lld, %lld windows, %.1f s (%.2f Mvox/s of output)\n", (long long)n[0], (long long)n[1], (long long)n[2], (long long)nw,
            ti, (double)N / 1e6 / ti);
     free(y), free(u), nt_arr_close(a);
@@ -253,6 +258,10 @@ static int cmd_bench(int argc, char **argv)
     double *ms = malloc(sizeof *ms * (size_t)(steps + 1));
     int nms = 0;
     const int64_t vo[4][3] = {{0, 0, 0}, {N - S, N - S, 0}, {N - S, 0, N - S}, {0, N - S, N - S}};
+    status_open("bench", nullptr);
+    status_line("start", "\"of\": %d, \"cfg\": {\"mode\": \"%s\", \"side\": %lld, \"batch\": %d, \"ckpt\": \"%s\"}", steps, infer ? "infer" : "train",
+                (long long)S, B, ckpt);
+    double tlast = 0, tall = 0;
     for (int st = 0; st < steps; st++) {
         const double t0 = now();   /* (end to end: the crops' read and normalisation included) */
         for (int b = 0; b < B; b++) {   /* random crops of the box (a pure function of the seed) */
@@ -285,6 +294,10 @@ static int cmd_bench(int argc, char **argv)
         const double dt = now() - t0;
         if (st >= warm) ms[nms++] = 1e3 * dt;
         printf("step %d %s %.5f %.1f ms\n", st, infer ? "sum" : "loss", loss, 1e3 * dt);
+        tall += dt;
+        if (tall - tlast >= 30 || st + 1 == steps)
+            tlast = tall, status_line("step", "\"step\": %d, \"of\": %d, \"loss\": {\"total\": %.6g}, \"sps\": %.4g, \"mvox_s\": %.4g, \"gpu_s\": %.1f", st + 1,
+                                      steps, loss, (double)B / dt, (double)nb / 1e6 / dt, tall);
         if (!infer && ve && (st + 1) % ve == 0) {   /* dice of p > 0.5 against the target on the fixed crops */
             double inter = 0, sp = 0, stt = 0;
             for (int v = 0; v < 4; v++) {
@@ -301,6 +314,7 @@ static int cmd_bench(int argc, char **argv)
                 }
             }
             printf("val step %d dice %.4f (4 fixed %lld^3 crops of the box vs target > 0.5)\n", st + 1, 2 * inter / (sp + stt > 0 ? sp + stt : 1), (long long)S);
+            status_line("probe", "\"step\": %d, \"scores\": {\"bench_val\": {\"dice\": %.4f}}", st + 1, 2 * inter / (sp + stt > 0 ? sp + stt : 1));
         }
     }
     if (nms) {
@@ -310,6 +324,7 @@ static int cmd_bench(int argc, char **argv)
         const double med = ms[nms / 2];
         printf("mega bench %s: side %lld batch %d: step ms min %.1f median %.1f mean %.1f over %d; %.2f Mvox/s (input, at the median); %.0f steps/h\n",
                infer ? "infer" : "train", (long long)S, B, ms[0], med, sum / nms, nms, (double)nb / 1e6 / (med / 1e3), 3.6e6 / med);
+        status_line("end", "\"step\": %d, \"mvox_s\": %.4g, \"msg\": \"step ms median %.1f, %.0f steps/h\"", steps, (double)nb / 1e6 / (med / 1e3), med, 3.6e6 / med);
     }
     return 0;
 }

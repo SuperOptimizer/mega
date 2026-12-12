@@ -12,4 +12,7 @@ int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const in
 int cmd_pair(int argc, char **argv);
 /* writes DIR/NAME; zstd-compressed when NAME ends .zst */
 int wfile(const char *dir, const char *name, const void *b, size_t n);
+/* status.c: the status page's JSONL lines (see there) */
+void status_open(const char *kind, const char *name);
+void status_line(const char *event, const char *fmt, ...);
 #endif

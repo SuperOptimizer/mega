@@ -279,6 +279,9 @@ int cmd_pair(int argc, char **argv)
             if (tr) { *tr = 0; char *sc = strrchr(d, '/'); snprintf(scroll, sizeof scroll, "%s", sc ? sc + 1 : d); }
         }
     }
+    status_open("pair", nullptr);
+    status_line("start", "\"cfg\": {\"scroll\": \"%s\", \"centre_zyx\": [%lld, %lld, %lld], \"R\": %lld}", scroll, (long long)c[0], (long long)c[1],
+                (long long)c[2], (long long)S);
     const double t0 = now();
     const int64_t fo[3] = {c[0] - S / 2, c[1] - S / 2, c[2] - S / 2}, S3 = S * S * S;
     uint8_t *ct9 = malloc((size_t)S3), *i9 = malloc((size_t)S3);
@@ -352,6 +355,8 @@ int cmd_pair(int argc, char **argv)
                  scroll, fscan, mscan, (long long)c[0], (long long)c[1], (long long)c[2], (long long)S, (long long)FS, (long long)F, js,
                  (double)ni / (double)S3, ckpt, (long long)nw, tt, now() - t0);
     if (wfile(out, "pair.json", b, (size_t)n)) return 1;
+    status_line("end", "\"gpu_s\": %.1f, \"msg\": \"ink %.2f%%, %lld sub-windows, %lld teacher windows, %.1f s\"", tt, 100.0 * (double)ni / (double)S3, (long long)np,
+                (long long)nw, now() - t0);
     printf("mega pair: %s %s -> %s at (%lld, %lld, %lld): %lld^3, ink %.2f%%, %lld sub-windows; teacher %lld windows %.1f s, %.1f s in all\n", scroll, mscan,
            fscan, (long long)c[0], (long long)c[1], (long long)c[2], (long long)S, 100.0 * (double)ni / (double)S3, (long long)np, (long long)nw, tt, now() - t0);
     free(tp), free(ct9), free(i9), free(ct2), free(ink2), free(ink), free(pap), free(pick), free(used), free(t.D);

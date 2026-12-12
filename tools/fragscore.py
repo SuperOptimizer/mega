@@ -33,6 +33,7 @@ def auc(s, y):
     return (r[y].sum() - n1 * (n1 + 1) / 2) / max(n1 * n0, 1)
 def f1(pred, y):
     tp = (pred & y).sum(); return 2 * tp / max(pred.sum() + y.sum(), 1)
+rows = []
 print(f"{fd}: {inside.sum()} of {len(pos)} surface points inside the prediction, ink {ink[inside].mean():.4f}")
 first = None
 for k in ks:
@@ -47,8 +48,20 @@ for k in ks:
     ths = np.linspace(0.02, 0.98, 49)
     f1s = [f1(s > t, y) for t in ths]
     b = int(np.argmax(f1s))
+    rows.append({"k": k, "auc": round(float(auc(s, y)), 4), "f1": round(float(f1s[b]), 4), "f1_05": round(float(f1(s > 0.5, y)), 4)})
     print(f"  k {k:g}: AUC {auc(s, y):.4f}  best F1 {f1s[b]:.4f} at p {ths[b]:.2f}  F1@0.5 {f1(s > 0.5, y):.4f}  predicted ink {(s > 0.5).mean():.4f}")
     if first is None: first = best
+# a probe line for the status page (MEGA_STATUS_RUN = the run's name; ITEM = MEGA_STATUS_ITEM, default the first dir's name)
+import os, socket, time
+if os.environ.get("MEGA_STATUS_RUN"):
+    best = max(rows, key=lambda r: r["auc"])
+    d = os.environ.get("MEGA_STATUS_DIR", "/data/mega/status"); os.makedirs(d, exist_ok=True)
+    run = "".join(c if c.isalnum() or c in "._-" else "-" for c in os.environ["MEGA_STATUS_RUN"])
+    item = os.environ.get("MEGA_STATUS_ITEM", os.path.basename(args[0].rstrip("/")))
+    line = {"t": round(time.time(), 1), "run": run, "kind": "val", "event": "probe", "host": socket.gethostname(),
+            "scores": {item: best}}
+    if os.environ.get("NWCQ_JOB"): line["nwcq"] = os.environ["NWCQ_JOB"]
+    with open(f"{d}/{run}.jsonl", "a") as f: f.write(json.dumps(line) + "\n")
 if png:
     from PIL import Image
     _, _, _, _, _, ij, shp = sets[0]; first = first[:len(sets[0][0])]; ink = sets[0][2]
