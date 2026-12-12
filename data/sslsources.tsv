@@ -1,0 +1,80 @@
+# sslsources.py OUT.tsv: the M2 feed's sources (`mega feed`): every u8 "-masked.zarr" volume on the open-data bucket that SSL may
+# read, with the pyramid level nearest 9.362 um and the level-0 z range it may read.
+# 
+# Excluded: the Grand Prize volumes' reserved top third (zmax = data/reserved.tsv's reserved_z0) and every other scan of those 13
+# scrolls (wholly reserved, as `build/reserved` says); fragments 5 and 6 (PHerc1667Cr1Fr3, PHerc51Cr4Fr8: the harness); the Paris 4
+# held-out band (z 50000-55000 of 20260411134726, the harness; zex); non-u8 volumes and scans coarser than 12 um (listed in comments).
+# Columns: name scroll scan um level lum url zyx(shape at level) chunk zmax zex0 zex1 fine flevel
+#   url: the volume's base (levels at url/L); zmax / zex0 / zex1: level-0 z; fine: um < 3 (then flevel, the level nearest 9.362 / 4 um, gives the up-res targets).
+#name	scroll	scan	um	level	lum	url	zyx	chunk	zmax	zex0	zex1	fine	flevel
+PHerc0009B-20250521125136	PHerc0009B	20250521125136	8.64	0	8.64	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0009B/volumes/20250521125136-8.640um-1.2m-116keV-masked.zarr	9598,7837,7837	128	9598	0	0	0	0
+PHerc0009B-20250820154339	PHerc0009B	20250820154339	2.401	2	9.604	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0009B/volumes/20250820154339-2.401um-0.3m-77keV-masked.zarr	7278,7065,7065	128	29112	0	0	1	0
+PHerc0009B-20260319104112	PHerc0009B	20260319104112	2.401	2	9.604	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0009B/volumes/20260319104112-2.401um-0.3m-77keV-masked.zarr	7278,7065,7065	128	29112	0	0	1	0
+PHerc0125-20250821151825	PHerc0125	20250821151825	9.362	0	9.362	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0125/volumes/20250821151825-9.362um-1.2m-113keV-masked.zarr	20840,8387,8387	128	13893	0	0	0	0
+PHerc0139-20250728140407	PHerc0139	20250728140407	9.362	0	9.362	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0139/volumes/20250728140407-9.362um-1.2m-113keV-masked.zarr	20974,6621,6621	128	20974	0	0	0	0
+PHerc0139-20250820105138	PHerc0139	20250820105138	2.403	2	9.612	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0139/volumes/20250820105138-2.403um-0.2m-77keV-masked.zarr	4849,6527,6527	128	19393	0	0	1	0
+PHerc0139-20250822062710	PHerc0139	20250822062710	2.403	2	9.612	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0139/volumes/20250822062710-2.403um-0.2m-77keV-masked.zarr	3785,6516,6516	128	15137	0	0	1	0
+PHerc0139-20251107132835	PHerc0139	20251107132835	9.362	0	9.362	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0139/volumes/20251107132835-9.362um-1.2m-113keV-pag0-masked.zarr	20961,6621,6621	128	20961	0	0	0	0
+PHerc0139-20251107135911	PHerc0139	20251107135911	9.362	0	9.362	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0139/volumes/20251107135911-9.362um-1.2m-113keV-pag50-masked.zarr	20961,6621,6621	128	20961	0	0	0	0
+PHerc0139-20260102150214	PHerc0139	20260102150214	2.399	2	9.596	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0139/volumes/20260102150214-2.399um-0.2m-78keV-masked.zarr	19239,6628,6628	128	76953	0	0	1	0
+PHerc0139-20260319133050	PHerc0139	20260319133050	2.403	2	9.612	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0139/volumes/20260319133050-2.403um-0.2m-77keV-masked.zarr	3785,6516,6516	128	15137	0	0	1	0
+PHerc0139-20260319133554	PHerc0139	20260319133554	2.403	2	9.612	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0139/volumes/20260319133554-2.403um-0.2m-77keV-masked.zarr	4842,6527,6527	128	19368	0	0	1	0
+PHerc0139-20260413113053	PHerc0139	20260413113053	1.129	3	9.032	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0139/volumes/20260413113053-1.129um-0.2m-59keV-masked.zarr	2413,4497,4040	128	19297	0	0	1	1
+PHerc0139-20260930100252	PHerc0139	20260930100252	2.399	2	9.596	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0139/volumes/20260930100252-2.399um-0.2m-78keV-masked.zarr	19237,6628,6628	128	76945	0	0	1	0
+PHerc0172-20241024131838	PHerc0172	20241024131838	7.91	0	7.91	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0172/volumes/20241024131838-7.910um-53keV-masked.zarr	21000,6700,9100	128	21000	0	0	0	0
+PHerc0172-20241024131839	PHerc0172	20241024131839	7.91	0	7.91	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0172/volumes/20241024131839-7.910um-53keV-masked.zarr	20820,6700,9100	128	20820	0	0	0	0
+PHerc0172-20261206143101	PHerc0172	20261206143101	7.91	0	7.91	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0172/volumes/20261206143101-7.910um-53keV-vctomo-pag80-masked.zarr	20820,6700,9100	128	20820	0	0	0	0
+PHerc0175A-20250521115057	PHerc0175A	20250521115057	8.64	0	8.64	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0175A/volumes/20250521115057-8.640um-1.2m-116keV-masked.zarr	12748,9363,9363	128	12748	0	0	0	0
+PHerc0175B-20250521125822	PHerc0175B	20250521125822	8.64	0	8.64	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0175B/volumes/20250521125822-8.640um-1.2m-116keV-masked.zarr	15897,9613,9613	128	15897	0	0	0	0
+PHerc0191-20250821151635	PHerc0191	20250821151635	9.362	0	9.362	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0191/volumes/20250821151635-9.362um-1.2m-113keV-masked.zarr	18977,8387,8387	128	12651	0	0	0	0
+PHerc0211-20250821151803	PHerc0211	20250821151803	9.362	0	9.362	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0211/volumes/20250821151803-9.362um-1.2m-113keV-masked.zarr	19416,7948,7948	128	12944	0	0	0	0
+PHerc0257-20250821151750	PHerc0257	20250821151750	9.362	0	9.362	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0257/volumes/20250821151750-9.362um-1.2m-113keV-masked.zarr	18872,8388,8388	128	12581	0	0	0	0
+PHerc0268-20251110183117	PHerc0268	20251110183117	8.64	0	8.64	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0268/volumes/20251110183117-8.640um-1.2m-116keV-masked.zarr	14833,12145,12145	128	9888	0	0	0	0
+PHerc0306B-20250521133212	PHerc0306B	20250521133212	8.64	0	8.64	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0306B/volumes/20250521133212-8.640um-1.2m-116keV-masked.zarr	15898,8849,8849	128	15898	0	0	0	0
+PHerc0306B-20261202112005	PHerc0306B	20261202112005	8.64	0	8.64	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0306B/volumes/20261202112005-8.640um-1.2m-116keV-vctomo-pag1000-masked.zarr	15898,8849,8849	128	15898	0	0	0	0
+PHerc0332-20251211183505	PHerc0332	20251211183505	2.399	2	9.596	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0332/volumes/20251211183505-2.399um-0.2m-78keV-masked.zarr	8398,3941,3941	128	33592	0	0	1	0
+PHerc0343-20250521140437	PHerc0343	20250521140437	8.64	0	8.64	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0343/volumes/20250521140437-8.640um-1.2m-116keV-masked.zarr	17998,8595,8595	128	17998	0	0	0	0
+PHerc0343P-20250521134555	PHerc0343P	20250521134555	8.64	0	8.64	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0343P/volumes/20250521134555-8.640um-1.2m-116keV-masked.zarr	5398,5057,5057	128	5398	0	0	0	0
+PHerc0343P-20260304131111	PHerc0343P	20260304131111	2.215	2	8.86	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0343P/volumes/20260304131111-2.215um-0.4m-111keV-masked.zarr	5179,3289,3289	128	20714	0	0	1	0
+PHerc0358-20250821151737	PHerc0358	20250821151737	9.362	0	9.362	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0358/volumes/20250821151737-9.362um-1.2m-113keV-masked.zarr	14744,7783,7783	128	9829	0	0	0	0
+PHerc0483A-20250521140913	PHerc0483A	20250521140913	8.64	0	8.64	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0483A/volumes/20250521140913-8.640um-1.2m-116keV-masked.zarr	15898,8849,8849	128	15898	0	0	0	0
+PHerc0483B-20251124083638	PHerc0483B	20251124083638	8.64	0	8.64	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0483B/volumes/20251124083638-8.640um-1.2m-116keV-masked.zarr	11880,8343,8343	128	11880	0	0	0	0
+PHerc0490A-20250521151210	PHerc0490A	20250521151210	8.64	0	8.64	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0490A/volumes/20250521151210-8.640um-1.2m-116keV-masked.zarr	11698,9101,9101	128	11698	0	0	0	0
+PHerc0490B-20250521151215	PHerc0490B	20250521151215	8.64	0	8.64	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0490B/volumes/20250521151215-8.640um-1.2m-116keV-masked.zarr	10648,8343,8343	128	10648	0	0	0	0
+PHerc0500P2-20250526151718	PHerc0500P2	20250526151718	2.215	2	8.86	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0500P2/volumes/20250526151718-2.215um-0.4m-111keV-masked.zarr	7024,4553,4553	128	28096	0	0	1	0
+PHerc0500P2-20250528085330	PHerc0500P2	20250528085330	4.317	1	8.634	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0500P2/volumes/20250528085330-4.317um-1.2m-111keV-masked.zarr	7919,4712,4712	128	15838	0	0	0	0
+PHerc0500P2-20250820143440	PHerc0500P2	20250820143440	9.362	0	9.362	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0500P2/volumes/20250820143440-9.362um-1.2m-113keV-masked.zarr	7057,4196,4196	128	7057	0	0	0	0
+PHerc0500P2-20250821110041	PHerc0500P2	20250821110041	0.5	4	8	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0500P2/volumes/20250821110041-0.500um-masked.zarr	770,676,244	128	12320	0	0	1	2
+PHerc0500P2-20250821110041	PHerc0500P2	20250821110041	0.55	4	8.8	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0500P2/volumes/20250821110041-0.550um-0.1m-65keV-masked.zarr	770,676,244	128	12320	0	0	1	2
+PHerc0800-20250521135224	PHerc0800	20250521135224	8.64	0	8.64	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0800/volumes/20250521135224-8.640um-1.2m-116keV-masked.zarr	24298,9867,9867	128	16198	0	0	0	0
+PHerc0813-20250821151723	PHerc0813	20250821151723	9.362	0	9.362	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0813/volumes/20250821151723-9.362um-1.2m-113keV-masked.zarr	16993,7947,7947	128	11328	0	0	0	0
+PHerc0814-20250804134230	PHerc0814	20250804134230	9.362	0	9.362	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0814/volumes/20250804134230-9.362um-1.2m-113keV-masked.zarr	19390,5784,5784	128	19390	0	0	0	0
+PHerc0814-20260309142202	PHerc0814	20260309142202	2.399	2	9.596	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0814/volumes/20260309142202-2.399um-0.2m-78keV-masked.zarr	18642,5973,5973	128	74568	0	0	1	0
+PHerc0814-20260521123630	PHerc0814	20260521123630	1.129	3	9.032	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0814/volumes/20260521123630-1.129um-0.2m-59keV-masked.zarr	5841,2760,2536	128	46721	0	0	1	1
+PHerc0826-20250821151701	PHerc0826	20250821151701	9.362	0	9.362	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0826/volumes/20250821151701-9.362um-1.2m-113keV-masked.zarr	16920,8169,8169	128	11280	0	0	0	0
+PHerc0841-20250821151531	PHerc0841	20250821151531	9.366	0	9.366	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0841/volumes/20250821151531-9.366um-1.2m-113keV-masked.zarr	19400,7703,7703	128	19400	0	0	0	0
+PHerc0841-20260319124803	PHerc0841	20260319124803	2.403	2	9.612	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0841/volumes/20260319124803-2.403um-0.2m-77keV-masked.zarr	3781,7618,7618	128	15121	0	0	1	0
+PHerc0846A-20250728152254	PHerc0846A	20250728152254	9.362	0	9.362	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0846A/volumes/20250728152254-9.362um-1.2m-113keV-masked.zarr	14019,7726,7726	128	14019	0	0	0	0
+PHerc0846A-20260319102732	PHerc0846A	20260319102732	2.403	2	9.612	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0846A/volumes/20260319102732-2.403um-0.2m-77keV-masked.zarr	3785,7397,7397	128	15137	0	0	1	0
+PHerc0846B-20250804142305	PHerc0846B	20250804142305	9.362	0	9.362	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0846B/volumes/20250804142305-9.362um-1.2m-113keV-masked.zarr	13926,7859,7859	128	13926	0	0	0	0
+PHerc1203-20250820131727	PHerc1203	20250820131727	9.362	0	9.362	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr	18977,6844,6844	128	12651	0	0	0	0
+PHerc1218-20250521120456	PHerc1218	20250521120456	8.64	0	8.64	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1218/volumes/20250521120456-8.640um-1.2m-116keV-masked.zarr	23247,7593,7593	128	15498	0	0	0	0
+PHerc1299-20260309130042	PHerc1299	20260309130042	2.399	2	9.596	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1299/volumes/20260309130042-2.399um-0.2m-78keV-masked.zarr	12309,5145,5145	128	49233	0	0	1	0
+PHerc1447-20250521151220	PHerc1447	20250521151220	8.64	0	8.64	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1447/volumes/20250521151220-8.640um-1.2m-116keV-masked.zarr	24297,8343,8343	128	16198	0	0	0	0
+PHerc1451-20250521151225	PHerc1451	20250521151225	8.64	0	8.64	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1451/volumes/20250521151225-8.640um-1.2m-116keV-masked.zarr	17998,5815,5815	128	17998	0	0	0	0
+PHerc1451-20260319101107	PHerc1451	20260319101107	2.399	2	9.596	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1451/volumes/20260319101107-2.399um-0.2m-78keV-masked.zarr	14986,5203,5203	128	59944	0	0	1	0
+PHerc1545-20250821151648	PHerc1545	20250821151648	9.362	0	9.362	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1545/volumes/20250821151648-9.362um-1.2m-113keV-masked.zarr	20961,7506,7506	128	13974	0	0	0	0
+PHerc1667-20251217075048	PHerc1667	20251217075048	2.399	2	9.596	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1667/volumes/20251217075048-2.399um-0.2m-78keV-masked.zarr	9269,3808,3808	128	37076	0	0	1	0
+PHerc1667-20260323082859	PHerc1667	20260323082859	1.129	3	9.032	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1667/volumes/20260323082859-1.129um-0.2m-59keV-masked.zarr	5277,2766,2535	128	42209	0	0	1	1
+PHercMAN5-20260311104824	PHercMAN5	20260311104824	2.399	2	9.596	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHercMAN5/volumes/20260311104824-2.399um-0.2m-78keV-masked.zarr	7910,4374,4374	128	31640	0	0	1	0
+PHercMANB-20260323091048	PHercMANB	20260323091048	2.399	2	9.596	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHercMANB/volumes/20260323091048-2.399um-0.2m-78keV-masked.zarr	18171,6681,6681	128	72681	0	0	1	0
+PHercMANBp-20251216152116	PHercMANBp	20251216152116	2.399	2	9.596	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHercMANBp/volumes/20251216152116-2.399um-0.2m-78keV-masked.zarr	4287,3145,3145	128	17148	0	0	1	0
+PHercMANBp-20260427100434	PHercMANBp	20260427100434	1.129	3	9.032	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHercMANBp/volumes/20260427100434-1.129um-0.2m-59keV-masked.zarr	4378,2768,2536	128	35024	0	0	1	1
+PHercParis3-20260427095331	PHercParis3	20260427095331	2.4	2	9.6	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHercParis3/volumes/20260427095331-2.400um-0.2m-78keV-masked.zarr	17105,10601,10601	128	68417	0	0	1	0
+PHercParis4-20260323153942	PHercParis4	20260323153942	2.4	2	9.6	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHercParis4/volumes/20260323153942-2.400um-0.2m-137keV-masked.zarr	1657,2108,2108	128	6625	0	0	1	0
+PHercParis4-20260411134726	PHercParis4	20260411134726	2.4	2	9.6	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHercParis4/volumes/20260411134726-2.400um-0.2m-78keV-masked.zarr	18946,8174,8174	128	75784	50000	55000	1	0
+PHercParis4-20260608103018	PHercParis4	20260608103018	1.129	3	9.032	https://vesuvius-challenge-open-data.s3.amazonaws.com/PHercParis4/volumes/20260608103018-1.129um-0.2m-78keV-masked.zarr	7497,4501,4045	128	59969	0	0	1	1
+# PHerc0125 20261202110721: reserved (another scan of a Grand Prize scroll)
+# PHerc1203 20260319130212: reserved (another scan of a Grand Prize scroll)
+# PHercParis4 20260310170716: 45.532 um (coarser than 12 um)
+# PHercParis4 20260310173927: 45.532 um (coarser than 12 um)

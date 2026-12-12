@@ -10,7 +10,7 @@ CFLAGS = -static -std=c23 -Wall -Wextra -Wconversion -Werror -O2 -march=native -
          -Isrc -I$(NWC)/include -isystem $(CUDA)/include -isystem $(EXT)/include
 LIBS = -L$(CUDA)/lib64 -L$(EXT)/lib -lcudart -lblosc -lzstd -llz4 -lz -lm -lpthread
 NWCLIB = $(NWC)/build/libnwc.a
-SRC = src/resenc.c src/pair.c src/status.c
+SRC = src/resenc.c src/pair.c src/status.c src/feed.c
 
 all: $(B)/reserved $(B)/mega
 

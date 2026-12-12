@@ -336,6 +336,7 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "box")) return cmd_box(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "bench")) return cmd_bench(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "pair")) return cmd_pair(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "feed")) return cmd_feed(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "infer")) return cmd_infer(argc, argv);
     fprintf(stderr, "usage: mega cmp|box|bench|pair ... (see src/mega.c)\n");
     return 2;

@@ -10,6 +10,7 @@ double now(void);
    apart, per-window percentile_minmax, gaussian blend); out n[0] n[1] n[2] floats; the windows run, or -1 */
 int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const int64_t n[3], int64_t T, double step, float *out);
 int cmd_pair(int argc, char **argv);
+int cmd_feed(int argc, char **argv);
 /* writes DIR/NAME; zstd-compressed when NAME ends .zst */
 int wfile(const char *dir, const char *name, const void *b, size_t n);
 /* status.c: the status page's JSONL lines (see there) */
