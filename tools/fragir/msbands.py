@@ -31,12 +31,14 @@ blob = pp & ~paper
 n_, lab_ = cv2.connectedComponents(blob.astype(np.uint8)); big = np.argmax(np.bincount(lab_.ravel())[1:]) + 1; blob = lab_ == big
 ys, xs = np.nonzero(blob); c0 = np.array([ys.min(), xs.min()]) - 40; c1 = np.array([ys.max(), xs.max()]) + 41
 fm = blob[c0[0]:c1[0], c0[1]:c1[1]]
-area_ph = fm.sum(); area_cv = MK.sum()
-um_ph = 2.215 * np.sqrt(area_cv / area_ph); B = max(int(round(um_ph / 2.215)), 1)
-print(f"photo: fragment {fm.shape}, ~{um_ph:.1f} um/px; canvas binned by {B}", flush=True)
+area_ph = fm.sum()
+B = 22
 h, w = IR.shape[0] // B, IR.shape[1] // B
 bin_ = lambda a: a[:h * B, :w * B].reshape(h, B, w, B).mean((1, 3))
-irb = bin_(IR); lb = bin_(LB.astype(np.float32)) > 0.25; mkf = bin_(MK.astype(np.float32)) > 0.5; mk = binary_erosion(mkf, iterations=2)
+irb = bin_(IR); lb = bin_(LB.astype(np.float32)) > 0.25; mkl = bin_(MK.astype(np.float32)) > 0.5; mk = binary_erosion(mkl, iterations=2)
+_t = cv2.GaussianBlur(irb, (0, 0), 1.5); mkf = _t < 0.5 * (np.percentile(_t, 98) + np.median(_t[mkl]))   # the whole fragment in the IR
+_n, _l = cv2.connectedComponents(mkf.astype(np.uint8)); mkf = _l == (np.argmax(np.bincount(_l.ravel())[1:]) + 1)
+um_ph = 2.215 * B * np.sqrt(mkf.sum() / area_ph); print(f"photo: fragment {fm.shape}, ~{um_ph:.1f} um/px; canvas binned by {B}", flush=True)
 def ld(n): return cv2.imread(f"{M}/{n}.jpg", cv2.IMREAD_GRAYSCALE).astype(np.float32)[c0[0]:c1[0], c0[1]:c1[1]]
 cy, cx = np.argwhere(mkf).mean(0); fy, fx = np.argwhere(fm).mean(0)
 best = (-1, None)
@@ -49,6 +51,14 @@ for flip in (False, True):
         if iou > best[0]: best = (iou, A.astype(np.float32), flip, ang)
 print(f"mask fit: IoU {best[0]:.3f} at rotation {best[3]} flip {best[2]}", flush=True)
 A = best[1]
+try:   # the masks first (shape), then the intensities
+    Ai = cv2.invertAffineTransform(A).astype(np.float32)
+    _, Ai = cv2.findTransformECC(cv2.GaussianBlur(mkf.astype(np.float32), (0, 0), 3), cv2.GaussianBlur(fm.astype(np.float32), (0, 0), 3), Ai,
+                                 cv2.MOTION_AFFINE, (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 500, 1e-6), None, 5)
+    A = cv2.invertAffineTransform(Ai); m2 = cv2.warpAffine(fm.astype(np.uint8), A, (w, h)) > 0
+    print(f"mask ECC: IoU {(m2 & mkf).sum() / max((m2 | mkf).sum(), 1):.3f}", flush=True)
+except cv2.error:
+    print("mask ECC failed", flush=True)
 try:
     a = cv2.GaussianBlur(ld("MB940IR_015"), (0, 0), 1.5); b = cv2.GaussianBlur(irb, (0, 0), 1.5)
     Ai = cv2.invertAffineTransform(A).astype(np.float32)
@@ -58,6 +68,9 @@ except cv2.error as e:
     cc = None; print("ECC failed: the mask fit is used", flush=True)
 H0 = np.vstack([A, [0, 0, 1]])
 def warp(a): return cv2.warpAffine(a, A, (w, h), flags=cv2.INTER_LINEAR)
+def auc(s, y):
+    o = np.argsort(s, kind="stable"); r = np.empty(len(s)); r[o] = np.arange(1, len(s) + 1); n1 = y.sum(); n0 = len(y) - n1
+    return float((r[y].sum() - n1 * (n1 + 1) / 2) / max(n1 * n0, 1))
 ref = ld("MB940IR_015")
 y = lb[mk]; idx = np.random.default_rng(0).choice(len(y), min(len(y), 1_500_000), replace=False); y = y[idx]
 def sc_(img):
