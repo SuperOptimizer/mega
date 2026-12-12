@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>fragment IR alignment editor</title>
+<!-- tools/fragir/edit.html: served from FRAGDIR/edit by tools/fragir/editprep.py (ct.png, ir.png, labels.png, meta.json; optional
+points.json). The IR is warped onto the CT face by a thin-plate spline through control-point pairs (a CT point and the IR point that
+should land on it); the warp updates as points are added or dragged. Save writes points.json (download) for tools/fragir/applywarp.py. -->
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 13px system-ui, sans-serif; overflow: hidden; }
+  #bar { position: fixed; top: 0; left: 0; right: 0; height: 38px; display: flex; gap: 10px; align-items: center; padding: 0 10px;
+         background: #1c1c1c; border-bottom: 1px solid #333; z-index: 2; white-space: nowrap; }
+  #bar button, #bar select { background: #2a2a2a; color: #ddd; border: 1px solid #444; padding: 3px 8px; border-radius: 3px; cursor: pointer; }
+  #bar button.on { background: #3d5a80; border-color: #5b7fb0; }
+  #bar label { display: flex; gap: 4px; align-items: center; }
+  #stage { position: fixed; top: 39px; left: 0; right: 260px; bottom: 0; }
+  canvas { position: absolute; top: 0; display: block; }
+  #side { position: fixed; top: 39px; right: 0; width: 260px; bottom: 0; background: #181818; border-left: 1px solid #333; overflow: auto; padding: 8px; box-sizing: border-box; }
+  #side table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  #side td { padding: 2px 4px; border-bottom: 1px solid #262626; }
+  #side tr.sel td { background: #2d3b50; }
+  #help { color: #999; font-size: 12px; line-height: 1.45; margin-top: 10px; }
+  #msg { color: #e0b050; }
+  .k { font-family: ui-monospace, monospace; color: #cde; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <b id="title">IR editor</b>
+  <span>view</span>
+  <button data-v="side" class="on">side by side</button><button data-v="blend">blend</button><button data-v="swipe">swipe</button><button data-v="check">checker</button>
+  <label>IR opacity <input id="alpha" type="range" min="0" max="1" step="0.01" value="0.5"></label>
+  <label><input id="lab" type="checkbox"> labels</label>
+  <label>smoothing <input id="lam" type="range" min="0" max="4" step="0.1" value="1"></label>
+  <button id="save">save points.json</button>
+  <span id="msg"></span>
+</div>
+<div id="stage"><canvas id="cv"></canvas></div>
+<div id="side">
+  <div id="stats"></div>
+  <table id="tab"></table>
+  <div id="help">
+    <b>Points.</b> Side by side: click a feature on the CT (left), then the same feature on the IR (right). Use cracks, edges, holes,
+    fibre crossings. Other views: <span class="k">shift</span>+click places a CT point, then a plain click places its IR point.<br>
+    Drag a point to move it. <span class="k">del</span> removes the selected pair, <span class="k">z</span> undoes the last one, <span class="k">esc</span> cancels a half pair.<br>
+    <b>Navigate.</b> Wheel zooms, drag on empty space pans, <span class="k">0</span> fits the whole fragment. Views: <span class="k">1</span>-<span class="k">4</span>.<br>
+    <b>Residual.</b> Each pair's leave-one-out error: where the warp from the other pairs puts its IR point, in um. Large values mean a
+    wrong click or real local distortion.<br>
+    The right panel (side by side) and the overlays show the IR <i>after</i> the warp.
+  </div>
+</div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let meta, W, H, ctImg, irImg, labImg;              // grids: Uint8 arrays W*H
+let pairs = [], pending = null, sel = -1, view = "side", undo = [];
+let s = 1, ox = 0, oy = 0;                          // view: screen = image * s + o (per panel)
+let warped = null, warpedLab = null, dispX = null, dispY = null;
+const cv = $("cv"), g = cv.getContext("2d");
+const off = { ct: document.createElement("canvas"), ir: document.createElement("canvas") };
+
+function loadGray(url) {
+  return new Promise((res, rej) => {
+    const im = new Image();
+    im.onload = () => { const c = document.createElement("canvas"); c.width = im.width; c.height = im.height; const x = c.getContext("2d");
+      x.drawImage(im, 0, 0); const d = x.getImageData(0, 0, im.width, im.height).data, o = new Uint8Array(im.width * im.height);
+      for (let i = 0; i < o.length; i++) o[i] = d[4 * i]; res({ w: im.width, h: im.height, a: o }); };
+    im.onerror = () => rej(url); im.src = url + "?t=" + Date.now();
+  });
+}
+// ---- thin-plate spline: CT (y, x) -> IR (y, x), as a displacement
+function tpsFit(P, lam) {                           // P: [{ct:[y,x], ir:[y,x]}]
+  const n = P.length;
+  if (n === 0) return null;
+  if (n < 3) { let dy = 0, dx = 0; for (const p of P) { dy += p.ir[0] - p.ct[0]; dx += p.ir[1] - p.ct[1]; } return { t: [dy / n, dx / n] }; }
+  const U = r2 => r2 > 0 ? 0.5 * r2 * Math.log(r2) : 0, m = n + 3, A = [];
+  const sc = 1 / Math.max(W, H);                    // normalised coords for conditioning
+  for (let i = 0; i < m; i++) A.push(new Float64Array(m + 2));
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < n; j++) { const dy = (P[i].ct[0] - P[j].ct[0]) * sc, dx = (P[i].ct[1] - P[j].ct[1]) * sc; A[i][j] = U(dy * dy + dx * dx); }
+    A[i][i] += lam > 0 ? Math.pow(10, lam) * 1e-4 : 0;
+    A[i][n] = 1; A[i][n + 1] = P[i].ct[0] * sc; A[i][n + 2] = P[i].ct[1] * sc;
+    A[n][i] = 1; A[n + 1][i] = P[i].ct[0] * sc; A[n + 2][i] = P[i].ct[1] * sc;
+    A[i][m] = P[i].ir[0] - P[i].ct[0]; A[i][m + 1] = P[i].ir[1] - P[i].ct[1];
+  }
+  for (let c = 0; c < m; c++) {                     // Gauss-Jordan with partial pivoting, two right-hand sides
+    let p = c; for (let r = c + 1; r < m; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r;
+    [A[c], A[p]] = [A[p], A[c]]; const v = A[c][c]; if (Math.abs(v) < 1e-12) return { t: [0, 0], bad: true };
+    for (let k = c; k < m + 2; k++) A[c][k] /= v;
+    for (let r = 0; r < m; r++) if (r !== c && A[r][c] !== 0) { const f = A[r][c]; for (let k = c; k < m + 2; k++) A[r][k] -= f * A[c][k]; }
+  }
+  const wy = [], wx = []; for (let i = 0; i < m; i++) { wy.push(A[i][m]); wx.push(A[i][m + 1]); }
+  return { P: P.map(p => [p.ct[0] * sc, p.ct[1] * sc]), wy, wx, sc, n };
+}
+function tpsAt(T, y, x) {
+  if (!T) return [0, 0];
+  if (T.t) return T.t;
+  const yy = y * T.sc, xx = x * T.sc, n = T.n; let dy = T.wy[n] + T.wy[n + 1] * yy + T.wy[n + 2] * xx, dx = T.wx[n] + T.wx[n + 1] * yy + T.wx[n + 2] * xx;
+  for (let i = 0; i < n; i++) { const a = yy - T.P[i][0], b = xx - T.P[i][1], r2 = a * a + b * b; if (r2 > 0) { const u = 0.5 * r2 * Math.log(r2); dy += T.wy[i] * u; dx += T.wx[i] * u; } }
+  return [dy, dx];
+}
+// ---- the warped IR (and labels) on the CT grid: displacement on a 16 px lattice, bilinear in between
+function rewarp() {
+  const T = tpsFit(pairs, +$("lam").value), G = 16, gw = Math.ceil(W / G) + 1, gh = Math.ceil(H / G) + 1;
+  const ly = new Float32Array(gw * gh), lx = new Float32Array(gw * gh);
+  for (let j = 0; j < gh; j++) for (let i = 0; i < gw; i++) { const d = tpsAt(T, j * G, i * G); ly[j * gw + i] = d[0]; lx[j * gw + i] = d[1]; }
+  dispX = { ly, lx, gw, G };
+  warped = new Uint8Array(W * H); warpedLab = labImg ? new Uint8Array(W * H) : null;
+  for (let y = 0; y < H; y++) {
+    const gy = y / G, j0 = Math.floor(gy), fy = gy - j0;
+    for (let x = 0; x < W; x++) {
+      const gx = x / G, i0 = Math.floor(gx), fx = gx - i0, k = j0 * gw + i0;
+      const dy = (ly[k] * (1 - fx) + ly[k + 1] * fx) * (1 - fy) + (ly[k + gw] * (1 - fx) + ly[k + gw + 1] * fx) * fy;
+      const dx = (lx[k] * (1 - fx) + lx[k + 1] * fx) * (1 - fy) + (lx[k + gw] * (1 - fx) + lx[k + gw + 1] * fx) * fy;
+      const sy = y + dy, sx = x + dx, y0 = Math.floor(sy), x0 = Math.floor(sx);
+      if (y0 < 0 || x0 < 0 || y0 >= H - 1 || x0 >= W - 1) continue;
+      const ay = sy - y0, ax = sx - x0, q = y0 * W + x0;
+      warped[y * W + x] = (irImg[q] * (1 - ax) + irImg[q + 1] * ax) * (1 - ay) + (irImg[q + W] * (1 - ax) + irImg[q + W + 1] * ax) * ay;
+      if (warpedLab) warpedLab[y * W + x] = labImg[Math.round(sy) * W + Math.round(sx)];
+    }
+  }
+  paintOff(); stats(); draw();
+}
+function dispAt(y, x) {                              // the current warp at a CT point (same lattice as the image)
+  const { ly, lx, gw, G } = dispX, gy = Math.min(Math.max(y / G, 0), (ly.length / gw) - 1.001), gx = Math.min(Math.max(x / G, 0), gw - 1.001);
+  const j0 = Math.floor(gy), i0 = Math.floor(gx), fy = gy - j0, fx = gx - i0, k = j0 * gw + i0;
+  return [(ly[k] * (1 - fx) + ly[k + 1] * fx) * (1 - fy) + (ly[k + gw] * (1 - fx) + ly[k + gw + 1] * fx) * fy,
+          (lx[k] * (1 - fx) + lx[k + 1] * fx) * (1 - fy) + (lx[k + gw] * (1 - fx) + lx[k + gw + 1] * fx) * fy];
+}
+function paintOff() {
+  for (const [name, src] of [["ct", ctImg], ["ir", warped]]) {
+    const c = off[name]; c.width = W; c.height = H; const x = c.getContext("2d"), d = x.createImageData(W, H);
+    const lab = $("lab").checked && warpedLab;
+    for (let i = 0; i < W * H; i++) {
+      const v = src[i]; d.data[4 * i] = v; d.data[4 * i + 1] = v; d.data[4 * i + 2] = v; d.data[4 * i + 3] = 255;
+      if (lab && name === "ir" && warpedLab[i] > 127) { d.data[4 * i] = Math.max(v, 200); d.data[4 * i + 1] = v * 0.6; d.data[4 * i + 2] = v * 0.6; }
+    }
+    x.putImageData(d, 0, 0);
+  }
+}
+// ---- drawing
+let mouse = [0, 0];
+function panels() {
+  const w = cv.width, h = cv.height;
+  return view === "side" ? [{ x0: 0, w: w / 2, kind: "ct" }, { x0: w / 2, w: w / 2, kind: "ir" }] : [{ x0: 0, w, kind: view }];
+}
+function draw() {
+  const w = cv.width, h = cv.height; g.fillStyle = "#111"; g.fillRect(0, 0, w, h);
+  g.imageSmoothingEnabled = s < 2;
+  for (const P of panels()) {
+    g.save(); g.beginPath(); g.rect(P.x0, 0, P.w, h); g.clip(); g.translate(P.x0 + ox, oy); g.scale(s, s);
+    if (P.kind === "ct" || P.kind === "ir") g.drawImage(off[P.kind], 0, 0);
+    else {
+      g.drawImage(off.ct, 0, 0);
+      if (P.kind === "blend") { g.globalAlpha = +$("alpha").value; g.drawImage(off.ir, 0, 0); g.globalAlpha = 1; }
+      else if (P.kind === "swipe") { const mx = (mouse[0] - P.x0 - ox) / s; if (mx > 0) g.drawImage(off.ir, 0, 0, Math.min(mx, W), H, 0, 0, Math.min(mx, W), H);
+        g.strokeStyle = "#ff0"; g.lineWidth = 1 / s; g.beginPath(); g.moveTo(mx, 0); g.lineTo(mx, H); g.stroke(); }
+      else if (P.kind === "check") { const C = 64; for (let y = 0; y < H; y += C) for (let x = 0; x < W; x += C) if (((x / C) + (y / C)) % 2) g.drawImage(off.ir, x, y, C, C, x, y, C, C); }
+    }
+    g.restore();
+    // points: CT points on CT / overlay panels; IR points drawn where they land after the warp = the CT point of the pair (side: on the IR panel)
+    pairs.forEach((p, i) => {
+      const onIR = P.kind === "ir";
+      const pt = onIR ? irToScreen(p.ir) : p.ct;
+      if (!pt) return;
+      const X = P.x0 + ox + pt[1] * s, Y = oy + pt[0] * s;
+      g.strokeStyle = i === sel ? "#4cf" : (onIR ? "#f84" : "#4f8"); g.lineWidth = 2; g.beginPath(); g.arc(X, Y, 6, 0, 7); g.stroke();
+      g.fillStyle = g.strokeStyle; g.font = "11px system-ui"; g.fillText(String(i + 1), X + 8, Y - 6);
+      if (!onIR && P.kind !== "ct") { const q = irToScreen(p.ir); if (q) { g.strokeStyle = "#f84"; g.beginPath(); g.moveTo(X, Y); g.lineTo(P.x0 + ox + q[1] * s, oy + q[0] * s); g.stroke(); } }
+    });
+    if (pending && (P.kind !== "ir")) { const X = P.x0 + ox + pending[1] * s, Y = oy + pending[0] * s; g.strokeStyle = "#ff0"; g.lineWidth = 2; g.strokeRect(X - 6, Y - 6, 12, 12); }
+  }
+  if (view === "side") { g.fillStyle = "#333"; g.fillRect(cv.width / 2 - 1, 0, 2, cv.height); g.fillStyle = "#aaa"; g.font = "12px system-ui";
+    g.fillText("CT face", 8, 16); g.fillText("IR (warped)", cv.width / 2 + 8, 16); }
+}
+// an IR (original) point -> where it shows in the warped image: solve x + d(x) = p by fixed-point iteration
+function irToScreen(p) {
+  let y = p[0], x = p[1];
+  for (let k = 0; k < 20; k++) { const d = dispAt(y, x); y = p[0] - d[0]; x = p[1] - d[1]; }
+  return [y, x];
+}
+function screenToImg(X, Y) {
+  const P = panels().find(P => X >= P.x0 && X < P.x0 + P.w) || panels()[0];
+  return { P, y: (Y - oy) / s, x: (X - P.x0 - ox) / s };
+}
+// ---- interaction
+let drag = null;
+function hit(P, y, x) {
+  const r = 9 / s;
+  for (let i = pairs.length - 1; i >= 0; i--) {
+    const pt = P.kind === "ir" ? irToScreen(pairs[i].ir) : pairs[i].ct;
+    if (Math.hypot(pt[0] - y, pt[1] - x) < r) return { i, which: P.kind === "ir" ? "ir" : "ct" };
+  }
+  return null;
+}
+cv.addEventListener("mousedown", e => {
+  const { P, y, x } = screenToImg(e.offsetX, e.offsetY); const h = hit(P, y, x);
+  if (h) { sel = h.i; drag = { kind: "pt", ...h }; table(); draw(); return; }
+  drag = { kind: "pan", X: e.offsetX, Y: e.offsetY, ox, oy, moved: false, P, y, x, shift: e.shiftKey };
+});
+cv.addEventListener("mousemove", e => {
+  mouse = [e.offsetX, e.offsetY];
+  if (!drag) { if (view === "swipe") draw(); return; }
+  if (drag.kind === "pan") { const dx = e.offsetX - drag.X, dy = e.offsetY - drag.Y; if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true; ox = drag.ox + dx; oy = drag.oy + dy; draw(); }
+  else { const { P, y, x } = screenToImg(e.offsetX, e.offsetY);
+    if (drag.which === "ct") pairs[drag.i].ct = [y, x];
+    else { const d = dispAt(y, x); pairs[drag.i].ir = [y + d[0], x + d[1]]; }
+    drag.dirty = true; draw(); }
+});
+window.addEventListener("mouseup", e => {
+  if (!drag) return;
+  if (drag.kind === "pt") { if (drag.dirty) { undo.push(JSON.stringify(pairs)); rewarp(); } }
+  else if (!drag.moved) click(drag.P, drag.y, drag.x, drag.shift);
+  drag = null;
+});
+function click(P, y, x, shift) {
+  if (y < 0 || x < 0 || y >= H || x >= W) return;
+  const ctSide = P.kind === "ct" || (P.kind !== "ir" && (shift || !pending));
+  if (P.kind === "ir" || (P.kind !== "ct" && pending && !shift)) {
+    if (!pending) { msg("click the CT point first"); return; }
+    const d = dispAt(y, x); undo.push(JSON.stringify(pairs)); pairs.push({ ct: pending, ir: [y + d[0], x + d[1]] }); pending = null; sel = pairs.length - 1; msg(""); rewarp(); return;
+  }
+  if (ctSide) { pending = [y, x]; msg(view === "side" ? "now the same feature on the IR (right)" : "now click where that feature is in the IR"); draw(); }
+}
+cv.addEventListener("wheel", e => {
+  e.preventDefault(); const P = panels().find(P => e.offsetX >= P.x0 && e.offsetX < P.x0 + P.w) || panels()[0];
+  const f = Math.exp(-e.deltaY * 0.0015), mx = e.offsetX - P.x0;
+  ox = mx - (mx - ox) * f; oy = e.offsetY - (e.offsetY - oy) * f; s *= f; draw();
+}, { passive: false });
+window.addEventListener("keydown", e => {
+  if (e.key === "Escape") { pending = null; msg(""); draw(); }
+  else if ((e.key === "Delete" || e.key === "Backspace") && sel >= 0) { undo.push(JSON.stringify(pairs)); pairs.splice(sel, 1); sel = -1; rewarp(); }
+  else if (e.key === "z" && undo.length) { pairs = JSON.parse(undo.pop()); sel = -1; rewarp(); }
+  else if (e.key === "0") fit();
+  else if ("1234".includes(e.key)) setView(["side", "blend", "swipe", "check"][+e.key - 1]);
+});
+function setView(v) { view = v; document.querySelectorAll("#bar button[data-v]").forEach(b => b.classList.toggle("on", b.dataset.v === v)); fit(); }
+document.querySelectorAll("#bar button[data-v]").forEach(b => b.onclick = () => setView(b.dataset.v));
+$("alpha").oninput = draw; $("lab").onchange = () => { paintOff(); draw(); }; $("lam").onchange = rewarp;
+function fit() { const P = panels()[0]; s = Math.min(P.w / W, cv.height / H) * 0.98; ox = (P.w - W * s) / 2; oy = (cv.height - H * s) / 2; draw(); }
+function resize() { const st = $("stage"); cv.width = st.clientWidth; cv.height = st.clientHeight; if (dispX) draw(); }
+window.addEventListener("resize", resize);
+function msg(t) { $("msg").textContent = t; }
+// ---- leave-one-out residuals
+function loo() {
+  if (pairs.length < 4) return pairs.map(() => null);
+  const lam = +$("lam").value;
+  return pairs.map((p, i) => { const T = tpsFit(pairs.filter((_, j) => j !== i), lam), d = tpsAt(T, p.ct[0], p.ct[1]);
+    return Math.hypot(p.ct[0] + d[0] - p.ir[0], p.ct[1] + d[1] - p.ir[1]) * meta.grid_um; });
+}
+function stats() {
+  const r = loo(), v = r.filter(x => x !== null).sort((a, b) => a - b);
+  const sh = pairs.map(p => Math.hypot(p.ir[0] - p.ct[0], p.ir[1] - p.ct[1]) * meta.grid_um).sort((a, b) => a - b);
+  const med = a => a.length ? a[Math.floor(a.length / 2)].toFixed(1) : "-";
+  $("stats").innerHTML = `<b>${meta.fragment}</b> &middot; grid ${meta.grid_um.toFixed(2)} um/px<br>${pairs.length} pairs; IR-to-CT offset median ${med(sh)} um` +
+    (v.length ? `<br>leave-one-out residual median ${med(v)} um, max ${v[v.length - 1].toFixed(1)} um` : "<br>(residuals from 4 pairs)");
+  table(r);
+}
+function table(r) {
+  r = r || loo();
+  $("tab").innerHTML = "<tr><td>#</td><td>offset um</td><td>LOO um</td></tr>" + pairs.map((p, i) =>
+    `<tr class="${i === sel ? "sel" : ""}" data-i="${i}"><td>${i + 1}</td><td>${(Math.hypot(p.ir[0] - p.ct[0], p.ir[1] - p.ct[1]) * meta.grid_um).toFixed(1)}</td><td>${r[i] === null ? "-" : r[i].toFixed(1)}</td></tr>`).join("");
+  $("tab").querySelectorAll("tr[data-i]").forEach(tr => tr.onclick = () => { sel = +tr.dataset.i; const p = pairs[sel];
+    const P = panels()[0]; s = Math.max(s, 2); ox = P.w / 2 - p.ct[1] * s; oy = cv.height / 2 - p.ct[0] * s; table(); draw(); });
+}
+$("save").onclick = () => {
+  const out = { fragment: meta.fragment, grid_um: meta.grid_um, step: meta.step, smoothing: +$("lam").value, coords: "grid px (y, x); canvas px = grid px * step",
+    pairs: pairs.map(p => ({ ct: p.ct.map(v => +v.toFixed(2)), ir: p.ir.map(v => +v.toFixed(2)) })) };
+  const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(out, null, 1)], { type: "application/json" }));
+  a.download = "points.json"; a.click(); msg(`saved ${pairs.length} pairs`);
+};
+(async () => {
+  meta = await (await fetch("meta.json")).json(); $("title").textContent = meta.fragment;
+  const c = await loadGray("ct.png"), i = await loadGray("ir.png"); W = c.w; H = c.h; ctImg = c.a; irImg = i.a;
+  try { labImg = (await loadGray("labels.png")).a; } catch (e) { labImg = null; $("lab").disabled = true; }
+  try { const p = await fetch("points.json"); if (p.ok) pairs = (await p.json()).pairs; } catch (e) {}
+  resize(); rewarp(); fit();
+})();
+</script>
+</body>
+</html>

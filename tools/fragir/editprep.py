@@ -1,0 +1,32 @@
+"""fragir/editprep.py FRAGDIR [--port P]: the inputs of the IR alignment editor (tools/fragir/edit.html) for a prepped fragment, into
+FRAGDIR/edit/: ct.png (the CT face: vol9 sampled along the normal over t = -2..0 on surf.npz's grid, every STEP-th canvas px; percentile
+window), ir.png (the published IR, box-averaged onto the same grid), labels.png (inklabels, same grid), meta.json (grid px um, STEP,
+the canvas size) and edit.html. With --port: serves FRAGDIR/edit on localhost:P (python http.server) for a browser through an ssh
+tunnel (ssh -L P:localhost:P forlindesk2, then http://localhost:P/edit.html). The editor saves points.json (download), which
+tools/fragir/applywarp.py turns into the warped IR."""
+import json, os, shutil, subprocess, sys
+import numpy as np
+from PIL import Image
+D = sys.argv[1].rstrip("/"); E = D + "/edit"; os.makedirs(E, exist_ok=True); H = os.path.dirname(os.path.abspath(__file__))
+P = json.load(open(D + "/prep.json")); st = P.get("pixel_step", 3); um = P.get("canvas_um", 3.24)
+if not (os.path.exists(D + "/reg_ct.npy") and os.path.exists(D + "/reg_ir.npy")):
+    subprocess.run([sys.executable, H + "/irface.py", D], check=True)
+ct, ir = np.load(D + "/reg_ct.npy"), np.load(D + "/reg_ir.npy")
+def n8(a):
+    m = a > 0; lo, hi = np.percentile(a[m], [1, 99.5]) if m.any() else (0, 1)
+    return (np.clip((a - lo) / max(hi - lo, 1e-6), 0, 1) * 255 * m).astype(np.uint8)
+Image.fromarray(n8(ct)).save(E + "/ct.png")
+irf = np.array(Image.open(D + "/ir.png").convert("L"), np.float32)   # the whole IR (also outside the surface), on the grid
+h, w = ct.shape; Hh, Ww = irf.shape[0] // st, irf.shape[1] // st
+irb = irf[:Hh * st, :Ww * st].reshape(Hh, st, Ww, st).mean((1, 3)); out = np.zeros((h, w), np.float32); a, b = min(h, Hh), min(w, Ww); out[:a, :b] = irb[:a, :b]
+Image.fromarray(np.clip(out, 0, 255).astype(np.uint8)).save(E + "/ir.png")
+if os.path.exists(D + "/inklabels.png"):
+    lb = np.array(Image.open(D + "/inklabels.png").convert("L"))[::st, ::st][:h, :w]; o2 = np.zeros((h, w), np.uint8); o2[:lb.shape[0], :lb.shape[1]] = lb
+    Image.fromarray(o2).save(E + "/labels.png")
+json.dump({"fragment": os.path.basename(D), "grid_um": st * um, "step": st, "canvas_um": um, "shape": [h, w]}, open(E + "/meta.json", "w"), indent=1)
+shutil.copy(H + "/edit.html", E + "/edit.html")
+print(f"{E}: {w} x {h} px at {st * um:.2f} um")
+if "--port" in sys.argv:
+    p = sys.argv[sys.argv.index("--port") + 1]
+    print(f"serving on localhost:{p}: ssh -L {p}:localhost:{p} forlindesk2, then http://localhost:{p}/edit.html", flush=True)
+    subprocess.run([sys.executable, "-m", "http.server", p, "--bind", "127.0.0.1", "--directory", E])

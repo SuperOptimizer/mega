@@ -40,7 +40,7 @@ def auc(s, y):
     return float((r[y].sum() - n1 * (n1 + 1) / 2) / max(n1 * n0, 1))
 
 # 1. the IR on a 2x-binned canvas (6.48 um px) for speed; filters in canvas px / 2
-ir = np.array(Image.open(D + "/ir.png").convert("L"), np.float32)
+ir = np.array(Image.open(D + "/" + os.environ.get("IRT_IR", "ir.png")).convert("L"), np.float32)   # IRT_IR: e.g. ir_warp.png (fragir/applywarp.py)
 mk = np.array(Image.open(D + "/mask.png").convert("L")) > 127
 h, w = min(ir.shape[0], mk.shape[0]), min(ir.shape[1], mk.shape[1])
 ir, mk = ir[:h, :w], mk[:h, :w]
