@@ -11,13 +11,13 @@
 #      checkpoint there (M3_NAME/ssl-*.nwc) comes down first;
 #   4. `mega feed` in the background (restarted if it ends) into /root/feed: live samples from the open-data bucket, M1 v1
 #      degradation, every box read logged to $NWC_CKPT_DIR/boxes.log (pulled with the checkpoints: check it with build/reserved -l);
-#   5. megadv train on every GPU (NWC_DEVICES), the global batch M3_G, M3_STEPS global steps, M3_ARGS added (lr, EMA, ...);
+#   5. megadv train on every GPU (NWC_DEVICES), the global batch M3_G, M3_STEPS global steps (the lr and EMA schedules span them), M3_ARGS added (lr, EMA, ...);
 #      checkpoints every 30 min; with TRAIN_RESUME_URL the newest goes up to the repo every 2 h (the one before it then deleted
 #      there: one checkpoint kept, plus the final one).
-# Env: M3_G (16), M3_STEPS (150000), M3_ARGS (""), M3_NAME (m3), M3_FEED_THREADS (cores - 4), NWC_DEVICES (every GPU).
+# Env: M3_G (16), M3_SAMPLES (1.2M: the plan's lower target, docs/plan.md M3), M3_STEPS (M3_SAMPLES / M3_G), M3_ARGS (""), M3_NAME (m3), M3_FEED_THREADS (cores - 4), NWC_DEVICES (every GPU).
 set -u
 cd "$(dirname "$0")/.." || exit 1
-G=${M3_G:-16} STEPS=${M3_STEPS:-150000} NAME=${M3_NAME:-m3} CK=${NWC_CKPT_DIR:-/root/ckpt} R=${TRAIN_RESUME_URL:-}
+G=${M3_G:-16} STEPS=${M3_STEPS:-$((${M3_SAMPLES:-1200000} / ${M3_G:-16}))} NAME=${M3_NAME:-m3} CK=${NWC_CKPT_DIR:-/root/ckpt} R=${TRAIN_RESUME_URL:-}
 INIT=/root/init/teacher_step_640000.pt INITSZ=642926527
 INITURL=https://huggingface.co/scrollprize/dinovol_8um_ps192_102126/resolve/main/teacher_step_640000.pt
 log() { echo "m3 $(date '+%m-%d %H:%M:%S'): $*"; }
