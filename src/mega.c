@@ -46,33 +46,6 @@ static float *readf(const char *path, int64_t n)
     return b;
 }
 
-/* one step of the net on x [1][1][T][T][T] (host floats): the ink logits into out; the checkpoint loaded on the first */
-static void run(const char *ckpt, const float *x, int64_t T, float *out)
-{
-    static int loaded;
-    nt_step_begin();
-    nt in = nt_input(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, x);
-    nt h[RESENC_MAXH];
-    resenc_forward(&RESENC_DINO_GUIDED, in, h);
-    if (!loaded && strlen(ckpt) > 4 && !strcmp(ckpt + strlen(ckpt) - 4, ".nwc")) {   /* mega ft's checkpoint */
-        if (nt_load(ckpt)) { fprintf(stderr, "mega: %s: cannot load\n", ckpt); exit(1); }
-        fprintf(stderr, "mega: %s (mega ft), %.1fM parameters\n", ckpt, (double)resenc_count() / 1e6);
-        loaded = 1;
-    }
-    if (!loaded) {
-        const int n = nt_load_pt(ckpt, "ema_model", nullptr);
-        if (n < 0) { fprintf(stderr, "mega: %s: not a torch checkpoint\n", ckpt); exit(1); }
-        if (n != resenc_params(nullptr, nullptr)) {
-            fprintf(stderr, "mega: %s: %d tensors loaded, the net has %d parameters\n", ckpt, n, resenc_params(nullptr, nullptr));
-            exit(1);
-        }
-        fprintf(stderr, "mega: %s: %d tensors, %.1fM parameters\n", ckpt, n, (double)resenc_count() / 1e6);
-        loaded = 1;
-    }
-    nt_out(h[0], out);
-    nt_step_end();
-}
-
 static int cmd_cmp(int argc, char **argv)
 {
     if (argc < 6) return fprintf(stderr, "usage: mega cmp CKPT IN.f32 REF.f32 S\n"), 2;
@@ -80,7 +53,7 @@ static int cmd_cmp(int argc, char **argv)
     float *x = readf(argv[3], n), *ref = readf(argv[4], n), *y = malloc(sizeof *y * (size_t)n);
     if (!x || !ref) return 1;
     const double t0 = now();
-    run(argv[2], x, S, y);
+    teacher_run(argv[2], x, S, y);
     double se = 0, sr = 0, mx = 0;
     for (int64_t i = 0; i < n; i++) {
         const double d = (double)y[i] - ref[i];
@@ -94,56 +67,6 @@ static int cmd_cmp(int argc, char **argv)
    n - T; nnU-Net's sliding window), each normalised on its own (percentile_minmax, p1 / p99), blended with a gaussian (sigma T / 8),
    as villa's inference does; a window that is almost all zeros (outside the scan's mask) is skipped, and voxels no window covers get
    logit -20. out: n[0] n[1] n[2] floats. Returns the windows run, or -1. */
-int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const int64_t n[3], int64_t T, double step, float *out)
-{
-    int64_t ns[3], pos[3][256];
-    for (int k = 0; k < 3; k++) {
-        if (n[k] < T) return fprintf(stderr, "mega: region %lld under the tile %lld\n", (long long)n[k], (long long)T), -1;
-        ns[k] = (int64_t)ceil((double)(n[k] - T) / ((double)T * step)) + 1;
-        if (ns[k] > 256) return fprintf(stderr, "mega: region too large\n"), -1;
-        for (int64_t i = 0; i < ns[k]; i++) pos[k][i] = ns[k] > 1 ? (int64_t)llround((double)i * (double)(n[k] - T) / (double)(ns[k] - 1)) : 0;
-    }
-    const int64_t T3 = T * T * T, N3 = n[0] * n[1] * n[2];
-    float *g = malloc(sizeof *g * (size_t)T3), *x = malloc(sizeof *x * (size_t)T3), *y = malloc(sizeof *y * (size_t)T3);
-    float *wsum = calloc((size_t)N3, sizeof *wsum);
-    uint8_t *u = malloc((size_t)T3);
-    {   /* gaussian importance (sigma T / 8, max 1, zeros raised to the smallest positive) */
-        const double sg = (double)T / 8, c = (double)(T - 1) / 2;
-        double mn = 1;
-        for (int64_t z = 0; z < T; z++)
-            for (int64_t yy = 0; yy < T; yy++)
-                for (int64_t xx = 0; xx < T; xx++) {
-                    const double d2 = (z - c) * (z - c) + (yy - c) * (yy - c) + (xx - c) * (xx - c);
-                    const double v = exp(-d2 / (2 * sg * sg));
-                    g[(z * T + yy) * T + xx] = (float)v, mn = v > 0 && v < mn ? v : mn;
-                }
-        for (int64_t i = 0; i < T3; i++) g[i] = g[i] > 0 ? g[i] : (float)mn;
-    }
-    memset(out, 0, sizeof *out * (size_t)N3);
-    int64_t nw = 0, skipped = 0;
-    for (int64_t iz = 0; iz < ns[0]; iz++)
-        for (int64_t iy = 0; iy < ns[1]; iy++)
-            for (int64_t ix = 0; ix < ns[2]; ix++) {
-                const int64_t crop[6] = {o[0] + pos[0][iz], o[1] + pos[1][iy], o[2] + pos[2][ix], T, T, T};
-                if (nt_arr_read(a, crop, NT_D_U8, u)) return fprintf(stderr, "mega: read: %s\n", nt_data_error()), -1;
-                int64_t nz = 0;
-                for (int64_t i = 0; i < T3; i++) nz += u[i] != 0;
-                if (nz < T3 / 200) { skipped++; continue; }   /* outside the scan's mask (zeros): no papyrus to read */
-                resenc_norm_pct(u, T3, x, 1.0, 99.0);
-                run(ckpt, x, T, y);
-                nw++;
-                for (int64_t z = 0; z < T; z++)
-                    for (int64_t yy = 0; yy < T; yy++) {
-                        const int64_t d = ((pos[0][iz] + z) * n[1] + pos[1][iy] + yy) * n[2] + pos[2][ix], s = (z * T + yy) * T;
-                        for (int64_t xx = 0; xx < T; xx++) out[d + xx] += g[s + xx] * y[s + xx], wsum[d + xx] += g[s + xx];
-                    }
-            }
-    for (int64_t i = 0; i < N3; i++) out[i] = wsum[i] > 0 ? out[i] / wsum[i] : -20.0f;   /* no window read it: masked, no ink */
-    if (skipped) fprintf(stderr, "mega: teacher: %lld of %lld windows outside the mask, skipped\n", (long long)skipped, (long long)(nw + skipped));
-    free(g), free(x), free(y), free(wsum), free(u);
-    return nw;
-}
-
 static int cmd_box(int argc, char **argv)
 {
     if (argc < 9) return fprintf(stderr, "usage: mega box CKPT ZARR Z Y X N OUT.f32 [--tile T] [--step F]\n"), 2;

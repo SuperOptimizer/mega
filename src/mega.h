@@ -6,9 +6,12 @@
 #include "nt_data.h"
 
 double now(void);
-/* the dino_guided teacher's ink logits over o + [0, n) (level-0 z y x) of a u8 zarr, villa's sliding window (T^3, `step` of a tile
+/* infer.c: the dino_guided teacher's ink logits over o + [0, n) (level-0 z y x) of a u8 zarr, villa's sliding window (T^3, `step` of a tile
    apart, per-window percentile_minmax, gaussian blend); out n[0] n[1] n[2] floats; the windows run, or -1 */
 int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const int64_t n[3], int64_t T, double step, float *out);
+/* infer.c: one step of the teacher on x [1][1][T][T][T] host floats, its ink logits into out (the checkpoint, torch or mega ft's .nwc,
+   loaded on the first) */
+void teacher_run(const char *ckpt, const float *x, int64_t T, float *out);
 int cmd_pair(int argc, char **argv);
 int cmd_feed(int argc, char **argv);
 /* writes DIR/NAME; zstd-compressed when NAME ends .zst */

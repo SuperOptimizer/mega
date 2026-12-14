@@ -1,0 +1,205 @@
+/* infer.c: the dino_guided teacher over a region (teacher_region) and its one-window step (teacher_run).
+
+   The windows run in order on the GPU; the next window's read from the zarr, its mask test and its normalisation run on a
+   thread while the GPU runs this one (two buffers), and each window's blend into the output is split across cores by z rows.
+   Every voxel still takes its windows' contributions in window order, so the output is bit for bit the serial loop's.
+   MEGA_INFER_SERIAL=1: no prefetch thread, the blend on one core (the A/B). */
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "nt.h"
+#include "nt_data.h"
+#include "resenc.h"
+#include "mega.h"
+
+/* one step of the net on x [1][1][T][T][T] (host floats): the ink logits into out; the checkpoint loaded on the first */
+void teacher_run(const char *ckpt, const float *x, int64_t T, float *out)
+{
+    static int loaded;
+    nt_step_begin();
+    nt in = nt_input(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, x);
+    nt h[RESENC_MAXH];
+    resenc_forward(&RESENC_DINO_GUIDED, in, h);
+    if (!loaded && strlen(ckpt) > 4 && !strcmp(ckpt + strlen(ckpt) - 4, ".nwc")) {   /* mega ft's checkpoint */
+        if (nt_load(ckpt)) { fprintf(stderr, "mega: %s: cannot load\n", ckpt); exit(1); }
+        fprintf(stderr, "mega: %s (mega ft), %.1fM parameters\n", ckpt, (double)resenc_count() / 1e6);
+        loaded = 1;
+    }
+    if (!loaded) {
+        const int n = nt_load_pt(ckpt, "ema_model", nullptr);
+        if (n < 0) { fprintf(stderr, "mega: %s: not a torch checkpoint\n", ckpt); exit(1); }
+        if (n != resenc_params(nullptr, nullptr)) {
+            fprintf(stderr, "mega: %s: %d tensors loaded, the net has %d parameters\n", ckpt, n, resenc_params(nullptr, nullptr));
+            exit(1);
+        }
+        fprintf(stderr, "mega: %s: %d tensors, %.1fM parameters\n", ckpt, n, (double)resenc_count() / 1e6);
+        loaded = 1;
+    }
+    nt_out(h[0], out);
+    nt_step_end();
+}
+
+/* ---- the windows' reads, on a thread ahead of the GPU ---- */
+typedef struct {
+    int64_t w;      /* the window (in z, y, x order) this buffer holds; -1 none */
+    int skip, err;  /* outside the scan's mask; the read failed */
+    uint8_t *u;
+    float *x;
+} wbuf;
+typedef struct {
+    nt_arr *a;
+    const int64_t *o, *ns, (*pos)[256];
+    int64_t T, nw;  /* tile, windows in all */
+    wbuf b[2];
+    int64_t next;   /* the window the reader reads next */
+    int full[2], quit;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+} reader;
+static void read_window(reader *r, int64_t w, wbuf *b)
+{
+    const int64_t ny = r->ns[1], nx = r->ns[2], iz = w / (ny * nx), iy = w / nx % ny, ix = w % nx, T3 = r->T * r->T * r->T;
+    const int64_t crop[6] = {r->o[0] + r->pos[0][iz], r->o[1] + r->pos[1][iy], r->o[2] + r->pos[2][ix], r->T, r->T, r->T};
+    b->w = w, b->skip = 0, b->err = 0;
+    if (nt_arr_read(r->a, crop, NT_D_U8, b->u)) {
+        fprintf(stderr, "mega: read: %s\n", nt_data_error());
+        b->err = 1;
+        return;
+    }
+    int64_t nz = 0;
+    for (int64_t i = 0; i < T3; i++) nz += b->u[i] != 0;
+    if (nz < T3 / 200) { b->skip = 1; return; }   /* outside the scan's mask (zeros): no papyrus to read */
+    resenc_norm_pct(b->u, T3, b->x, 1.0, 99.0);
+}
+static void *reader_main(void *p)
+{
+    reader *r = p;
+    for (int64_t w = 0; w < r->nw; w++) {
+        const int s = (int)(w & 1);
+        pthread_mutex_lock(&r->mu);
+        while (r->full[s] && !r->quit) pthread_cond_wait(&r->cv, &r->mu);
+        const int q = r->quit;
+        pthread_mutex_unlock(&r->mu);
+        if (q) break;
+        read_window(r, w, &r->b[s]);
+        pthread_mutex_lock(&r->mu);
+        r->full[s] = 1;
+        pthread_cond_broadcast(&r->cv);
+        pthread_mutex_unlock(&r->mu);
+    }
+    return nullptr;
+}
+
+/* ---- a window's blend into the output, split by z rows ---- */
+typedef struct {
+    float *out, *wsum;
+    const float *g, *y;
+    int64_t T, n1, n2, pz, py, px, z0, z1;
+} blend;
+static void *blend_rows(void *p)
+{
+    const blend *b = p;
+    const int64_t T = b->T;
+    for (int64_t z = b->z0; z < b->z1; z++)
+        for (int64_t yy = 0; yy < T; yy++) {
+            const int64_t d = ((b->pz + z) * b->n1 + b->py + yy) * b->n2 + b->px, s = (z * T + yy) * T;
+            for (int64_t xx = 0; xx < T; xx++) b->out[d + xx] += b->g[s + xx] * b->y[s + xx], b->wsum[d + xx] += b->g[s + xx];
+        }
+    return nullptr;
+}
+static void blend_window(int nth, float *out, float *wsum, const float *g, const float *y, int64_t T, int64_t n1, int64_t n2, int64_t pz,
+                         int64_t py, int64_t px)
+{
+    enum { MAXT = 32 };
+    blend b[MAXT];
+    pthread_t th[MAXT];
+    if (nth > MAXT) nth = MAXT;
+    if (nth > T) nth = (int)T;
+    for (int t = 0; t < nth; t++)
+        b[t] = (blend){out, wsum, g, y, T, n1, n2, pz, py, px, T * t / nth, T * (t + 1) / nth};
+    for (int t = 1; t < nth; t++)
+        if (pthread_create(&th[t], nullptr, blend_rows, &b[t])) blend_rows(&b[t]), th[t] = 0;
+    blend_rows(&b[0]);
+    for (int t = 1; t < nth; t++)
+        if (th[t]) pthread_join(th[t], nullptr);
+}
+
+int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const int64_t n[3], int64_t T, double step, float *out)
+{
+    int64_t ns[3], pos[3][256];
+    for (int k = 0; k < 3; k++) {
+        if (n[k] < T) return fprintf(stderr, "mega: region %lld under the tile %lld\n", (long long)n[k], (long long)T), -1;
+        ns[k] = (int64_t)ceil((double)(n[k] - T) / ((double)T * step)) + 1;
+        if (ns[k] > 256) return fprintf(stderr, "mega: region too large\n"), -1;
+        for (int64_t i = 0; i < ns[k]; i++) pos[k][i] = ns[k] > 1 ? (int64_t)llround((double)i * (double)(n[k] - T) / (double)(ns[k] - 1)) : 0;
+    }
+    const int64_t T3 = T * T * T, N3 = n[0] * n[1] * n[2], NW = ns[0] * ns[1] * ns[2];
+    float *g = malloc(sizeof *g * (size_t)T3), *y = malloc(sizeof *y * (size_t)T3);
+    float *wsum = calloc((size_t)N3, sizeof *wsum);
+    {   /* gaussian importance (sigma T / 8, max 1, zeros raised to the smallest positive) */
+        const double sg = (double)T / 8, c = (double)(T - 1) / 2;
+        double mn = 1;
+        for (int64_t z = 0; z < T; z++)
+            for (int64_t yy = 0; yy < T; yy++)
+                for (int64_t xx = 0; xx < T; xx++) {
+                    const double d2 = (z - c) * (z - c) + (yy - c) * (yy - c) + (xx - c) * (xx - c);
+                    const double v = exp(-d2 / (2 * sg * sg));
+                    g[(z * T + yy) * T + xx] = (float)v, mn = v > 0 && v < mn ? v : mn;
+                }
+        for (int64_t i = 0; i < T3; i++) g[i] = g[i] > 0 ? g[i] : (float)mn;
+    }
+    memset(out, 0, sizeof *out * (size_t)N3);
+    const char *se = getenv("MEGA_INFER_SERIAL");
+    const int serial = se && strcmp(se, "0");
+    long nc = sysconf(_SC_NPROCESSORS_ONLN);
+    const int nth = serial ? 1 : (int)(nc < 1 ? 1 : nc > 16 ? 16 : nc);
+    reader r = {.a = a, .o = o, .ns = ns, .pos = (const int64_t(*)[256])pos, .T = T, .nw = NW};
+    for (int s = 0; s < 2; s++) r.b[s] = (wbuf){-1, 0, 0, malloc((size_t)T3), malloc(sizeof(float) * (size_t)T3)};
+    pthread_mutex_init(&r.mu, nullptr), pthread_cond_init(&r.cv, nullptr);
+    pthread_t rt;
+    const int threaded = !serial && !pthread_create(&rt, nullptr, reader_main, &r);
+    int64_t nw = 0, skipped = 0, bad = 0;
+    for (int64_t w = 0; w < NW && !bad; w++) {
+        const int s = (int)(w & 1);
+        wbuf *b = &r.b[s];
+        if (threaded) {
+            pthread_mutex_lock(&r.mu);
+            while (!r.full[s]) pthread_cond_wait(&r.cv, &r.mu);
+            pthread_mutex_unlock(&r.mu);
+        } else read_window(&r, w, b);
+        if (b->err) bad = 1;
+        else if (b->skip) skipped++;
+        else {
+            teacher_run(ckpt, b->x, T, y);
+            nw++;
+        }
+        const int64_t iz = w / (ns[1] * ns[2]), iy = w / ns[2] % ns[1], ix = w % ns[2], run_it = !b->err && !b->skip;
+        if (threaded) {   /* (the buffer back to the reader: y holds this window's logits) */
+            pthread_mutex_lock(&r.mu);
+            r.full[s] = 0;
+            pthread_cond_broadcast(&r.cv);
+            pthread_mutex_unlock(&r.mu);
+        }
+        if (run_it) blend_window(nth, out, wsum, g, y, T, n[1], n[2], pos[0][iz], pos[1][iy], pos[2][ix]);
+    }
+    if (threaded) {
+        pthread_mutex_lock(&r.mu);
+        r.quit = 1;
+        pthread_cond_broadcast(&r.cv);
+        pthread_mutex_unlock(&r.mu);
+        pthread_join(rt, nullptr);
+    }
+    pthread_mutex_destroy(&r.mu), pthread_cond_destroy(&r.cv);
+    for (int s = 0; s < 2; s++) free(r.b[s].u), free(r.b[s].x);
+    if (bad) {
+        free(g), free(y), free(wsum);
+        return -1;
+    }
+    for (int64_t i = 0; i < N3; i++) out[i] = wsum[i] > 0 ? out[i] / wsum[i] : -20.0f;   /* no window read it: masked, no ink */
+    if (skipped) fprintf(stderr, "mega: teacher: %lld of %lld windows outside the mask, skipped\n", (long long)skipped, (long long)(nw + skipped));
+    free(g), free(y), free(wsum);
+    return nw;
+}
