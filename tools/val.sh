@@ -6,6 +6,7 @@
 # validation-mask segments on real 9.362 um scans (tools/ink9prep.py, /data/mega/ink9/CASE), pooled.
 # Predictions go to <item>/pred-NAME; the table to /data/mega/val/NAME.txt. INFER_ARGS: added to `mega infer` (e.g. "--step 0.75").
 set -u
+export MCUDA_DRIVER=${MCUDA_DRIVER:-libcuda}   # (mega pinned to libcuda while nvrm's canary runs beside gnome-shell: a238, 2026-12-14)
 export MCUDA_SASS_FALLBACKS=${MCUDA_SASS_FALLBACKS:-/data/mega/val/sass-fallbacks.log}   # (a950's audit: kernels that fell back to NVIDIA's compiler)
 C=$1 N=$2 ITEMS=${3:-frag5 frag6 p4h} D=/data/mega PY=${PY:-/data/inksdk-venv-villa/bin/python}
 G="sh third_party/nwc/scripts/gpurun.sh -g mega -e 2400"
