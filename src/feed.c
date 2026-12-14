@@ -24,7 +24,7 @@
    window at (64, 64, 64) in global 1 for every sample (megadv takes one offset a micro-batch) with its target, the fine level
    resampled on the x4 grid (256^3, 2.34 um), upw 1 where the block has it and the target agrees with global 1's window (4^3 means: correlation >= 0.6, mean ratio
    0.6-1.6, as much papyrus; else upw 0: missing chunks or another scale are not trained on). A view made from a finer scan's pyramid (level > 0) gets
-   M1's degradation (--deg, data/degmodel-v0.json: the anisotropic gaussian and the fitted noise spectrum and level; not the
+   M1's degradation (--deg, data/degmodel-v1.json (23 pair regions, 8 scrolls; v0 was 1 region): the anisotropic gaussian and the fitted noise spectrum and level; not the
    intensity curve, which was fitted to one scan) so it looks like a real ~9 um scan.
 
    Files: OUTDIR/sNNNNNNNN.kK.bin.zst (zstd of the arrays in the order layout.json gives, sample-major: sslbatches.py's layout),
