@@ -5,6 +5,7 @@
 # p4h = the Paris 4 held-out band's boxes (ESRF 2.4 um -> 9.362 um by M1, /data/mega/p4h/bK), pooled; ink9 = the official ink_9um
 # validation-mask segments on real 9.362 um scans (tools/ink9prep.py, /data/mega/ink9/CASE), pooled.
 # Predictions go to <item>/pred-NAME; the table to /data/mega/val/NAME.txt. INFER_ARGS: added to `mega infer` (e.g. "--step 0.75").
+# Precision: mega infer's default (fp8 activations, data/prec-infer.set, from 2026-12-14; MEGA_INFER_PREC=bf16 for the old harness numbers).
 set -u
 export MCUDA_DRIVER=${MCUDA_DRIVER:-libcuda}   # (mega pinned to libcuda while nvrm's canary runs beside gnome-shell: a238, 2026-12-14)
 export MCUDA_SASS_FALLBACKS=${MCUDA_SASS_FALLBACKS:-/data/mega/val/sass-fallbacks.log}   # (a950's audit: kernels that fell back to NVIDIA's compiler)
@@ -25,7 +26,7 @@ for it in $ITEMS; do
     p4h) set --; for b in $D/p4h/b*/; do run ${b%/}; set -- "$@" ${b%/} ${b%/}/pred-$N; done ;;
     ink9) set --; for b in $D/ink9/*/; do [ -f ${b}surf.npz ] || continue; run ${b%/}; set -- "$@" ${b%/} ${b%/}/pred-$N; done ;;
     esac
-    echo "== $it ($N)" | tee -a $D/val/$N.txt
+    echo "== $it ($N, prec ${NWC_PREC_SET:-${MEGA_INFER_PREC:-fp8 data/prec-infer.set}})" | tee -a $D/val/$N.txt
     t0=$(date +%s.%N)
     MEGA_STATUS_RUN=val-$N MEGA_STATUS_ITEM=$it MEGA_STATUS_CKPT=$C systemd-run --user --scope -q -p MemoryMax=40G nice $PY tools/fragscore.py "$@" | tee -a $D/val/$N.txt
     echo "val wall: $it: score $(echo "$(date +%s.%N) - $t0" | bc) s"

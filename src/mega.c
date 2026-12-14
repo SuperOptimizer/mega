@@ -24,6 +24,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 #include "nt.h"
 #include "nt_data.h"
 #include "resenc.h"
@@ -570,9 +571,28 @@ static int cmd_ft(int argc, char **argv)
     return 0;
 }
 
+/* inference's precision: every activation site e4m3, the weights following (data/prec-infer.set, a7da's a8): AUC on p4h / frag6 within
+   0.003 of bf16 on A2 eval-15000 (the user's accept rule), frag5 end to end 247 -> 231 s on a 5060 Ti. Unless NWC_PREC_SET is set already;
+   MEGA_INFER_PREC=bf16 keeps nwc's default. */
+static void infer_prec(void)
+{
+    const char *e = getenv("MEGA_INFER_PREC");
+    if (getenv("NWC_PREC_SET") || (e && !strcmp(e, "bf16"))) return;
+    char x[1024];
+    const ssize_t k = readlink("/proc/self/exe", x, sizeof x - 64);
+    if (k <= 0) return;
+    x[k] = 0;
+    char *sl = strrchr(x, '/');
+    if (!sl) return;
+    strcpy(sl, "/../data/prec-infer.set");   /* (build/mega -> data/) */
+    if (access(x, R_OK)) return (void)fprintf(stderr, "mega: %s missing: nwc's default precision\n", x);
+    setenv("NWC_PREC_SET", x, 1);
+}
+
 int main(int argc, char **argv)
 {
     status_argv(argc, argv);
+    if (argc >= 2 && (!strcmp(argv[1], "box") || !strcmp(argv[1], "infer"))) infer_prec();
     if (argc >= 2 && !strcmp(argv[1], "cmp")) return cmd_cmp(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "box")) return cmd_box(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "bench")) return cmd_bench(argc, argv);
