@@ -9,7 +9,7 @@ stored every 20 level-0 canvas px = every 5 label px, upsampled bilinearly as to
 position and normal on MOVING; the refined scan transform MOVING_to_FIXED (/data/mega/transforms/SCROLL/transforms: affine plus a
 residual field, p50 ~1 um; fixed -> moving m = A^-1 (p + D(p)) as src/pair.c, inverted here by fixed-point iteration
 p = A m - D(p)) carries them to the 9.362 um scan FIXED. That scan's chunks around the points are fetched into OUT/src/ct.zarr; OUT/
-vol9.zarr (the crop, u8), surf.npz (pos in vol9 voxels, nrm, ink = channel 10 >= 128, ij = label px), prep.json. Score with
+vol9.zarr (the crop, u8), surf.npz (pos in vol9 voxels, nrm, ink = channel 10 > 0 (the labels are 0 / 1), ij = label px), prep.json. Score with
 tools/fragscore.py / surfprofile.py / val.sh as the other items. Validation only: never trained on."""
 import json, os, re, subprocess, sys, urllib.parse, urllib.request
 import numpy as np, tifffile, zarr
@@ -64,7 +64,7 @@ vm = zarr.open(dm, mode="r")["0"][10] > 0
 ys, xs = np.nonzero(vm); r0, r1, c0, c1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
 lab = zarr.open(dl, mode="r")["0"][10, r0:r1, c0:c1]; vm = vm[r0:r1, c0:c1]
 print(f"{CASE}: {SCROLL} segment {SEG} on {MOVING} ({MUM} um); validation mask {int(vm.sum())} px in rows {r0}:{r1} cols {c0}:{c1}, "
-      f"ink {float((lab[vm] > 127).mean()):.4f}", flush=True)
+      f"ink {float((lab[vm] > 0).mean()):.4f}", flush=True)
 
 # 2. the mesh on MOVING at the label pixels (mesh node i <-> label px 5 i, as p4prep.py)
 sid = SEG.split("-")[0].split("_")[0]
@@ -86,7 +86,7 @@ okm = lerp(ok0.astype(np.float64), rr, cc) > 0.999
 P = np.stack([lerp(A, rr, cc) for A in (X, Y, Zm)], -1)   # x y z on MOVING, level 0
 du = np.gradient(P, axis=1); dv = np.gradient(P, axis=0); Nn = np.cross(du, dv); Nn /= np.maximum(np.linalg.norm(Nn, axis=-1, keepdims=True), 1e-9)
 sel = vm & okm
-ij = np.argwhere(sel); Pm, Nm, I = P[sel], Nn[sel], lab[sel] > 127
+ij = np.argwhere(sel); Pm, Nm, I = P[sel], Nn[sel], lab[sel] > 0   # (labels 0 / 1; > 0 also takes 0 / 255)
 if len(Pm) > MAXP:
     k = np.sort(np.random.default_rng(0).choice(len(Pm), MAXP, replace=False)); ij, Pm, Nm, I = ij[k], Pm[k], Nm[k], I[k]
 print(f"mesh {cands[0].rstrip('/').split('/')[-1]}: {len(Pm)} labelled points on the surface, ink {I.mean():.4f}", flush=True)
