@@ -14,8 +14,10 @@ mkdir -p $D/val
 run() {   # run ITEMDIR
     [ -s "$1/pred-$N/ink.u8.zst" ] && return 0
     mkdir -p "$1/pred-$N"
+    t0=$(date +%s.%N)
     # shellcheck disable=SC2086
-    $G systemd-run --user --scope -q -p MemoryMax=60G build/mega infer "$C" "$1/vol9.zarr" "$1/pred-$N" ${INFER_ARGS:-} 2>&1 | grep "^mega"
+    $G systemd-run --user --scope -q -p MemoryMax=60G build/mega infer "$C" "$1/vol9.zarr" "$1/pred-$N" ${INFER_ARGS:-} 2>&1 | grep -E "^mega|^gpurun: gpu"
+    echo "val wall: $1: infer process (gpurun wait included) $(echo "$(date +%s.%N) - $t0" | bc) s"
 }
 for it in $ITEMS; do
     case $it in
@@ -24,5 +26,7 @@ for it in $ITEMS; do
     ink9) set --; for b in $D/ink9/*/; do [ -f ${b}surf.npz ] || continue; run ${b%/}; set -- "$@" ${b%/} ${b%/}/pred-$N; done ;;
     esac
     echo "== $it ($N)" | tee -a $D/val/$N.txt
+    t0=$(date +%s.%N)
     MEGA_STATUS_RUN=val-$N MEGA_STATUS_ITEM=$it MEGA_STATUS_CKPT=$C systemd-run --user --scope -q -p MemoryMax=40G nice $PY tools/fragscore.py "$@" | tee -a $D/val/$N.txt
+    echo "val wall: $it: score $(echo "$(date +%s.%N) - $t0" | bc) s"
 done
