@@ -57,6 +57,48 @@ TH=${M3_FEED_THREADS:-$(($(nproc) - 4))}; [ "$TH" -ge 4 ] || TH=4
     echo "m3: feed ended ($?), restarting" >> /root/feed.log; sleep 5
   done ) &
 FP=$!
+# 5d. multi-instance (M3_H set: DiLoCo-style rounds; tools/m3merge.sh on forlindesk2 makes each round's global weights): this
+#     instance is one worker (M3_WID, default the hostname). A round: the newest global weights R/NAME/global-NNNNNN.nwc (round g)
+#     patched into this worker's own checkpoint (its optimiser moments kept; a fresh worker starts from them bare), megadv to step
+#     (g + 1) H (--until; the schedules span M3_STEPS, each worker's share of the run), its delta (mega diloco delta: bf16, zstd) up
+#     as R/NAME/delta-NNNNNN-WID.dz, then the next global awaited. A worker that joins late or misses a round takes the newest.
+#     Round 0's weights: the first worker with none to fetch makes them (megadv --until 0 --save-start 1) and uploads global-000000.
+if [ -n "${M3_H:-}" ]; then
+    [ -n "$R" ] && [ -r "$HH" ] || { log "M3_H needs TRAIN_RESUME_URL and the token"; exit 1; }
+    H=$M3_H WID=${M3_WID:-$(hostname)} MD=third_party/nwc/build/examples/megadv
+    hls() { sh tools/hfput.sh ls "$R" "$NAME" 2>/dev/null; }
+    newest() { hls | sed -n 's|.*/global-0*\([0-9][0-9]*\)\.nwc$|\1|p; s|.*/global-000000\.nwc$|0|p' | sort -n | tail -1; }
+    get() { curl -sfL --retry 3 -H @$HH -o "$2.part" "https://huggingface.co/$R/resolve/main/$1" && mv "$2.part" "$2"; }
+    rmck() { for f in "$CK"/ssl-*.nwc; do [ -f "$f" ] && [ "$f" != "$1" ] && rm -f "$f"; done; }
+    g=$(newest)
+    if [ -z "$g" ]; then
+        log "round 0: no global weights yet: making them"
+        env -u TRAIN_RESUME_URL NWC_CKPT_DIR=/root/g0 MEGA_RUN=$NAME $MD train "$INIT" --global "$G" --steps "$STEPS" --until 0 --save-start 1 ${M3_ARGS:-} > /root/g0.log 2>&1 &&
+            build/mega diloco init /root/g0/ssl-00000000.nwc /root/global.nwc && [ -z "$(newest)" ] &&
+            sh tools/hfput.sh "$R" "$NAME/global-000000.nwc" /root/global.nwc >> /root/m3-up.log 2>&1 || { log "round 0 failed (/root/g0.log)"; exit 1; }
+    fi
+    while :; do
+        g=$(newest); [ -n "$g" ] || { sleep 30; continue; }
+        [ $((g * H)) -lt "$STEPS" ] || { log "round $g: the run's $STEPS steps are done"; break; }
+        get "$NAME/global-$(printf %06d "$g").nwc" /root/global.nwc || { log "round $g: cannot fetch the global weights"; sleep 30; continue; }
+        tgt=$CK/ssl-$(printf %08d $((g * H))).nwc loc=$(ls "$CK"/ssl-*.nwc 2>/dev/null | sort | tail -1)
+        if [ -n "$loc" ]; then build/mega diloco patch "$loc" /root/global.nwc "$tgt.new" > /dev/null && mv "$tgt.new" "$tgt" || exit 1
+        else cp /root/global.nwc "$tgt"; fi
+        rmck "$tgt"
+        end=$(((g + 1) * H)); [ "$end" -le "$STEPS" ] || end=$STEPS
+        log "round $g: steps $((g * H)) -> $end"
+        # shellcheck disable=SC2086
+        env -u TRAIN_RESUME_URL MEGA_RUN=$NAME $MD train "$INIT" --feed /root/feed --global "$G" --steps "$STEPS" --until "$end" --ckpt-min 100000 ${M3_ARGS:-} \
+            >> /root/m3-train.log 2>&1 || { log "round $g: megadv exit $?"; exit 1; }
+        f=$CK/ssl-$(printf %08d "$end").nwc
+        [ -f "$f" ] || { log "round $g: no $f"; exit 1; }
+        build/mega diloco delta /root/global.nwc "$f" /root/delta.dz | sed "s/^/m3 round $g: /"
+        [ "$(newest)" = "$g" ] && sh tools/hfput.sh "$R" "$NAME/delta-$(printf %06d "$g")-$WID.dz" /root/delta.dz >> /root/m3-up.log 2>&1 ||
+            log "round $g: delta not sent (the round moved on, or the upload failed)"
+        while [ "$(newest)" = "$g" ]; do sleep 30; done
+    done
+    exit 0
+fi
 # 5. checkpoint uploads: the newest every 2 h, once it has stopped growing; the previous upload then deleted
 UP=
 if [ -n "$R" ] && [ -r "$HH" ]; then
