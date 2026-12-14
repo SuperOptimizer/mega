@@ -91,29 +91,35 @@ if len(Pm) > MAXP:
     k = np.sort(np.random.default_rng(0).choice(len(Pm), MAXP, replace=False)); ij, Pm, Nm, I = ij[k], Pm[k], Nm[k], I[k]
 print(f"mesh {cands[0].rstrip('/').split('/')[-1]}: {len(Pm)} labelled points on the surface, ink {I.mean():.4f}", flush=True)
 
-# 3. MOVING -> FIXED by the refined transform (inverse of src/pair.c's f2m)
-tds = [t for t in os.listdir(f"{TR}/{SCROLL}/transforms") if t.startswith(MOVING + "_to_") and (FIXED is None or t.endswith("_" + FIXED))]
-assert tds, f"no transform {MOVING}_to_* for {SCROLL}"
-TD = f"{TR}/{SCROLL}/transforms/{tds[0]}"; FIXED = tds[0].split("_to_")[1]
-A = np.array(json.load(open(TD + "/transform.json"))["transformation_matrix"], np.float64).reshape(-1, 4)[:3]
-fj = json.load(open(TD + "/field.json")); nz, ny, nx = fj["shape"][:3]; org = np.array(fj["origin_xyz"]); sp = fj["spacing"]
-Dfield = np.fromfile(TD + "/field.f32", np.float32).reshape(nz, ny, nx, 3)
-from scipy.ndimage import map_coordinates
-def Dat(p):   # the field at fixed (x, y, z), trilinear, clamped
-    g = (p - org) / sp; g = np.clip(g, 0, np.array([nx, ny, nz]) - 1)
-    return np.stack([map_coordinates(Dfield[..., k], [g[:, 2], g[:, 1], g[:, 0]], order=1, mode="nearest") for k in range(3)], -1)
-Am = Pm @ A[:, :3].T + A[:, 3]; Pf = Am.copy()
-for _ in range(20): Pf = Am - Dat(Pf)
-Nf = Nm @ A[:, :3].T; Nf /= np.maximum(np.linalg.norm(Nf, axis=-1, keepdims=True), 1e-9)
-# check: f2m(Pf) back on MOVING
-Ai = np.linalg.inv(np.vstack([A, [0, 0, 0, 1]]))[:3]
-back = (Pf + Dat(Pf)) @ Ai[:, :3].T + Ai[:, 3]
-err = np.linalg.norm(back - Pm, axis=1)
-print(f"transform {tds[0]}: inverse round trip p50 {np.median(err):.3f} p99 {np.percentile(err, 99):.3f} moving voxels", flush=True)
+# 3. MOVING -> FIXED by the refined transform (inverse of src/pair.c's f2m); a scroll with no ~9 um scan (PHerc1667: only 2.4 and
+# 1.1 um) keeps MOVING and degrades it to 9.362 um with M1 below (as tools/p4prep.py does for Paris 4)
+tds = [t for t in os.listdir(f"{TR}/{SCROLL}/transforms") if t.startswith(MOVING + "_to_") and (FIXED is None or t.endswith("_" + FIXED))] \
+    if os.path.isdir(f"{TR}/{SCROLL}/transforms") else []
+DEG = not tds
+if DEG:
+    FIXED, TD, err = MOVING, None, np.zeros(1)
+    Pf, Nf = Pm.copy(), Nm.copy()
+    print(f"no transform from {MOVING}: its own scan, degraded to 9.362 um by M1", flush=True)
+else:
+    TD = f"{TR}/{SCROLL}/transforms/{tds[0]}"; FIXED = tds[0].split("_to_")[1]
+    A = np.array(json.load(open(TD + "/transform.json"))["transformation_matrix"], np.float64).reshape(-1, 4)[:3]
+    fj = json.load(open(TD + "/field.json")); nz, ny, nx = fj["shape"][:3]; org = np.array(fj["origin_xyz"]); sp = fj["spacing"]
+    Dfield = np.fromfile(TD + "/field.f32", np.float32).reshape(nz, ny, nx, 3)
+    from scipy.ndimage import map_coordinates
+    def Dat(p):   # the field at fixed (x, y, z), trilinear, clamped
+        g = (p - org) / sp; g = np.clip(g, 0, np.array([nx, ny, nz]) - 1)
+        return np.stack([map_coordinates(Dfield[..., k], [g[:, 2], g[:, 1], g[:, 0]], order=1, mode="nearest") for k in range(3)], -1)
+    Am = Pm @ A[:, :3].T + A[:, 3]; Pf = Am.copy()
+    for _ in range(20): Pf = Am - Dat(Pf)
+    Nf = Nm @ A[:, :3].T; Nf /= np.maximum(np.linalg.norm(Nf, axis=-1, keepdims=True), 1e-9)
+    Ai = np.linalg.inv(np.vstack([A, [0, 0, 0, 1]]))[:3]
+    back = (Pf + Dat(Pf)) @ Ai[:, :3].T + Ai[:, 3]
+    err = np.linalg.norm(back - Pm, axis=1)
+    print(f"transform {tds[0]}: inverse round trip p50 {np.median(err):.3f} p99 {np.percentile(err, 99):.3f} moving voxels", flush=True)
 
 # 4. the FIXED scan's crop around the points (S3 chunks), as vol9
 src = [l.split("\t") for l in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../data/sslsources.tsv")) if not l.startswith("#")]
-url = [s[6] for s in src if s[1] == SCROLL and s[2] == FIXED]
+url = [s_[6] for s_ in src if len(s_) > 6 and s_[1] == SCROLL and s_[2] == FIXED]
 assert url, f"{SCROLL} {FIXED} not in data/sslsources.tsv"
 URL = url[0] + "/0"
 zyx = Pf[:, ::-1]; lo = np.floor(zyx.min(0)).astype(int) - 24; hi = np.ceil(zyx.max(0)).astype(int) + 25
@@ -130,14 +136,24 @@ p = subprocess.Popen(["xargs", "-P", "16", "-I{}", "sh", "-c", f'curl -sf --retr
                      stdin=subprocess.PIPE, text=True)
 p.communicate("\n".join(f"{a_}/{b_}/{c_}" for a_, b_, c_ in todo))
 v = zarr.open(d, mode="r")
-shape = hi - lo
-zo = zarr.open(OUT + "/vol9.zarr", mode="w", shape=tuple(int(t) for t in shape), chunks=(128, 128, 128), dtype="u1",
-               compressor=Blosc(cname="zstd", clevel=5, shuffle=Blosc.BITSHUFFLE), zarr_format=2)
-for z0 in range(0, shape[0], 128):
-    z1 = min(z0 + 128, shape[0]); zo[z0:z1] = np.asarray(v[lo[0] + z0:lo[0] + z1, lo[1]:hi[1], lo[2]:hi[2]])
-np.savez_compressed(OUT + "/surf.npz", pos=(zyx - lo).astype(np.float32), nrm=Nf[:, ::-1].astype(np.float32), ink=I.astype(np.uint8),
+if DEG:   # M1 on the 2.4 um crop (data/degmodel-v1.json), positions onto its 9.362 um grid as tools/p4prep.py
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import degrade
+    model = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../data/degmodel-v1.json")))
+    v9 = degrade.downscale(np.asarray(v[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]), float(MUM), model, np.random.default_rng(7))
+    sc = 9.362 / float(MUM); shape = np.array(v9.shape)
+    zo = zarr.open(OUT + "/vol9.zarr", mode="w", shape=tuple(int(t) for t in shape), chunks=(128, 128, 128), dtype="u1",
+                   compressor=Blosc(cname="zstd", clevel=5, shuffle=Blosc.BITSHUFFLE), zarr_format=2); zo[:] = v9
+    posv = (zyx - lo - (sc - 1) / 2) / sc
+else:
+    shape = hi - lo
+    zo = zarr.open(OUT + "/vol9.zarr", mode="w", shape=tuple(int(t) for t in shape), chunks=(128, 128, 128), dtype="u1",
+                   compressor=Blosc(cname="zstd", clevel=5, shuffle=Blosc.BITSHUFFLE), zarr_format=2)
+    for z0 in range(0, shape[0], 128):
+        z1 = min(z0 + 128, shape[0]); zo[z0:z1] = np.asarray(v[lo[0] + z0:lo[0] + z1, lo[1]:hi[1], lo[2]:hi[2]])
+    posv = zyx - lo
+np.savez_compressed(OUT + "/surf.npz", pos=posv.astype(np.float32), nrm=Nf[:, ::-1].astype(np.float32), ink=I.astype(np.uint8),
                     ij=ij.astype(np.int32), shape=np.array([r1 - r0, c1 - c0], np.int32))
-json.dump({"case": CASE, "scroll": SCROLL, "segment": SEG, "moving": MOVING, "fixed": FIXED, "transform": TD, "origin_zyx_9um": lo.tolist(),
+json.dump({"case": CASE, "scroll": SCROLL, "segment": SEG, "moving": MOVING, "fixed": FIXED, "transform": TD, "degraded_from_um": float(MUM) if DEG else None, "origin_zyx_level0": lo.tolist(),
            "shape": shape.tolist(), "points": int(len(I)), "ink_points": int(I.sum()), "label_rows_cols": [int(r0), int(r1), int(c0), int(c1)],
            "roundtrip_p50_moving_vox": float(np.median(err)), "canvas_um": 4 * float(MUM), "pixel_step": 1}, open(OUT + "/prep.json", "w"), indent=1)
 with open(OUT + "/boxes.txt", "w") as f: f.write(f"{SCROLL} {FIXED} {lo[0]} {lo[1]} {lo[2]} {hi[0]} {hi[1]} {hi[2]}\n")
