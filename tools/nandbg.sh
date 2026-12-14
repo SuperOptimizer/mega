@@ -2,7 +2,7 @@
 # nandbg.sh (a training instance, coord -k train, as tools/m3.sh): job 415's NaN bisected. megadv train with MEGADV_CROPS=2 at
 # G8 went non-finite from step 2 on a 5060 Ti (NWC_VRAM=15000M) while CPU runs of the same flow stayed finite. Each arm runs a
 # few steps from a fresh checkpoint dir and prints its step lines; the arms differ by one flag each from the base (415's config).
-# Env: ARMS (default all, space separated names below), STEPS_TO (3).
+# Env: ARMS (default: base syn g1 dil fp8 s128c s128n; also nan v14 v155 pchk sslb), STEPS_TO (3).
 set -u
 cd "$(dirname "$0")/.." || exit 1
 log() { echo "nandbg $(date '+%H:%M:%S'): $*"; }
@@ -57,7 +57,12 @@ for a in ${ARMS:-base syn g1 dil fp8 s128c s128n}; do
     once0) arm once0 MEGADV_CROPS=2 MEGADV_TEACHER_ONCE=0 -- $FEED ;;              # the teacher in both programs
     s128c) arm s128c MEGADV_CROPS=2 -- --gside 128 --lside 64 ;;                   # smaller views, CROPS ...
     s128n) arm s128n MEGADV_CROPS=0 -- --gside 128 --lside 64 ;;                   # ... and the plain step at the same size
-    nan) arm nan MEGADV_CROPS=2 NWC_NANCHECK=1 NWC_GRAPH=0 -- $FEED ;;             # the first kernel writing a non-finite f32
-    esac
+    nan) U=2 arm nan MEGADV_CROPS=2 NWC_NANCHECK=1 NWC_GRAPH=0 -- --global 1 ;;   # the first kernel writing a non-finite f32
+    v14) arm v14 MEGADV_CROPS=2 NWC_VRAM=14000M -- --global 1 ;;                  # another memory plan
+    v155) arm v155 MEGADV_CROPS=2 NWC_VRAM=15500M -- --global 1 ;;
+    pchk) U=2 arm pchk MEGADV_CROPS=2 NWC_PLAN_CHECK=1 -- --global 1 ;;           # the plan's versions checked
+    sslb) d=/root/nd/sslb; mkdir -p $d; MEGADV_CROPS=2 $MD ssl "$INIT" --batch 1 > $d/log 2>&1   # ssl()'s bench, the same views
+          log "arm sslb: rc $?"; grep -E '^step |^megadv ssl|rror' $d/log | head -n 10 | cut -c1-200 | sed "s/^/  sslb: /" ;;
+        esac
 done
 log done
