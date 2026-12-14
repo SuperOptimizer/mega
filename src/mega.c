@@ -2,7 +2,7 @@
 
    mega cmp CKPT IN.f32 REF.f32 S          the dino_guided net on an S^3 input against PyTorch's logits (ref/dino_guided_ref.py)
    mega box CKPT ZARR Z Y X N OUT.f32      ink logits over the N^3 box at (Z, Y, X) of a u8 zarr (level-0 voxels): 256^3 windows
-            [--tile T] [--step F]          F of a tile apart (default 0.5), each normalised on its own (percentile_minmax, p1 / p99),
+            [--tile T] [--step F]          F of a tile apart (default 0.75), each normalised on its own (percentile_minmax, p1 / p99),
                                            blended with a gaussian (sigma T / 8), as villa's inference does
    mega bench CKPT --ct ZARR --target ZARR --box Z Y X N [--side S] [--batch B] [--steps K] [--warm W] [--val-every V] [--lr LR]
                                            the fixed training benchmark: the dino_guided net fine-tuned (AdamW) on random S^3 crops of
@@ -73,7 +73,7 @@ static int cmd_box(int argc, char **argv)
     const char *ckpt = argv[2], *out = argv[8];
     const int64_t o[3] = {atoll(argv[4]), atoll(argv[5]), atoll(argv[6])}, N = atoll(argv[7]), n[3] = {N, N, N};
     int64_t T = 256;
-    double step = 0.5;
+    double step = 0.75;   /* (0.5 vs 0.75 on the harness: same AUC within noise, ~3x fewer windows; mega 2026-12-14) */
     for (int i = 9; i < argc; i++) {
         if (!strcmp(argv[i], "--tile") && i + 1 < argc) T = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--step") && i + 1 < argc) step = atof(argv[++i]);
@@ -102,7 +102,7 @@ static int cmd_infer(int argc, char **argv)
     nt_arr *a = nt_arr_open(argv[3]);
     if (!a) return fprintf(stderr, "mega: %s: %s\n", argv[3], nt_data_error()), 1;
     int64_t o[3] = {0, 0, 0}, n[3], T = 256;
-    double step = 0.5;
+    double step = 0.75;   /* (0.5 vs 0.75 on the harness: same AUC within noise, ~3x fewer windows; mega 2026-12-14) */
     nt_arr_shape(a, n);
     for (int i = 5; i < argc; i++) {
         if (!strcmp(argv[i], "--box") && i + 6 < argc) for (int k = 0; k < 6; k++) (k < 3 ? o : n)[k % 3] = atoll(argv[++i]);
