@@ -17,6 +17,7 @@
    CKPT: a ink_3d_dino_guided checkpoint (its "ema_model" weights). */
 #include <dirent.h>
 #include <math.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -339,6 +340,84 @@ static int64_t ft_newest(const char *dir, char *path, size_t pn)
     closedir(d);
     return best;
 }
+/* the batch maker of mega ft: B crops (CT normalised and augmented, target, mask) from the items, by the seed; runs on its own thread,
+   one batch ahead of the GPU (two buffers), so the step does not wait on zarr reads, normalisation and augmentation */
+typedef struct {
+    ftitem *it;
+    int ni, B;
+    double wsum, augi;
+    int64_t S;
+    uint64_t seed;
+    float *x[2], *t[2], *m[2], *tmp;
+    uint8_t *u, *uc;
+    int ready[2], stop, err;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+} ftfill;
+static int ft_fill(ftfill *F, float *x, float *t, float *m)
+{
+    const int64_t S = F->S, n = S * S * S;
+    uint64_t *seed = &F->seed;
+    for (int b = 0; b < F->B; b++) {
+        double r = (double)(rng(seed) % 1000000) / 1e6 * F->wsum;
+        int k = 0;
+        while (k < F->ni - 1 && r >= F->it[k].w) r -= F->it[k].w, k++;
+        ftitem *I = &F->it[k];
+        const int32_t *bk = I->blk + 3 * (int64_t)(rng(seed) % (uint64_t)I->nb);
+        int64_t q[3];
+        for (int a = 0; a < 3; a++) {
+            int64_t o = bk[a] + 16 - S / 2 + (int64_t)(rng(seed) % 65) - 32;
+            q[a] = o < 0 ? 0 : o > I->shape[a] - S ? I->shape[a] - S : o;
+        }
+        const int64_t cr[6] = {q[0], q[1], q[2], S, S, S};
+        if (nt_arr_read(I->ct, cr, NT_D_U8, F->u)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), -1;
+        resenc_norm_pct(F->u, n, x + b * n, 1.0, 99.0);
+        if (F->augi > 0 && (double)(rng(seed) % 1000000) / 1e6 < F->augi) {   /* intensity: contrast, brightness, curvature, noise */
+            const double ca = 0.75 + 0.5 * (double)(rng(seed) % 1000000) / 1e6, cb = 0.2 * ((double)(rng(seed) % 1000000) / 1e6 - 0.5);
+            const double gk = 0.3 * ((double)(rng(seed) % 1000000) / 1e6 - 0.5), sd = 0.08 * (double)(rng(seed) % 1000000) / 1e6;
+            float *xb = x + b * n;
+            uint64_t ns = rng(seed);
+            for (int64_t i = 0; i < n; i++) {
+                double v = xb[i];
+                v = ca * (v + gk * v * v) + cb;
+                double gsum = 0;   /* (a cheap gaussian: the sum of 4 uniforms, centred and scaled) */
+                for (int kk = 0; kk < 4; kk++) gsum += (double)(rng(&ns) & 0xFFFF) / 65536.0;
+                xb[i] = (float)(v + sd * (gsum - 2.0) * 1.7320508);
+            }
+        }
+        if (nt_arr_read(I->tg, cr, NT_D_U8, F->u)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), -1;
+        if (I->cf && nt_arr_read(I->cf, cr, NT_D_U8, F->uc)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), -1;
+        float *tb = t + b * n, *mb = m + b * n;
+        const uint8_t *u = F->u, *uc = F->uc;
+        for (int64_t i = 0; i < n; i++) {
+            if (I->irt) tb[i] = u[i] ? (float)(u[i] - 1) / 254.0f : 0.0f, mb[i] = u[i] && (!I->cf || uc[i]) ? 1.0f : 0.0f;
+            else tb[i] = (float)u[i] / 255.0f, mb[i] = !I->cf || uc[i] ? 1.0f : 0.0f;
+        }
+        const unsigned code = (unsigned)(rng(seed) % 32);
+        if (code) ft_aug(x + b * n, S, code, F->tmp), ft_aug(tb, S, code, F->tmp), ft_aug(mb, S, code, F->tmp);
+    }
+    return 0;
+}
+static void *ft_producer(void *arg)
+{
+    ftfill *F = arg;
+    for (int64_t k = 0;; k++) {
+        const int s = (int)(k & 1);
+        pthread_mutex_lock(&F->mu);
+        while (F->ready[s] && !F->stop) pthread_cond_wait(&F->cv, &F->mu);
+        const int stop = F->stop;
+        pthread_mutex_unlock(&F->mu);
+        if (stop) break;
+        const int e = ft_fill(F, F->x[s], F->t[s], F->m[s]);
+        pthread_mutex_lock(&F->mu);
+        if (e) F->err = 1;
+        F->ready[s] = 1;
+        pthread_cond_broadcast(&F->cv);
+        pthread_mutex_unlock(&F->mu);
+        if (e) break;
+    }
+    return nullptr;
+}
 static int cmd_ft(int argc, char **argv)
 {
     if (argc < 5) return fprintf(stderr, "usage: mega ft CKPT ITEMS.tsv OUTDIR [--side S] [--batch B] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--ckpt-min M] [--seed S]\n"), 2;
@@ -387,8 +466,11 @@ static int cmd_ft(int argc, char **argv)
     if (!ni) return fprintf(stderr, "mega ft: no items\n"), 1;
     mkdir(out, 0777);
     const int64_t n = S * S * S, nb = (int64_t)B * n;
-    float *x = malloc(sizeof *x * (size_t)nb), *t = malloc(sizeof *t * (size_t)nb), *m = malloc(sizeof *m * (size_t)nb), *tmp = malloc(sizeof *tmp * (size_t)n);
-    uint8_t *u = malloc((size_t)n), *uc = malloc((size_t)n);
+    ftfill F = {.it = it, .ni = ni, .B = B, .wsum = wsum, .augi = augi, .S = S, .tmp = malloc(sizeof(float) * (size_t)n), .u = malloc((size_t)n),
+                .uc = malloc((size_t)n)};
+    for (int s2 = 0; s2 < 2; s2++)
+        F.x[s2] = malloc(sizeof(float) * (size_t)nb), F.t[s2] = malloc(sizeof(float) * (size_t)nb), F.m[s2] = malloc(sizeof(float) * (size_t)nb);
+    pthread_mutex_init(&F.mu, nullptr), pthread_cond_init(&F.cv, nullptr);
     const resenc_cfg *c = &RESENC_DINO_GUIDED;
     nt_opt opt = {0};
     char rp[1024];
@@ -401,46 +483,18 @@ static int cmd_ft(int argc, char **argv)
     double tlast = now(), tck = now(), lsum = 0;
     int64_t lnum = 0, st = step0 > 0 ? step0 : 0;
     seed ^= (uint64_t)st * 0x9E3779B97F4A7C15ull;
+    F.seed = seed;
+    pthread_t prod;
+    pthread_create(&prod, nullptr, ft_producer, &F);
     char last[1024] = "";
-    for (; st < steps && (until < 0 || st < until) && !FT_TERM; st++) {
-        for (int b = 0; b < B; b++) {
-            double r = (double)(rng(&seed) % 1000000) / 1e6 * wsum;
-            int k = 0;
-            while (k < ni - 1 && r >= it[k].w) r -= it[k].w, k++;
-            ftitem *I = &it[k];
-            const int32_t *bk = I->blk + 3 * (int64_t)(rng(&seed) % (uint64_t)I->nb);
-            int64_t q[3];
-            for (int a = 0; a < 3; a++) {
-                int64_t o = bk[a] + 16 - S / 2 + (int64_t)(rng(&seed) % 65) - 32;
-                q[a] = o < 0 ? 0 : o > I->shape[a] - S ? I->shape[a] - S : o;
-            }
-            const int64_t cr[6] = {q[0], q[1], q[2], S, S, S};
-            if (nt_arr_read(I->ct, cr, NT_D_U8, u)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), 1;
-            resenc_norm_pct(u, n, x + b * n, 1.0, 99.0);
-            if (augi > 0 && (double)(rng(&seed) % 1000000) / 1e6 < augi) {   /* intensity: contrast, brightness, curvature, noise */
-                const double ca = 0.75 + 0.5 * (double)(rng(&seed) % 1000000) / 1e6, cb = 0.2 * ((double)(rng(&seed) % 1000000) / 1e6 - 0.5);
-                const double gk = 0.3 * ((double)(rng(&seed) % 1000000) / 1e6 - 0.5), sd = 0.08 * (double)(rng(&seed) % 1000000) / 1e6;
-                float *xb = x + b * n;
-                uint64_t ns = rng(&seed);
-                for (int64_t i = 0; i < n; i++) {
-                    double v = xb[i];
-                    v = ca * (v + gk * v * v) + cb;
-                    /* (a cheap gaussian: the sum of 4 uniforms, centred and scaled) */
-                    double gsum = 0;
-                    for (int k = 0; k < 4; k++) gsum += (double)(rng(&ns) & 0xFFFF) / 65536.0;
-                    xb[i] = (float)(v + sd * (gsum - 2.0) * 1.7320508);
-                }
-            }
-            if (nt_arr_read(I->tg, cr, NT_D_U8, u)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), 1;
-            if (I->cf && nt_arr_read(I->cf, cr, NT_D_U8, uc)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), 1;
-            float *tb = t + b * n, *mb = m + b * n;
-            for (int64_t i = 0; i < n; i++) {
-                if (I->irt) tb[i] = u[i] ? (float)(u[i] - 1) / 254.0f : 0.0f, mb[i] = u[i] && (!I->cf || uc[i]) ? 1.0f : 0.0f;
-                else tb[i] = (float)u[i] / 255.0f, mb[i] = !I->cf || uc[i] ? 1.0f : 0.0f;
-            }
-            const unsigned code = (unsigned)(rng(&seed) % 32);
-            if (code) ft_aug(x + b * n, S, code, tmp), ft_aug(tb, S, code, tmp), ft_aug(mb, S, code, tmp);
-        }
+    for (int64_t k = 0; st < steps && (until < 0 || st < until) && !FT_TERM; st++, k++) {
+        const int slot = (int)(k & 1);
+        pthread_mutex_lock(&F.mu);
+        while (!F.ready[slot]) pthread_cond_wait(&F.cv, &F.mu);
+        const int ferr = F.err;
+        pthread_mutex_unlock(&F.mu);
+        if (ferr) return 1;
+        float *x = F.x[slot], *t = F.t[slot], *m = F.m[slot];
         const double lr = st < warm ? lr0 * (double)(st + 1) / (double)warm
                                     : lr1 + 0.5 * (lr0 - lr1) * (1 + cos(M_PI * (double)(st - warm) / (double)(steps > warm ? steps - warm : 1)));
         nt_step_begin();
@@ -466,6 +520,10 @@ static int cmd_ft(int argc, char **argv)
         nt_opt_step(&opt, g);
         free(p), free(g);
         nt_step_end();
+        pthread_mutex_lock(&F.mu);
+        F.ready[slot] = 0;
+        pthread_cond_broadcast(&F.cv);
+        pthread_mutex_unlock(&F.mu);
         lsum += loss, lnum++;
         if (now() - tlast >= 60 || st + 1 == steps) {
             status_line("step", "\"step\": %lld, \"of\": %lld, \"loss\": {\"total\": %.6g}, \"lr\": %.3g", (long long)(st + 1), (long long)steps, lsum / (double)lnum, lr);
@@ -480,6 +538,11 @@ static int cmd_ft(int argc, char **argv)
             snprintf(last, sizeof last, "%s", pth), tck = now();
         }
     }
+    pthread_mutex_lock(&F.mu);
+    F.stop = 1;
+    pthread_cond_broadcast(&F.cv);
+    pthread_mutex_unlock(&F.mu);
+    pthread_join(prod, nullptr);
     if (loaded) {
         char pth[1024];
         snprintf(pth, sizeof pth, "%s/ft-%08lld.nwc", out, (long long)st);
