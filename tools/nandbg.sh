@@ -2,7 +2,7 @@
 # nandbg.sh (a training instance, coord -k train, as tools/m3.sh): job 415's NaN bisected. megadv train with MEGADV_CROPS=2 at
 # G8 went non-finite from step 2 on a 5060 Ti (NWC_VRAM=15000M) while CPU runs of the same flow stayed finite. Each arm runs a
 # few steps from a fresh checkpoint dir and prints its step lines; the arms differ by one flag each from the base (415's config).
-# Env: ARMS (default: base syn g1 dil fp8 s128c s128n; also nan v14 v155 pchk sslb), STEPS_TO (3).
+# Env: ARMS (default: base syn g1 dil fp8 s128c s128n; also nan v14 v155 pchk sslb, and x:NAME:VAR=V,VAR=V for any env at G1), STEPS_TO (3).
 set -u
 cd "$(dirname "$0")/.." || exit 1
 log() { echo "nandbg $(date '+%H:%M:%S'): $*"; }
@@ -63,6 +63,9 @@ for a in ${ARMS:-base syn g1 dil fp8 s128c s128n}; do
     pchk) U=2 arm pchk MEGADV_CROPS=2 NWC_PLAN_CHECK=1 -- --global 1 ;;           # the plan's versions checked
     sslb) d=/root/nd/sslb; mkdir -p $d; MEGADV_CROPS=2 $MD ssl "$INIT" --batch 1 > $d/log 2>&1   # ssl()'s bench, the same views
           log "arm sslb: rc $?"; grep -E '^step |^megadv ssl|rror' $d/log | head -n 10 | cut -c1-200 | sed "s/^/  sslb: /" ;;
+    x:*) n=${a#x:}; n=${n%%:*}; ev=$(echo "${a#x:*:}" | tr , ' ')                # x:NAME:VAR=V,VAR=V : G1 at 192 with those set
+         # shellcheck disable=SC2086
+         arm "$n" MEGADV_CROPS=2 $ev -- --global 1 ;;
         esac
 done
 log done
