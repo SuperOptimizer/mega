@@ -72,7 +72,8 @@ if [ -n "$R" ] && [ -r "$HH" ]; then
 fi
 log "train: $ND GPUs, global batch $G, $STEPS steps, args: ${M3_ARGS:-none}"
 # shellcheck disable=SC2086
-MEGA_RUN=$NAME third_party/nwc/build/examples/megadv train "$INIT" --feed /root/feed --global "$G" --steps "$STEPS" --ckpt-min 30 ${M3_ARGS:-}
+# (TRAIN_RESUME_URL unset for megadv: it would read it as one checkpoint's URL; the resume is done above, into $CK)
+env -u TRAIN_RESUME_URL MEGA_RUN=$NAME third_party/nwc/build/examples/megadv train "$INIT" --feed /root/feed --global "$G" --steps "$STEPS" --ckpt-min 30 ${M3_ARGS:-}
 rc=$?
 log "train ended, exit $rc"
 f=$(ls "$CK"/ssl-*.nwc 2>/dev/null | sort | tail -1)
