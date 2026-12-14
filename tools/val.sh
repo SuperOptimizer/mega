@@ -4,7 +4,7 @@
 # ITEMS (default "frag5 frag6 p4h"): frag5 / frag6 = fragments 5-6 (DLS 7.91 um -> 9.362 um, /data/mega/frag/fragN);
 # p4h = the Paris 4 held-out band's boxes (ESRF 2.4 um -> 9.362 um by M1, /data/mega/p4h/bK), pooled; ink9 = the official ink_9um
 # validation-mask segments on real 9.362 um scans (tools/ink9prep.py, /data/mega/ink9/CASE), pooled.
-# Predictions go to <item>/pred-NAME; the table to /data/mega/val/NAME.txt.
+# Predictions go to <item>/pred-NAME; the table to /data/mega/val/NAME.txt. INFER_ARGS: added to `mega infer` (e.g. "--step 0.75").
 set -u
 C=$1 N=$2 ITEMS=${3:-frag5 frag6 p4h} D=/data/mega PY=${PY:-/data/inksdk-venv-villa/bin/python}
 G="sh third_party/nwc/scripts/gpurun.sh -g mega -e 2400"
@@ -12,7 +12,8 @@ mkdir -p $D/val
 run() {   # run ITEMDIR
     [ -s "$1/pred-$N/ink.u8.zst" ] && return 0
     mkdir -p "$1/pred-$N"
-    $G systemd-run --user --scope -q -p MemoryMax=60G build/mega infer "$C" "$1/vol9.zarr" "$1/pred-$N" 2>&1 | grep "^mega"
+    # shellcheck disable=SC2086
+    $G systemd-run --user --scope -q -p MemoryMax=60G build/mega infer "$C" "$1/vol9.zarr" "$1/pred-$N" ${INFER_ARGS:-} 2>&1 | grep "^mega"
 }
 for it in $ITEMS; do
     case $it in
