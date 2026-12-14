@@ -10,8 +10,8 @@ set -eu
 GPU=$1 NG=$2 G=$3 MCC=${MCC:-20d5995}
 case $GPU in rtx5090) V=${4:-31000M} ;; rtx5060ti) V=${4:-15104M} ;; *) V=${4:?VRAM for $GPU} ;; esac
 cd "$(dirname "$0")/.."
-git fetch -q origin main && git checkout -q origin/main
-PIN=$(git rev-parse HEAD:third_party/nwc | cut -c1-8)
+git fetch -q origin main   # (the pin read from origin/main: this checkout is left as it is)
+PIN=$(git rev-parse origin/main:third_party/nwc | cut -c1-8)
 W=/data/mega/m3warm/nwc-$PIN; mkdir -p /data/mega/m3warm
 if [ ! -x "$W/build/examples/megadv" ] || [ "$(cat "$W/.mcc" 2>/dev/null)" != "$MCC" ]; then   # (megadv as the instance builds it)
     rm -rf "$W" && git clone -q https://github.com/SuperOptimizer/nwc "$W" && git -C "$W" checkout -q "$PIN"
