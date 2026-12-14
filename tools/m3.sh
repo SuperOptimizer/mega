@@ -47,7 +47,8 @@ if [ -n "$R" ] && [ -s "${HF_TOKEN_FILE:-/root/.hf_token}" ]; then
         else log "nothing in $R/$NAME: from the init"; fi
     fi
 fi
-trap 'kill $FP $UP 2>/dev/null; rm -f $HH' EXIT INT TERM
+trap 'kill $FP $UP 2>/dev/null; rm -f $HH' EXIT
+trap 'exit 143' INT TERM   # (the EXIT trap cleans up; a TERM trap alone would run and let the script go on)
 # 4. the feed (B = one sample a replica: a file is a micro-batch of NWC_DEVICES samples)
 ND=${NWC_DEVICES:-$(nvidia-smi -L 2>/dev/null | grep -c '^GPU')}; [ "$ND" -ge 1 ] || ND=1; export NWC_DEVICES=$ND
 TH=${M3_FEED_THREADS:-$(($(nproc) - 4))}; [ "$TH" -ge 4 ] || TH=4

@@ -13,7 +13,8 @@ mkdir -p "$W"
 if [ -z "${HF_HDR:-}" ]; then
     HF_HDR=$W/.hf_hdr
     (umask 077; printf 'Authorization: Bearer %s\n' "$(tr -d '\n' < "$HOME/huggingface")" > "$HF_HDR")
-    trap 'rm -f "$W/.hf_hdr"' EXIT INT TERM
+    trap 'rm -f "$W/.hf_hdr"' EXIT
+    trap 'exit 143' INT TERM
 fi
 export HF_HDR
 log() { echo "m3merge $(date '+%m-%d %H:%M:%S'): $*"; }
