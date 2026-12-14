@@ -7,7 +7,7 @@ point with z outside [Z0 - 500, Z1 + 500) of the ESRF 2.4 um scan (the band p4pr
 E^3 (1280) 2.4 um voxels with the most supervised points, not overlapping, each downscaled to 9.362 um by M1 (tools/degrade.py, MODEL:
 data/degmodel-v1.json): OUT/bK/vol9.zarr, and the labels splatted into OUT/bK/target.zarr (tools/irtarget.py's encoding: 0 = no target,
 1 + 254 ink) along the normal over t in [A, B] 9 um voxels (default -1 .. +1: the labels' surface is the papyrus face); no-ink
-supervised points are targets too (1). OUT/items.tsv lists the boxes in `mega ft`'s format; OUT/boxes.txt the boxes read (build/reserved).
+supervised points are targets too (1), and negative shells at +-3..5 voxels off the sheet (1: no ink). OUT/items.tsv lists the boxes in `mega ft`'s format; OUT/boxes.txt the boxes read (build/reserved).
 Training data only: the harness band is kept 500 voxels clear (and the harness's own items are elsewhere)."""
 import glob, json, os, subprocess, sys
 import numpy as np, tifffile, zarr
@@ -104,6 +104,9 @@ for k, (o, inb) in enumerate(boxes):
     zo = zarr.open(d + "/vol9.zarr", mode="w", shape=v9.shape, chunks=(128, 128, 128), dtype="u1", compressor=comp, zarr_format=2); zo[:] = v9
     tg = np.zeros(v9.shape, np.uint8)
     p9 = (P[inb] - o - (s - 1) / 2) / s; n9 = N[inb]; val = np.where(I[inb], 255, 1).astype(np.uint8)
+    for t in list(np.arange(-5, -2.99, 0.5)) + list(np.arange(3, 5.01, 0.5)):   # negative shells (no ink off the sheet; narrow: a scroll's
+        q = np.rint(p9 + t * n9).astype(int); okq = np.all((q >= 0) & (q < np.array(v9.shape)), 1)   # neighbours are ~10-20 voxels away)
+        tg[q[okq, 0], q[okq, 1], q[okq, 2]] = np.maximum(tg[q[okq, 0], q[okq, 1], q[okq, 2]], 1)
     for t in np.arange(TA, TB + 0.01, 0.5):
         q = np.rint(p9 + t * n9).astype(int); okq = np.all((q >= 0) & (q < np.array(v9.shape)), 1)
         np.maximum.at(tg, (q[okq, 0], q[okq, 1], q[okq, 2]), val[okq])

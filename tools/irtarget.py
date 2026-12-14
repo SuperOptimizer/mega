@@ -97,7 +97,10 @@ band = [pk - 1, pk, pk + 1]
 yl = S["ink"].astype(bool)[sel] if "ink" in S else None
 ct_auc = {int(t): round(auc(prof[i], yl), 4) for i, t in enumerate(ts)} if yl is not None and yl.any() else {}
 
-# 4. targets: the 3D splat over the band (all points, in z-sorted slabs)
+# 4. targets: the 3D splat over the band (all points, in z-sorted slabs), and negative shells around it (IRT_NEG: offsets from the
+# peak, default -7..-3 and +2..+5 voxels: ink = 0 there; without them nothing tells a net that off-surface voxels carry no ink)
+_ng = [float(x) for x in os.environ.get("IRT_NEG", "-7,-3,2,5").split(",")]
+NEG_T = list(np.arange(_ng[0], _ng[1] + 0.01, 0.5)) + list(np.arange(_ng[2], _ng[3] + 0.01, 0.5))
 tz = zarr.open(D + "/irtarget.zarr", mode="w", shape=v9.shape, chunks=(128, 128, 128), dtype="u1",
                compressor=Blosc(cname="zstd", clevel=5, shuffle=Blosc.BITSHUFFLE), zarr_format=2)
 cz = zarr.open(D + "/irconf.zarr", mode="w", shape=v9.shape, chunks=(128, 128, 128), dtype="u1",
@@ -105,6 +108,11 @@ cz = zarr.open(D + "/irconf.zarr", mode="w", shape=v9.shape, chunks=(128, 128, 1
 for z0 in range(0, v9.shape[0], 128):
     z1 = min(z0 + 128, v9.shape[0])
     T = np.zeros((z1 - z0,) + v9.shape[1:], np.uint8); C = np.zeros_like(T)
+    for t in NEG_T:   # the negative shells: no ink off the surface (papyrus interior, air), confident; the band overwrites them
+        q = np.rint(pos + (pk + t) * nrm).astype(int)
+        k = (q[:, 0] >= z0) & (q[:, 0] < z1) & np.all(q >= 0, 1) & (q[:, 1] < v9.shape[1]) & (q[:, 2] < v9.shape[2])
+        T[q[k, 0] - z0, q[k, 1], q[k, 2]] = np.maximum(T[q[k, 0] - z0, q[k, 1], q[k, 2]], 1)
+        np.maximum.at(C, (q[k, 0] - z0, q[k, 1], q[k, 2]), (conf[k] * 255).astype(np.uint8))
     for t in np.arange(band[0], band[-1] + 0.01, 0.5):
         q = np.rint(pos + t * nrm).astype(int)
         k = (q[:, 0] >= z0) & (q[:, 0] < z1) & np.all(q >= 0, 1) & (q[:, 1] < v9.shape[1]) & (q[:, 2] < v9.shape[2])
