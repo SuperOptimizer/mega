@@ -12,11 +12,16 @@
                                            --infer it times inference instead (forward only, Mvox/s of input).
    mega pair ...                           a registered 9 um / 2.4 um training pair with teacher ink (src/pair.c)
    mega infer CKPT ZARR OUTDIR [--box ...]  the teacher's ink over a whole array (OUTDIR/ink.u8.zst): the validation harness
+                                           (CKPT: a torch checkpoint, or mega ft's .nwc)
+   mega ft CKPT ITEMS.tsv OUTDIR [...]      M4: the net fine-tuned on soft 3D targets (fragment IR, labels), resumable (cmd_ft)
    CKPT: a ink_3d_dino_guided checkpoint (its "ema_model" weights). */
+#include <dirent.h>
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include "nt.h"
 #include "nt_data.h"
@@ -49,6 +54,11 @@ static void run(const char *ckpt, const float *x, int64_t T, float *out)
     nt in = nt_input(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, x);
     nt h[RESENC_MAXH];
     resenc_forward(&RESENC_DINO_GUIDED, in, h);
+    if (!loaded && strlen(ckpt) > 4 && !strcmp(ckpt + strlen(ckpt) - 4, ".nwc")) {   /* mega ft's checkpoint */
+        if (nt_load(ckpt)) { fprintf(stderr, "mega: %s: cannot load\n", ckpt); exit(1); }
+        fprintf(stderr, "mega: %s (mega ft), %.1fM parameters\n", ckpt, (double)resenc_count() / 1e6);
+        loaded = 1;
+    }
     if (!loaded) {
         const int n = nt_load_pt(ckpt, "ema_model", nullptr);
         if (n < 0) { fprintf(stderr, "mega: %s: not a torch checkpoint\n", ckpt); exit(1); }
@@ -329,6 +339,218 @@ static int cmd_bench(int argc, char **argv)
     return 0;
 }
 
+/* ---- mega ft: M4's ink-head fine-tune of the dino_guided net on soft 3D targets ----
+   mega ft CKPT ITEMS.tsv OUTDIR [--side S] [--batch B] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--ckpt-min M] [--seed S]
+   ITEMS.tsv (tab-separated, # comments): name, vol9 zarr (u8 CT at ~9.4 um), target zarr (u8), confidence zarr or -, weight, encoding:
+     irt   tools/irtarget.py's: 0 = no target (not trained on), 1..255 = ink (v - 1) / 254
+     prob  every voxel a probability v / 255
+   Each step: B crops of S^3 (default 192), each from an item picked by weight, centred on a random 32^3 block that holds targets
+   (found once per item at the start), jittered, with random flips and axis transposes; loss nt_soft_bce_dice (dice weight 1) over
+   the known voxels (irt: target > 0; and confidence > 0 where given). AdamW, lr warm-up then cosine to --min-lr. Checkpoints
+   (nt_save_opt: weights and optimiser) every M minutes (30), at the end and on SIGTERM to OUTDIR/ft-NNNNNNNN.nwc (the older one
+   removed); a run resumes from the newest there. `mega infer OUTDIR/ft-*.nwc ...` scores it with the harness (tools/val.sh). */
+typedef struct {
+    char name[64];
+    nt_arr *ct, *tg, *cf;
+    double w;
+    int irt;
+    int64_t shape[3], nb;
+    int32_t *blk;   /* [nb][3] block origins (z y x) holding targets */
+} ftitem;
+static volatile sig_atomic_t FT_TERM;
+static void ft_on_term(int sg) { (void)sg, FT_TERM = 1; }
+static int ft_scan(ftitem *it)   /* the 32^3 blocks with at least 64 target voxels */
+{
+    enum { BS = 32 };
+    const int64_t *n = it->shape;
+    const int64_t nby = (n[1] + BS - 1) / BS, nbx = (n[2] + BS - 1) / BS;
+    uint8_t *u = malloc((size_t)(BS * n[1] * n[2]));
+    int64_t cap = 1024;
+    it->blk = malloc(sizeof *it->blk * 3 * (size_t)cap), it->nb = 0;
+    for (int64_t z0 = 0; z0 + BS <= n[0]; z0 += BS) {
+        const int64_t c[6] = {z0, 0, 0, BS, n[1], n[2]};
+        if (nt_arr_read(it->tg, c, NT_D_U8, u)) return fprintf(stderr, "mega ft: %s: read: %s\n", it->name, nt_data_error()), -1;
+        for (int64_t by = 0; by < nby; by++)
+            for (int64_t bx = 0; bx < nbx; bx++) {
+                int64_t k = 0;
+                for (int64_t z = 0; z < BS; z++)
+                    for (int64_t y = by * BS; y < (by + 1) * BS && y < n[1]; y++)
+                        for (int64_t x = bx * BS; x < (bx + 1) * BS && x < n[2]; x++) k += u[(z * n[1] + y) * n[2] + x] != 0;
+                if (k < 64) continue;
+                if (it->nb == cap) cap *= 2, it->blk = realloc(it->blk, sizeof *it->blk * 3 * (size_t)cap);
+                it->blk[3 * it->nb] = (int32_t)z0, it->blk[3 * it->nb + 1] = (int32_t)(by * BS), it->blk[3 * it->nb + 2] = (int32_t)(bx * BS);
+                it->nb++;
+            }
+    }
+    free(u);
+    return 0;
+}
+/* flip / transpose a [S][S][S] array in place by code (bits 0-2 flip z y x, bits 3-4 a transpose of (y, x) or (z, y)) */
+static void ft_aug(float *a, int64_t S, unsigned code, float *tmp)
+{
+    const int64_t n = S * S * S;
+    memcpy(tmp, a, sizeof *a * (size_t)n);
+    for (int64_t z = 0; z < S; z++)
+        for (int64_t y = 0; y < S; y++)
+            for (int64_t x = 0; x < S; x++) {
+                int64_t q[3] = {z, y, x}, t;
+                if (code & 8) t = q[1], q[1] = q[2], q[2] = t;
+                if (code & 16) t = q[0], q[0] = q[1], q[1] = t;
+                for (int k = 0; k < 3; k++) if (code >> k & 1) q[k] = S - 1 - q[k];
+                a[(z * S + y) * S + x] = tmp[(q[0] * S + q[1]) * S + q[2]];
+            }
+}
+static int64_t ft_newest(const char *dir, char *path, size_t pn)
+{
+    DIR *d = opendir(dir);
+    int64_t best = -1;
+    if (!d) return -1;
+    for (struct dirent *e; (e = readdir(d));) {
+        long long st;
+        char tail[8];
+        if (sscanf(e->d_name, "ft-%lld.nw%1s", &st, tail) == 2 && !strcmp(tail, "c") && st > best) best = st, snprintf(path, pn, "%s/%s", dir, e->d_name);
+    }
+    closedir(d);
+    return best;
+}
+static int cmd_ft(int argc, char **argv)
+{
+    if (argc < 5) return fprintf(stderr, "usage: mega ft CKPT ITEMS.tsv OUTDIR [--side S] [--batch B] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--ckpt-min M] [--seed S]\n"), 2;
+    const char *ckpt = argv[2], *out = argv[4];
+    int64_t S = 192, steps = 20000, warm = 500;
+    int B = 1;
+    double lr0 = 1e-4, lr1 = 1e-6, ckmin = 30;
+    uint64_t seed = 0x9E3779B97F4A7C15ull;
+    for (int i = 5; i + 1 < argc; i += 2) {
+        const char *a = argv[i], *v = argv[i + 1];
+        if (!strcmp(a, "--side")) S = atoll(v);
+        else if (!strcmp(a, "--batch")) B = atoi(v);
+        else if (!strcmp(a, "--steps")) steps = atoll(v);
+        else if (!strcmp(a, "--lr")) lr0 = atof(v);
+        else if (!strcmp(a, "--min-lr")) lr1 = atof(v);
+        else if (!strcmp(a, "--warmup")) warm = atoll(v);
+        else if (!strcmp(a, "--ckpt-min")) ckmin = atof(v);
+        else if (!strcmp(a, "--seed")) seed ^= (uint64_t)atoll(v) * 0x2545F4914F6CDD1Dull;
+        else return fprintf(stderr, "mega ft: unknown %s\n", a), 2;
+    }
+    ftitem it[64];
+    int ni = 0;
+    double wsum = 0;
+    FILE *f = fopen(argv[3], "r");
+    if (!f) return fprintf(stderr, "mega ft: cannot read %s\n", argv[3]), 1;
+    for (char ln[4096]; fgets(ln, sizeof ln, f) && ni < 64;) {
+        if (ln[0] == '#' || ln[0] == '\n') continue;
+        char nm[64], ctp[1024], tgp[1024], cfp[1024], enc[16];
+        double w;
+        if (sscanf(ln, "%63s %1023s %1023s %1023s %lf %15s", nm, ctp, tgp, cfp, &w, enc) != 6) return fprintf(stderr, "mega ft: bad line: %s", ln), 1;
+        ftitem *t = &it[ni];
+        memset(t, 0, sizeof *t);
+        snprintf(t->name, sizeof t->name, "%s", nm), t->w = w, t->irt = !strcmp(enc, "irt");
+        if (!(t->ct = nt_arr_open(ctp)) || !(t->tg = nt_arr_open(tgp)) || (strcmp(cfp, "-") && !(t->cf = nt_arr_open(cfp))))
+            return fprintf(stderr, "mega ft: %s: %s\n", nm, nt_data_error()), 1;
+        nt_arr_shape(t->ct, t->shape);
+        if (ft_scan(t)) return 1;
+        fprintf(stderr, "mega ft: %s: %lld x %lld x %lld, %lld target blocks, weight %g (%s)\n", nm, (long long)t->shape[0], (long long)t->shape[1],
+                (long long)t->shape[2], (long long)t->nb, w, enc);
+        if (t->nb && t->shape[0] >= S && t->shape[1] >= S && t->shape[2] >= S) wsum += w, ni++;
+        else fprintf(stderr, "mega ft: %s: skipped (no targets, or smaller than %lld)\n", nm, (long long)S);
+    }
+    fclose(f);
+    if (!ni) return fprintf(stderr, "mega ft: no items\n"), 1;
+    mkdir(out, 0777);
+    const int64_t n = S * S * S, nb = (int64_t)B * n;
+    float *x = malloc(sizeof *x * (size_t)nb), *t = malloc(sizeof *t * (size_t)nb), *m = malloc(sizeof *m * (size_t)nb), *tmp = malloc(sizeof *tmp * (size_t)n);
+    uint8_t *u = malloc((size_t)n), *uc = malloc((size_t)n);
+    const resenc_cfg *c = &RESENC_DINO_GUIDED;
+    nt_opt opt = {0};
+    char rp[1024];
+    int64_t step0 = ft_newest(out, rp, sizeof rp);
+    int loaded = 0;
+    signal(SIGTERM, ft_on_term), signal(SIGINT, ft_on_term);
+    status_open("ft", nullptr);
+    status_line("start", "\"of\": %lld, \"cfg\": {\"side\": %lld, \"batch\": %d, \"lr\": %g, \"items\": %d, \"ckpt\": \"%s\", \"resume\": %lld}", (long long)steps,
+                (long long)S, B, lr0, ni, ckpt, (long long)(step0 > 0 ? step0 : 0));
+    double tlast = now(), tck = now(), lsum = 0;
+    int64_t lnum = 0, st = step0 > 0 ? step0 : 0;
+    seed ^= (uint64_t)st * 0x9E3779B97F4A7C15ull;
+    char last[1024] = "";
+    for (; st < steps && !FT_TERM; st++) {
+        for (int b = 0; b < B; b++) {
+            double r = (double)(rng(&seed) % 1000000) / 1e6 * wsum;
+            int k = 0;
+            while (k < ni - 1 && r >= it[k].w) r -= it[k].w, k++;
+            ftitem *I = &it[k];
+            const int32_t *bk = I->blk + 3 * (int64_t)(rng(&seed) % (uint64_t)I->nb);
+            int64_t q[3];
+            for (int a = 0; a < 3; a++) {
+                int64_t o = bk[a] + 16 - S / 2 + (int64_t)(rng(&seed) % 65) - 32;
+                q[a] = o < 0 ? 0 : o > I->shape[a] - S ? I->shape[a] - S : o;
+            }
+            const int64_t cr[6] = {q[0], q[1], q[2], S, S, S};
+            if (nt_arr_read(I->ct, cr, NT_D_U8, u)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), 1;
+            resenc_norm_pct(u, n, x + b * n, 1.0, 99.0);
+            if (nt_arr_read(I->tg, cr, NT_D_U8, u)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), 1;
+            if (I->cf && nt_arr_read(I->cf, cr, NT_D_U8, uc)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), 1;
+            float *tb = t + b * n, *mb = m + b * n;
+            for (int64_t i = 0; i < n; i++) {
+                if (I->irt) tb[i] = u[i] ? (float)(u[i] - 1) / 254.0f : 0.0f, mb[i] = u[i] && (!I->cf || uc[i]) ? 1.0f : 0.0f;
+                else tb[i] = (float)u[i] / 255.0f, mb[i] = !I->cf || uc[i] ? 1.0f : 0.0f;
+            }
+            const unsigned code = (unsigned)(rng(&seed) % 32);
+            if (code) ft_aug(x + b * n, S, code, tmp), ft_aug(tb, S, code, tmp), ft_aug(mb, S, code, tmp);
+        }
+        const double lr = st < warm ? lr0 * (double)(st + 1) / (double)warm
+                                    : lr1 + 0.5 * (lr0 - lr1) * (1 + cos(M_PI * (double)(st - warm) / (double)(steps > warm ? steps - warm : 1)));
+        nt_step_begin();
+        nt h[RESENC_MAXH];
+        resenc_forward(c, nt_input(NT_F32, 5, (int64_t[]){B, 1, S, S, S}, x), h);
+        const int np = resenc_params(nullptr, nullptr);
+        nt *p = malloc(sizeof *p * (size_t)np), *g = malloc(sizeof *g * (size_t)np);
+        resenc_params(p, nullptr);
+        if (!opt.n) nt_opt_init(&opt, NT_ADAMW, np, p), opt.lr = lr0, opt.wd = 1e-4;
+        if (!loaded) {
+            if (step0 > 0) {
+                if (nt_load_opt(rp, &opt)) return fprintf(stderr, "mega ft: cannot resume from %s\n", rp), 1;
+                fprintf(stderr, "mega ft: resumed from %s (step %lld)\n", rp, (long long)step0);
+                snprintf(last, sizeof last, "%s", rp);
+            } else if (nt_load_pt(ckpt, "ema_model", nullptr) != np) return fprintf(stderr, "mega ft: %s: not every parameter loaded\n", ckpt), 1;
+            loaded = 1;
+        }
+        opt.lr = lr;
+        float loss = 0;
+        nt l = nt_soft_bce_dice(h[0], nt_input(NT_F32, 5, (int64_t[]){B, 1, S, S, S}, t), nt_input(NT_F32, 5, (int64_t[]){B, 1, S, S, S}, m), 1.0, 1.0);
+        nt_out(l, &loss);
+        nt_grad(l, np, p, g);
+        nt_opt_step(&opt, g);
+        free(p), free(g);
+        nt_step_end();
+        lsum += loss, lnum++;
+        if (now() - tlast >= 60 || st + 1 == steps) {
+            status_line("step", "\"step\": %lld, \"of\": %lld, \"loss\": {\"total\": %.6g}, \"lr\": %.3g", (long long)(st + 1), (long long)steps, lsum / (double)lnum, lr);
+            printf("step %lld loss %.5f lr %.3g\n", (long long)(st + 1), lsum / (double)lnum, lr), fflush(stdout);
+            tlast = now(), lsum = 0, lnum = 0;
+        }
+        if (now() - tck >= 60 * ckmin) {
+            char pth[1024];
+            snprintf(pth, sizeof pth, "%s/ft-%08lld.nwc", out, (long long)(st + 1));
+            if (nt_save_opt(pth, &opt)) return fprintf(stderr, "mega ft: cannot write %s\n", pth), 1;
+            if (last[0]) remove(last);
+            snprintf(last, sizeof last, "%s", pth), tck = now();
+        }
+    }
+    if (loaded) {
+        char pth[1024];
+        snprintf(pth, sizeof pth, "%s/ft-%08lld.nwc", out, (long long)st);
+        if (strcmp(pth, last)) {
+            if (nt_save_opt(pth, &opt)) return fprintf(stderr, "mega ft: cannot write %s\n", pth), 1;
+            if (last[0]) remove(last);
+        }
+        printf("mega ft: %lld steps, %s\n", (long long)st, pth);
+        status_line("end", "\"step\": %lld, \"msg\": \"%s\"", (long long)st, pth);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     status_argv(argc, argv);
@@ -338,6 +560,7 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "pair")) return cmd_pair(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "feed")) return cmd_feed(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "infer")) return cmd_infer(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "ft")) return cmd_ft(argc, argv);
     fprintf(stderr, "usage: mega cmp|box|bench|pair ... (see src/mega.c)\n");
     return 2;
 }
