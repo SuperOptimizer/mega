@@ -263,7 +263,9 @@ static int cmd_bench(int argc, char **argv)
 }
 
 /* ---- mega ft: M4's ink-head fine-tune of the dino_guided net on soft 3D targets ----
-   mega ft CKPT ITEMS.tsv OUTDIR [--side S] [--batch B] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--ckpt-min M] [--seed S] [--until N]
+   mega ft CKPT ITEMS.tsv OUTDIR [--side S] [--batch B] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--ckpt-min M] [--seed S] [--until N] [--aug-int P]
+   (--aug-int P: with probability P a crop's normalised CT gets a random contrast (x0.75..1.25), brightness (+-0.1), curvature
+   (+-0.15 v^2) and gaussian noise (sd 0..0.08): the fragments' DLS, the M1-degraded ESRF boxes and real 9 um scans differ in these)
    (--until N: stop, with a checkpoint, at global step N; the schedules still span --steps: a long run in slices)
    ITEMS.tsv (tab-separated, # comments): name, vol9 zarr (u8 CT at ~9.4 um), target zarr (u8), confidence zarr or -, weight, encoding:
      irt   tools/irtarget.py's: 0 = no target (not trained on), 1..255 = ink (v - 1) / 254
@@ -343,7 +345,7 @@ static int cmd_ft(int argc, char **argv)
     const char *ckpt = argv[2], *out = argv[4];
     int64_t S = 192, steps = 20000, warm = 500, until = -1;
     int B = 1;
-    double lr0 = 1e-4, lr1 = 1e-6, ckmin = 30;
+    double lr0 = 1e-4, lr1 = 1e-6, ckmin = 30, augi = 0;
     uint64_t seed = 0x9E3779B97F4A7C15ull;
     for (int i = 5; i + 1 < argc; i += 2) {
         const char *a = argv[i], *v = argv[i + 1];
@@ -355,6 +357,7 @@ static int cmd_ft(int argc, char **argv)
         else if (!strcmp(a, "--warmup")) warm = atoll(v);
         else if (!strcmp(a, "--ckpt-min")) ckmin = atof(v);
         else if (!strcmp(a, "--until")) until = atoll(v);
+        else if (!strcmp(a, "--aug-int")) augi = atof(v);
         else if (!strcmp(a, "--seed")) seed ^= (uint64_t)atoll(v) * 0x2545F4914F6CDD1Dull;
         else return fprintf(stderr, "mega ft: unknown %s\n", a), 2;
     }
@@ -414,6 +417,20 @@ static int cmd_ft(int argc, char **argv)
             const int64_t cr[6] = {q[0], q[1], q[2], S, S, S};
             if (nt_arr_read(I->ct, cr, NT_D_U8, u)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), 1;
             resenc_norm_pct(u, n, x + b * n, 1.0, 99.0);
+            if (augi > 0 && (double)(rng(&seed) % 1000000) / 1e6 < augi) {   /* intensity: contrast, brightness, curvature, noise */
+                const double ca = 0.75 + 0.5 * (double)(rng(&seed) % 1000000) / 1e6, cb = 0.2 * ((double)(rng(&seed) % 1000000) / 1e6 - 0.5);
+                const double gk = 0.3 * ((double)(rng(&seed) % 1000000) / 1e6 - 0.5), sd = 0.08 * (double)(rng(&seed) % 1000000) / 1e6;
+                float *xb = x + b * n;
+                uint64_t ns = rng(&seed);
+                for (int64_t i = 0; i < n; i++) {
+                    double v = xb[i];
+                    v = ca * (v + gk * v * v) + cb;
+                    /* (a cheap gaussian: the sum of 4 uniforms, centred and scaled) */
+                    double gsum = 0;
+                    for (int k = 0; k < 4; k++) gsum += (double)(rng(&ns) & 0xFFFF) / 65536.0;
+                    xb[i] = (float)(v + sd * (gsum - 2.0) * 1.7320508);
+                }
+            }
             if (nt_arr_read(I->tg, cr, NT_D_U8, u)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), 1;
             if (I->cf && nt_arr_read(I->cf, cr, NT_D_U8, uc)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), 1;
             float *tb = t + b * n, *mb = m + b * n;
