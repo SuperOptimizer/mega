@@ -9,6 +9,9 @@
 # and iBOT loss with the same prototype usage, at about the same $/sample; Sinkhorn (g16sk) and --dino-reinit-last (g16r) were not better.
 # Prints the job id.
 set -eu
+# Held (user, 2026-12-14): no M3 until 8-/4-bit steps beat bf16 at quality (a1c5 bsgemm, a7da's accepted low-bit setting);
+# then M3 runs G8c in that precision. Set M3_GO=1 (and the low-bit env) only then.
+[ "${M3_GO:-0}" = 1 ] || { echo "m3launch: held until fast low-bit training is accepted (M3_GO=1)" >&2; exit 3; }
 GPU=${1:?GPU (rtx5090)} SAMPLES=${2:-600000} G=${3:-8} XA=${4:---lr 7.0711e-6 --min-lr 7.0711e-7 --mom0 0.996995 --mom1 0.996995 --warmup 2000} NG=4 MCC=5956969
 case $GPU in rtx5090) NAME="RTX 5090" V=31000M ;; *) echo "m3launch: no precompile description for $GPU" >&2; exit 2 ;; esac
 cd "$(dirname "$0")/.." && git fetch -q origin main
