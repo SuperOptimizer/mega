@@ -101,6 +101,9 @@ ct_auc = {int(t): round(auc(prof[i], yl), 4) for i, t in enumerate(ts)} if yl is
 # peak, default -7..-3 and +2..+5 voxels: ink = 0 there; without them nothing tells a net that off-surface voxels carry no ink)
 _ng = [float(x) for x in os.environ.get("IRT_NEG", "-7,-3,2,5").split(",")]
 NEG_T = list(np.arange(_ng[0], _ng[1] + 0.01, 0.5)) + list(np.arange(_ng[2], _ng[3] + 0.01, 0.5))
+_sm = np.concatenate([np.asarray(v9[z]).ravel()[::97] for z in np.linspace(0, v9.shape[0] - 1, 16).astype(int)]).astype(np.int64)
+_h = np.bincount(_sm[_sm > 0], minlength=256).astype(np.float64); _p = _h / _h.sum(); _c = np.cumsum(_p); _mu = np.cumsum(_p * np.arange(256))
+PAPT = float(np.argmax((_mu[-1] * _c - _mu) ** 2 / np.maximum(_c * (1 - _c), 1e-12)))   # papyrus / air (Otsu of the nonzero CT)
 tz = zarr.open(D + "/irtarget.zarr", mode="w", shape=v9.shape, chunks=(128, 128, 128), dtype="u1",
                compressor=Blosc(cname="zstd", clevel=5, shuffle=Blosc.BITSHUFFLE), zarr_format=2)
 cz = zarr.open(D + "/irconf.zarr", mode="w", shape=v9.shape, chunks=(128, 128, 128), dtype="u1",
@@ -108,9 +111,15 @@ cz = zarr.open(D + "/irconf.zarr", mode="w", shape=v9.shape, chunks=(128, 128, 1
 for z0 in range(0, v9.shape[0], 128):
     z1 = min(z0 + 128, v9.shape[0])
     T = np.zeros((z1 - z0,) + v9.shape[1:], np.uint8); C = np.zeros_like(T)
+    # where a negative may go: air or papyrus interior only - not within 2 voxels of any papyrus/air boundary, where every sheet's
+    # face (another layer's inked one included) lies
+    m0, m1 = max(z0 - 4, 0), min(z1 + 4, v9.shape[0])
+    pap = gaussian_filter(np.asarray(v9[m0:m1]).astype(np.float32), 1.0) > PAPT
+    okneg = ((distance_transform_edt(pap) > 2) | (distance_transform_edt(~pap) > 2))[z0 - m0:z0 - m0 + (z1 - z0)]
     for t in NEG_T:   # the negative shells: no ink off the surface (papyrus interior, air), confident; the band overwrites them
         q = np.rint(pos + (pk + t) * nrm).astype(int)
         k = (q[:, 0] >= z0) & (q[:, 0] < z1) & np.all(q >= 0, 1) & (q[:, 1] < v9.shape[1]) & (q[:, 2] < v9.shape[2])
+        k[k] = okneg[q[k, 0] - z0, q[k, 1], q[k, 2]]
         T[q[k, 0] - z0, q[k, 1], q[k, 2]] = np.maximum(T[q[k, 0] - z0, q[k, 1], q[k, 2]], 1)
         np.maximum.at(C, (q[k, 0] - z0, q[k, 1], q[k, 2]), (conf[k] * 255).astype(np.uint8))
     for t in np.arange(band[0], band[-1] + 0.01, 0.5):

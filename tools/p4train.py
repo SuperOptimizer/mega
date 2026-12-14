@@ -104,8 +104,16 @@ for k, (o, inb) in enumerate(boxes):
     zo = zarr.open(d + "/vol9.zarr", mode="w", shape=v9.shape, chunks=(128, 128, 128), dtype="u1", compressor=comp, zarr_format=2); zo[:] = v9
     tg = np.zeros(v9.shape, np.uint8)
     p9 = (P[inb] - o - (s - 1) / 2) / s; n9 = N[inb]; val = np.where(I[inb], 255, 1).astype(np.uint8)
-    for t in list(np.arange(-5, -2.99, 0.5)) + list(np.arange(3, 5.01, 0.5)):   # negative shells (no ink off the sheet; narrow: a scroll's
-        q = np.rint(p9 + t * n9).astype(int); okq = np.all((q >= 0) & (q < np.array(v9.shape)), 1)   # neighbours are ~10-20 voxels away)
+    # negative shells (no ink off the sheet), only where it is air or papyrus interior: not within 2 voxels of any papyrus/air
+    # boundary, where every sheet's face lies - a neighbour's inked face included (a scroll's sheets are ~10-20 voxels apart)
+    from scipy.ndimage import gaussian_filter, distance_transform_edt
+    vs = gaussian_filter(v9.astype(np.float32), 1.0); nz_ = v9[v9 > 0]
+    hh = np.bincount(nz_, minlength=256).astype(np.float64); pp = hh / hh.sum(); cc = np.cumsum(pp); mu = np.cumsum(pp * np.arange(256))
+    pap = vs > np.argmax((mu[-1] * cc - mu) ** 2 / np.maximum(cc * (1 - cc), 1e-12))
+    okneg = (distance_transform_edt(pap) > 2) | (distance_transform_edt(~pap) > 2); del vs
+    for t in list(np.arange(-5, -2.99, 0.5)) + list(np.arange(3, 5.01, 0.5)):
+        q = np.rint(p9 + t * n9).astype(int); okq = np.all((q >= 0) & (q < np.array(v9.shape)), 1)
+        okq[okq] = okneg[q[okq, 0], q[okq, 1], q[okq, 2]]
         tg[q[okq, 0], q[okq, 1], q[okq, 2]] = np.maximum(tg[q[okq, 0], q[okq, 1], q[okq, 2]], 1)
     for t in np.arange(TA, TB + 0.01, 0.5):
         q = np.rint(p9 + t * n9).astype(int); okq = np.all((q >= 0) & (q < np.array(v9.shape)), 1)
