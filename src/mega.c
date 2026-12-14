@@ -340,7 +340,8 @@ static int cmd_bench(int argc, char **argv)
 }
 
 /* ---- mega ft: M4's ink-head fine-tune of the dino_guided net on soft 3D targets ----
-   mega ft CKPT ITEMS.tsv OUTDIR [--side S] [--batch B] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--ckpt-min M] [--seed S]
+   mega ft CKPT ITEMS.tsv OUTDIR [--side S] [--batch B] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--ckpt-min M] [--seed S] [--until N]
+   (--until N: stop, with a checkpoint, at global step N; the schedules still span --steps: a long run in slices)
    ITEMS.tsv (tab-separated, # comments): name, vol9 zarr (u8 CT at ~9.4 um), target zarr (u8), confidence zarr or -, weight, encoding:
      irt   tools/irtarget.py's: 0 = no target (not trained on), 1..255 = ink (v - 1) / 254
      prob  every voxel a probability v / 255
@@ -417,7 +418,7 @@ static int cmd_ft(int argc, char **argv)
 {
     if (argc < 5) return fprintf(stderr, "usage: mega ft CKPT ITEMS.tsv OUTDIR [--side S] [--batch B] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--ckpt-min M] [--seed S]\n"), 2;
     const char *ckpt = argv[2], *out = argv[4];
-    int64_t S = 192, steps = 20000, warm = 500;
+    int64_t S = 192, steps = 20000, warm = 500, until = -1;
     int B = 1;
     double lr0 = 1e-4, lr1 = 1e-6, ckmin = 30;
     uint64_t seed = 0x9E3779B97F4A7C15ull;
@@ -430,6 +431,7 @@ static int cmd_ft(int argc, char **argv)
         else if (!strcmp(a, "--min-lr")) lr1 = atof(v);
         else if (!strcmp(a, "--warmup")) warm = atoll(v);
         else if (!strcmp(a, "--ckpt-min")) ckmin = atof(v);
+        else if (!strcmp(a, "--until")) until = atoll(v);
         else if (!strcmp(a, "--seed")) seed ^= (uint64_t)atoll(v) * 0x2545F4914F6CDD1Dull;
         else return fprintf(stderr, "mega ft: unknown %s\n", a), 2;
     }
@@ -474,7 +476,7 @@ static int cmd_ft(int argc, char **argv)
     int64_t lnum = 0, st = step0 > 0 ? step0 : 0;
     seed ^= (uint64_t)st * 0x9E3779B97F4A7C15ull;
     char last[1024] = "";
-    for (; st < steps && !FT_TERM; st++) {
+    for (; st < steps && (until < 0 || st < until) && !FT_TERM; st++) {
         for (int b = 0; b < B; b++) {
             double r = (double)(rng(&seed) % 1000000) / 1e6 * wsum;
             int k = 0;
