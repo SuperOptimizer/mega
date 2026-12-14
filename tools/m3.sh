@@ -22,6 +22,7 @@ INIT=/root/init/teacher_step_640000.pt INITSZ=642926527
 INITURL=https://huggingface.co/scrollprize/dinovol_8um_ps192_102126/resolve/main/teacher_step_640000.pt
 log() { echo "m3 $(date '+%m-%d %H:%M:%S'): $*"; }
 mkdir -p "$CK" /root/init /root/feed /root/feedcache
+export MCUDA_SASS_FALLBACKS=${MCUDA_SASS_FALLBACKS:-$CK/sass-fallbacks.log}   # (a950's audit; comes back with the checkpoints)
 # 1. build
 M=$(readlink -f "${NWC_MCC:-/root/mcc}")
 make -s -j"$(nproc)" MCC="$M" > /root/m3-build.log 2>&1 && make -s -C third_party/nwc -j"$(nproc)" MCC="$M" build/examples/megadv >> /root/m3-build.log 2>&1 ||
