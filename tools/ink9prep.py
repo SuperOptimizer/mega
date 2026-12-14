@@ -117,44 +117,68 @@ else:
     err = np.linalg.norm(back - Pm, axis=1)
     print(f"transform {tds[0]}: inverse round trip p50 {np.median(err):.3f} p99 {np.percentile(err, 99):.3f} moving voxels", flush=True)
 
-# 4. the FIXED scan's crop around the points (S3 chunks), as vol9
+# 4. the FIXED scan's crop around the points (S3 chunks), as vol9; with DEG (no ~9 um scan) up to 8 boxes of 1280^3 2.4 um voxels
+# with the most points instead (one crop of a whole segment at 2.4 um is ~100 G voxels), each degraded by M1 and written as its own
+# item OUT-bK (val.sh pools every ink9 item)
 src = [l.split("\t") for l in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../data/sslsources.tsv")) if not l.startswith("#")]
 url = [s_[6] for s_ in src if len(s_) > 6 and s_[1] == SCROLL and s_[2] == FIXED]
 assert url, f"{SCROLL} {FIXED} not in data/sslsources.tsv"
 URL = url[0] + "/0"
-zyx = Pf[:, ::-1]; lo = np.floor(zyx.min(0)).astype(int) - 24; hi = np.ceil(zyx.max(0)).astype(int) + 25
-za = json.loads(get(URL + "/.zarray")); shp = np.array(za["shape"]); lo = np.maximum(lo, 0); hi = np.minimum(hi, shp); ch = np.array(za["chunks"])
-d = OUT + "/src/ct.zarr"; os.makedirs(d, exist_ok=True); open(d + "/.zarray", "w").write(json.dumps(za))
-c = np.unique(np.floor(zyx / ch).astype(int), axis=0); keys = set()
-for dd in np.array(np.meshgrid(*[[-1, 0, 1]] * 3, indexing="ij")).reshape(3, -1).T:
-    for k in c + dd:
-        if np.all(k >= 0) and np.all(k * ch < shp): keys.add(tuple(int(t) for t in k))
-todo = [k for k in sorted(keys) if not os.path.exists(f"{d}/{k[0]}/{k[1]}/{k[2]}")]
-for k in todo: os.makedirs(f"{d}/{k[0]}/{k[1]}", exist_ok=True)
-print(f"{FIXED}: crop {lo.tolist()}..{hi.tolist()}, {len(keys)} chunks near the surface, {len(todo)} to fetch", flush=True)
-p = subprocess.Popen(["xargs", "-P", "16", "-I{}", "sh", "-c", f'curl -sf --retry 3 -o "{d}/{{}}.part" "{URL}/{{}}" && mv "{d}/{{}}.part" "{d}/{{}}" || rm -f "{d}/{{}}.part"'],
-                     stdin=subprocess.PIPE, text=True)
-p.communicate("\n".join(f"{a_}/{b_}/{c_}" for a_, b_, c_ in todo))
-v = zarr.open(d, mode="r")
-if DEG:   # M1 on the 2.4 um crop (data/degmodel-v1.json), positions onto its 9.362 um grid as tools/p4prep.py
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import degrade
+zyx_all = Pf[:, ::-1]
+za = json.loads(get(URL + "/.zarray")); shp = np.array(za["shape"]); ch = np.array(za["chunks"])
+def fetch(d, zyx, lo, hi):
+    os.makedirs(d, exist_ok=True); open(d + "/.zarray", "w").write(json.dumps(za))
+    c = np.unique(np.floor(zyx / ch).astype(int), axis=0); keys = set()
+    for dd in np.array(np.meshgrid(*[[-1, 0, 1]] * 3, indexing="ij")).reshape(3, -1).T:
+        for k in c + dd:
+            if np.all(k >= 0) and np.all(k * ch < shp) and np.all(k * ch < hi) and np.all((k + 1) * ch > lo): keys.add(tuple(int(t) for t in k))
+    todo = [k for k in sorted(keys) if not os.path.exists(f"{d}/{k[0]}/{k[1]}/{k[2]}")]
+    for k in todo: os.makedirs(f"{d}/{k[0]}/{k[1]}", exist_ok=True)
+    p = subprocess.Popen(["xargs", "-P", "16", "-I{}", "sh", "-c", f'curl -sf --retry 3 -o "{d}/{{}}.part" "{URL}/{{}}" && mv "{d}/{{}}.part" "{d}/{{}}" || rm -f "{d}/{{}}.part"'],
+                         stdin=subprocess.PIPE, text=True)
+    p.communicate("\n".join(f"{a_}/{b_}/{c_}" for a_, b_, c_ in todo))
+    return len(keys)
+comp = Blosc(cname="zstd", clevel=5, shuffle=Blosc.BITSHUFFLE)
+if DEG:
+    E = 1280; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import degrade
     model = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../data/degmodel-v1.json")))
-    v9 = degrade.downscale(np.asarray(v[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]), float(MUM), model, np.random.default_rng(7))
-    sc = 9.362 / float(MUM); shape = np.array(v9.shape)
-    zo = zarr.open(OUT + "/vol9.zarr", mode="w", shape=tuple(int(t) for t in shape), chunks=(128, 128, 128), dtype="u1",
-                   compressor=Blosc(cname="zstd", clevel=5, shuffle=Blosc.BITSHUFFLE), zarr_format=2); zo[:] = v9
-    posv = (zyx - lo - (sc - 1) / 2) / sc
+    lo0 = np.floor(zyx_all.min(0)).astype(int); cell = np.floor((zyx_all - lo0) / (E // 2)).astype(int); uc = np.unique(cell, axis=0)
+    used = np.zeros(len(zyx_all), bool); outs = []
+    for k in range(8):
+        best, bo = 0, None
+        for c in uc:
+            o = np.maximum(lo0 + c * (E // 2), 0); inb = np.all((zyx_all >= o + 32) & (zyx_all < o + E - 32), 1) & ~used
+            if inb.sum() > best: best, bo = inb.sum(), o
+        if bo is None or best < 2000: break
+        inb = np.all((zyx_all >= bo + 32) & (zyx_all < bo + E - 32), 1) & ~used; used |= inb
+        outs.append((f"{OUT}-b{k}", bo, np.minimum(bo + E, shp), inb))
+    print(f"{len(outs)} boxes of {E}^3 hold {int(used.sum())} of {len(used)} points", flush=True)
 else:
-    shape = hi - lo
-    zo = zarr.open(OUT + "/vol9.zarr", mode="w", shape=tuple(int(t) for t in shape), chunks=(128, 128, 128), dtype="u1",
-                   compressor=Blosc(cname="zstd", clevel=5, shuffle=Blosc.BITSHUFFLE), zarr_format=2)
-    for z0 in range(0, shape[0], 128):
-        z1 = min(z0 + 128, shape[0]); zo[z0:z1] = np.asarray(v[lo[0] + z0:lo[0] + z1, lo[1]:hi[1], lo[2]:hi[2]])
-    posv = zyx - lo
-np.savez_compressed(OUT + "/surf.npz", pos=posv.astype(np.float32), nrm=Nf[:, ::-1].astype(np.float32), ink=I.astype(np.uint8),
-                    ij=ij.astype(np.int32), shape=np.array([r1 - r0, c1 - c0], np.int32))
-json.dump({"case": CASE, "scroll": SCROLL, "segment": SEG, "moving": MOVING, "fixed": FIXED, "transform": TD, "degraded_from_um": float(MUM) if DEG else None, "origin_zyx_level0": lo.tolist(),
-           "shape": shape.tolist(), "points": int(len(I)), "ink_points": int(I.sum()), "label_rows_cols": [int(r0), int(r1), int(c0), int(c1)],
-           "roundtrip_p50_moving_vox": float(np.median(err)), "canvas_um": 4 * float(MUM), "pixel_step": 1}, open(OUT + "/prep.json", "w"), indent=1)
-with open(OUT + "/boxes.txt", "w") as f: f.write(f"{SCROLL} {FIXED} {lo[0]} {lo[1]} {lo[2]} {hi[0]} {hi[1]} {hi[2]}\n")
-print(f"{OUT}: vol9 {shape.tolist()}, {len(I)} points, ink {I.mean():.4f}")
+    lo = np.maximum(np.floor(zyx_all.min(0)).astype(int) - 24, 0); hi = np.minimum(np.ceil(zyx_all.max(0)).astype(int) + 25, shp)
+    outs = [(OUT, lo, hi, np.ones(len(zyx_all), bool))]
+for (od, lo, hi, sel_) in outs:
+    os.makedirs(od, exist_ok=True)
+    zyx = zyx_all[sel_]
+    n = fetch(OUT + "/src/ct.zarr", zyx, lo, hi)
+    v = zarr.open(OUT + "/src/ct.zarr", mode="r")
+    print(f"{FIXED}: {od}: crop {lo.tolist()}..{hi.tolist()}, {n} chunks", flush=True)
+    if DEG:
+        v9 = degrade.downscale(np.asarray(v[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]), float(MUM), model, np.random.default_rng(7))
+        sc = 9.362 / float(MUM); shape = np.array(v9.shape)
+        zo = zarr.open(od + "/vol9.zarr", mode="w", shape=tuple(int(t) for t in shape), chunks=(128, 128, 128), dtype="u1", compressor=comp, zarr_format=2); zo[:] = v9
+        posv = (zyx - lo - (sc - 1) / 2) / sc
+    else:
+        shape = hi - lo
+        zo = zarr.open(od + "/vol9.zarr", mode="w", shape=tuple(int(t) for t in shape), chunks=(128, 128, 128), dtype="u1", compressor=comp, zarr_format=2)
+        for z0 in range(0, shape[0], 128):
+            z1 = min(z0 + 128, shape[0]); zo[z0:z1] = np.asarray(v[lo[0] + z0:lo[0] + z1, lo[1]:hi[1], lo[2]:hi[2]])
+        posv = zyx - lo
+    Is = I[sel_]
+    np.savez_compressed(od + "/surf.npz", pos=posv.astype(np.float32), nrm=Nf[sel_][:, ::-1].astype(np.float32), ink=Is.astype(np.uint8),
+                        ij=ij[sel_].astype(np.int32), shape=np.array([r1 - r0, c1 - c0], np.int32))
+    json.dump({"case": CASE, "scroll": SCROLL, "segment": SEG, "moving": MOVING, "fixed": FIXED, "transform": TD, "degraded_from_um": float(MUM) if DEG else None,
+               "origin_zyx_level0": lo.tolist(), "shape": shape.tolist(), "points": int(len(Is)), "ink_points": int(Is.sum()),
+               "label_rows_cols": [int(r0), int(r1), int(c0), int(c1)], "roundtrip_p50_moving_vox": float(np.median(err)), "canvas_um": 4 * float(MUM),
+               "pixel_step": 1}, open(od + "/prep.json", "w"), indent=1)
+    with open(od + "/boxes.txt", "w") as f: f.write(f"{SCROLL} {FIXED} {lo[0]} {lo[1]} {lo[2]} {hi[0]} {hi[1]} {hi[2]}\n")
+    print(f"{od}: vol9 {shape.tolist()}, {len(Is)} points, ink {Is.mean():.4f}", flush=True)
