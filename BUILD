@@ -15,7 +15,7 @@ LIBS = ["-L" + CUDA + "/lib64", "-L" + EXT + "/lib", "-lcudart", "-lblosc", "-lz
 c_binary(name = "reserved", cc = MCC, onestep = True, srcs = ["tools/reserved.c"],
          copts = ["-std=c23", "-Wall", "-Wextra", "-Wconversion", "-Werror", "-O2", "-g", "-D_GNU_SOURCE"],
          link = ["$cc", "$copts", "$srcs", "-o", "$out"])
-c_binary(name = "mega", cc = MCC, onestep = True, srcs = ["src/mega.c", "src/resenc.c", "src/pair.c", "src/status.c", "src/feed.c", "src/infer.c"],
+c_binary(name = "mega", cc = MCC, onestep = True, srcs = ["src/mega.c", "src/resenc.c", "src/pair.c", "src/status.c", "src/feed.c", "src/infer.c", "src/diloco.c"],
          inputs = glob(["src/*.h"]) + [NWCLIB],
          copts = CFLAGS + ["-DMEGA_SHA=\"" + env("MEGA_SHA", "") + "\"", "-DNWC_SHA=\"" + env("NWC_SHA", "") + "\""],
          linkopts = [NWCLIB] + LIBS)
