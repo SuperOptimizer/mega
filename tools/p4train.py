@@ -51,22 +51,33 @@ for seg in sorted(glob.glob(L + "/*/")):
         sel[-5:] = False   # (the band's last rows overlap the next band's first)
         P.append(pos[sel]); N.append(nr[sel]); I.append(ink[sel] > 127)
     print(f"{os.path.basename(seg[:-1])}: {sum(len(p) for p in P)} supervised points so far", flush=True)
-P, N, I = np.concatenate(P), np.concatenate(N), np.concatenate(I)
+P, N, I = np.concatenate(P).astype(np.float32), np.concatenate(N).astype(np.float32), np.concatenate(I)
 print(f"{len(P)} supervised points outside the band (+-{CLEAR}), ink {I.mean():.3f}", flush=True)
-lo = np.floor(P.min(0)).astype(int); cell = np.floor((P - lo) / (E // 2)).astype(int)
-boxes, used = [], np.zeros(len(P), bool)
-uc, inv = np.unique(cell, axis=0, return_inverse=True)
-for _ in range(K):   # greedy: the E/2-grid box with the most unused supervised points (ink counted twice)
+lo = np.floor(P.min(0)).astype(int)
+# greedy boxes by histograms of E/2 cells (a box anchored at cell c covers cells c .. c+1 on each axis): no full-point scans per
+# candidate (79.7M points); the exact point masks only for the chosen boxes
+cell = np.floor((P - lo) / (E // 2)).astype(np.int32)
+key = lambda c: (c[..., 0].astype(np.int64) * 4096 + c[..., 1]) * 4096 + c[..., 2]
+cnt = {}; inkc = {}
+uk, inv, cn = np.unique(key(cell), return_inverse=True, return_counts=True)
+ik = np.bincount(inv, weights=I.astype(np.float64), minlength=len(uk))
+cnt = dict(zip(uk.tolist(), cn.tolist())); inkc = dict(zip(uk.tolist(), ik.tolist()))
+cells = np.stack([uk // (4096 * 4096), (uk // 4096) % 4096, uk % 4096], 1)
+taken = set(); boxes = []; used = np.zeros(len(P), bool)
+for _ in range(K):
     best, bc = -1, None
-    for c in uc:
+    for c in cells:
         o = lo + c * (E // 2)
-        if o[0] < Z1 + CLEAR and o[0] + E > Z0 - CLEAR: continue   # (no box reaches into the band's clearance)
-        inb = np.all((P >= o + 32) & (P < o + E - 32), 1) & ~used
-        s = inb.sum() + (inb & I).sum()
-        if s > best: best, bc = s, o
+        if o[0] < Z1 + CLEAR and o[0] + E > Z0 - CLEAR: continue
+        ks = [((c[0] + a) * 4096 + c[1] + b) * 4096 + c[2] + d for a in (0, 1) for b in (0, 1) for d in (0, 1)]
+        if any(k in taken for k in ks): continue
+        sc_ = sum(cnt.get(k, 0) + inkc.get(k, 0) for k in ks)
+        if sc_ > best: best, bc = sc_, (c, ks)
     if bc is None or best <= 0: break
-    inb = np.all((P >= bc + 32) & (P < bc + E - 32), 1) & ~used
-    boxes.append((bc, inb)); used |= np.all((P >= bc) & (P < bc + E), 1)
+    c, ks = bc; o = lo + c * (E // 2); taken.update(ks)
+    inb = np.all((P >= o + 32) & (P < o + E - 32), 1)
+    boxes.append((o, inb))
+del cell, inv
 
 def fetch_box(url, d, o, e, c=128):
     import urllib.request
