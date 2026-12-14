@@ -1,0 +1,103 @@
+"""p4train.py LABELS OUT MODEL.json [--boxes K] [--edge E] [--band A B]: Paris 4 training items for `mega ft` (M4), outside the
+harness's held-out band.
+
+As tools/p4prep.py (the same 8 labelled segments, LABELS = .../ink-segments/PHercParis4: mesh/*-on-20260411134726-2.4um.tifxyz,
+ink-labels/*/*/{inklabels,supervision}.zarr, level 2 = ~9.6 um label px; the mesh every 5 label px, upsampled) but every supervised
+point with z outside [Z0 - 500, Z1 + 500) of the ESRF 2.4 um scan (the band p4prep scores: z [50000, 55000)). K boxes (default 12) of
+E^3 (1280) 2.4 um voxels with the most supervised points, not overlapping, each downscaled to 9.362 um by M1 (tools/degrade.py, MODEL:
+data/degmodel-v1.json): OUT/bK/vol9.zarr, and the labels splatted into OUT/bK/target.zarr (tools/irtarget.py's encoding: 0 = no target,
+1 + 254 ink) along the normal over t in [A, B] 9 um voxels (default -1 .. +1: the labels' surface is the papyrus face); no-ink
+supervised points are targets too (1). OUT/items.tsv lists the boxes in `mega ft`'s format; OUT/boxes.txt the boxes read (build/reserved).
+Training data only: the harness band is kept 500 voxels clear (and the harness's own items are elsewhere)."""
+import glob, json, os, subprocess, sys
+import numpy as np, tifffile, zarr
+from numcodecs import Blosc
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import degrade
+
+L, OUT, MODEL = sys.argv[1], sys.argv[2], json.load(open(sys.argv[3]))
+K, E, TA, TB = 12, 1280, -1, 1
+for i, a in enumerate(sys.argv):
+    if a == "--boxes": K = int(sys.argv[i + 1])
+    if a == "--edge": E = int(sys.argv[i + 1])
+    if a == "--band": TA, TB = int(sys.argv[i + 1]), int(sys.argv[i + 2])
+Z0, Z1, CLEAR, UM = 50000, 55000, 500, 2.4
+URL = "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHercParis4/volumes/20260411134726-2.400um-0.2m-78keV-masked.zarr/0"
+
+def up5(a):
+    h, w = a.shape; yi = np.arange(h * 5) / 5; xi = np.arange(w * 5) / 5
+    y0 = np.minimum(yi.astype(int), h - 2); x0 = np.minimum(xi.astype(int), w - 2); fy = (yi - y0)[:, None]; fx = (xi - x0)[None, :]
+    return (a[y0][:, x0] * (1 - fy) * (1 - fx) + a[y0 + 1][:, x0] * fy * (1 - fx) + a[y0][:, x0 + 1] * (1 - fy) * fx + a[y0 + 1][:, x0 + 1] * fy * fx)
+
+P, N, I = [], [], []
+for seg in sorted(glob.glob(L + "/*/")):
+    m = glob.glob(seg + "mesh/*-on-20260411134726-2.4um.tifxyz")
+    if not m: continue
+    X, Y, Zm = (tifffile.imread(f"{m[0]}/{c}.tif").astype(np.float32) for c in "xyz")
+    lab = glob.glob(seg + "ink-labels/*/*/")[0]
+    inkz = zarr.open(lab + "inklabels.zarr", mode="r")["2"]; supz = zarr.open(lab + "supervision.zarr", mode="r")["2"]
+    for r0 in range(0, Zm.shape[0] - 1, 64):   # by bands of mesh rows (the label arrays are large)
+        r1 = min(r0 + 65, Zm.shape[0])
+        if r1 - r0 < 2: continue
+        Xs, Ys, Zs = X[r0:r1], Y[r0:r1], Zm[r0:r1]; ok0 = (Zs > 0) & np.isfinite(Zs)
+        if not ok0.any(): continue
+        ink = inkz[r0 * 5:r1 * 5]; sup = supz[r0 * 5:r1 * 5]
+        x, y, z = up5(Xs), up5(Ys), up5(Zs); okm = up5(ok0.astype(np.float32)) > 0.999
+        h, w = min(x.shape[0], ink.shape[0]), min(x.shape[1], ink.shape[1])
+        x, y, z, okm, ink, sup = x[:h, :w], y[:h, :w], z[:h, :w], okm[:h, :w], ink[:h, :w], sup[:h, :w]
+        pos = np.stack([z, y, x], -1)
+        nr = np.cross(np.gradient(pos, axis=1), np.gradient(pos, axis=0)); nr /= np.maximum(np.linalg.norm(nr, axis=-1, keepdims=True), 1e-9)
+        sel = okm & (sup > 127) & ((z < Z0 - CLEAR) | (z >= Z1 + CLEAR))
+        sel[-5:] = False   # (the band's last rows overlap the next band's first)
+        P.append(pos[sel]); N.append(nr[sel]); I.append(ink[sel] > 127)
+    print(f"{os.path.basename(seg[:-1])}: {sum(len(p) for p in P)} supervised points so far", flush=True)
+P, N, I = np.concatenate(P), np.concatenate(N), np.concatenate(I)
+print(f"{len(P)} supervised points outside the band (+-{CLEAR}), ink {I.mean():.3f}", flush=True)
+lo = np.floor(P.min(0)).astype(int); cell = np.floor((P - lo) / (E // 2)).astype(int)
+boxes, used = [], np.zeros(len(P), bool)
+uc, inv = np.unique(cell, axis=0, return_inverse=True)
+for _ in range(K):   # greedy: the E/2-grid box with the most unused supervised points (ink counted twice)
+    best, bc = -1, None
+    for c in uc:
+        o = lo + c * (E // 2)
+        if o[0] < Z1 + CLEAR and o[0] + E > Z0 - CLEAR: continue   # (no box reaches into the band's clearance)
+        inb = np.all((P >= o + 32) & (P < o + E - 32), 1) & ~used
+        s = inb.sum() + (inb & I).sum()
+        if s > best: best, bc = s, o
+    if bc is None or best <= 0: break
+    inb = np.all((P >= bc + 32) & (P < bc + E - 32), 1) & ~used
+    boxes.append((bc, inb)); used |= np.all((P >= bc) & (P < bc + E), 1)
+
+def fetch_box(url, d, o, e, c=128):
+    import urllib.request
+    os.makedirs(d, exist_ok=True)
+    if not os.path.exists(d + "/.zarray"): open(d + "/.zarray", "wb").write(urllib.request.urlopen(url + "/.zarray").read())
+    ks = [f"{a}/{b}/{c_}" for a in range(o[0] // c, (o[0] + e - 1) // c + 1) for b in range(o[1] // c, (o[1] + e - 1) // c + 1)
+          for c_ in range(o[2] // c, (o[2] + e - 1) // c + 1)]
+    todo = [k for k in ks if not os.path.exists(f"{d}/{k}")]
+    for k in todo: os.makedirs(os.path.dirname(f"{d}/{k}"), exist_ok=True)
+    p = subprocess.Popen(["xargs", "-P", "16", "-I{}", "sh", "-c", f'curl -sf --retry 3 -o "{d}/{{}}.part" "{url}/{{}}" && mv "{d}/{{}}.part" "{d}/{{}}" || rm -f "{d}/{{}}.part"'],
+                         stdin=subprocess.PIPE, text=True)
+    p.communicate("\n".join(todo))
+
+s = 9.362 / UM
+os.makedirs(OUT, exist_ok=True)
+items = open(f"{OUT}/items.tsv", "w"); items.write("# name\tvol9\ttarget\tconf\tweight\tenc\n")
+bx = open(f"{OUT}/boxes.txt", "w")
+for k, (o, inb) in enumerate(boxes):
+    d = f"{OUT}/b{k}"; os.makedirs(d + "/src", exist_ok=True)
+    fetch_box(URL, d + "/src/ct.zarr", o, E)
+    v = zarr.open(d + "/src/ct.zarr", mode="r")[o[0]:o[0] + E, o[1]:o[1] + E, o[2]:o[2] + E]
+    v9 = degrade.downscale(v, UM, MODEL, np.random.default_rng(100 + k))
+    comp = Blosc(cname="zstd", clevel=5, shuffle=Blosc.BITSHUFFLE)
+    zo = zarr.open(d + "/vol9.zarr", mode="w", shape=v9.shape, chunks=(128, 128, 128), dtype="u1", compressor=comp, zarr_format=2); zo[:] = v9
+    tg = np.zeros(v9.shape, np.uint8)
+    p9 = (P[inb] - o - (s - 1) / 2) / s; n9 = N[inb]; val = np.where(I[inb], 255, 1).astype(np.uint8)
+    for t in np.arange(TA, TB + 0.01, 0.5):
+        q = np.rint(p9 + t * n9).astype(int); okq = np.all((q >= 0) & (q < np.array(v9.shape)), 1)
+        np.maximum.at(tg, (q[okq, 0], q[okq, 1], q[okq, 2]), val[okq])
+    zt = zarr.open(d + "/target.zarr", mode="w", shape=v9.shape, chunks=(128, 128, 128), dtype="u1", compressor=comp, zarr_format=2); zt[:] = tg
+    items.write(f"p4t{k}\t{os.path.abspath(d)}/vol9.zarr\t{os.path.abspath(d)}/target.zarr\t-\t1\tirt\n"); items.flush()
+    bx.write(f"PHercParis4 20260411134726 {o[0]} {o[1]} {o[2]} {o[0] + E} {o[1] + E} {o[2] + E}\n"); bx.flush()
+    print(f"b{k} at {o.tolist()}: {inb.sum()} points, ink {I[inb].mean():.3f}, vol9 {v9.shape}, target voxels {int((tg > 0).sum())}", flush=True)
+    import shutil; shutil.rmtree(d + "/src")   # (the 2.4 um chunks: re-fetchable, ~2 GB a box)
