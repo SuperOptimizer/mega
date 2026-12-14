@@ -518,7 +518,7 @@ static int cmd_ft(int argc, char **argv)
         }
         opt.lr = lr;
         float loss = 0;
-        nt l = nt_soft_bce_dice(h[0], nt_input(NT_F32, 5, (int64_t[]){B, 1, S, S, S}, t), nt_input(NT_F32, 5, (int64_t[]){B, 1, S, S, S}, m), 1.0, 1.0);
+        nt l = nt_soft_bce_dice(h[0], nt_input(NT_F32, 5, (int64_t[]){B, 1, S, S, S}, t), nt_input(NT_F32, 4, (int64_t[]){B, S, S, S}, m), 1.0, 1.0);   /* (mask [N][spatial]) */
         nt_out(l, &loss);
         nt_grad(l, np, p, g);
         nt_opt_step(&opt, g);
