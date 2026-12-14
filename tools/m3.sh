@@ -2,7 +2,7 @@
 # m3.sh: mega M3, the SSL pretraining run, on a training instance: the CMD of nwc's scripts/vast/train.sh (which clones mega at
 # TRAIN_REF with its nwc submodule, gives NWC_MCC and NWC_CKPT_DIR=/root/ckpt, re-runs this after a preemption and, with
 # TRAIN_RESUME_URL, puts the token file at HF_TOKEN_FILE). From forlindesk2's /data/nwc-vast:
-#   TRAIN_RESUME_URL=verditelabs/mega-m3 TRAIN_JOB=... setsid nohup sh train.sh m3 'sh tools/m3.sh' > m3.log 2>&1 &
+#   TRAIN_RESUME_URL=verditelabs/mega-ckpt TRAIN_JOB=... setsid nohup sh train.sh m3 'sh tools/m3.sh' > m3.log 2>&1 &
 # Steps (each safe to repeat):
 #   1. build/mega and third_party/nwc's megadv with NWC_MCC;
 #   2. the init, scrollprize/dinovol_8um_ps192_102126 teacher_step_640000.pt (public), its size checked (a truncated download
