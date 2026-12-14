@@ -5,7 +5,8 @@
 <title>fragment IR alignment editor</title>
 <!-- tools/fragir/edit.html: served from FRAGDIR/edit by tools/fragir/editprep.py (ct.png, ir.png, labels.png, meta.json; optional
 points.json). The IR is warped onto the CT face by a thin-plate spline through control-point pairs (a CT point and the IR point that
-should land on it); the warp updates as points are added or dragged. Save writes points.json (download) for tools/fragir/applywarp.py. -->
+should land on it); the warp updates as points are added or dragged. Points save to the server after every change (editprep.py --serve: FRAGDIR/edit/points.json), or download with the save button
+from a plain static server; tools/fragir/applywarp.py reads them. -->
 <style>
   html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 13px system-ui, sans-serif; overflow: hidden; }
   #bar { position: fixed; top: 0; left: 0; right: 0; height: 38px; display: flex; gap: 10px; align-items: center; padding: 0 10px;
@@ -32,7 +33,7 @@ should land on it); the warp updates as points are added or dragged. Save writes
   <label>IR opacity <input id="alpha" type="range" min="0" max="1" step="0.01" value="0.5"></label>
   <label><input id="lab" type="checkbox"> labels</label>
   <label>smoothing <input id="lam" type="range" min="0" max="4" step="0.1" value="1"></label>
-  <button id="save">save points.json</button>
+  <button id="save">save points</button>
   <span id="msg"></span>
 </div>
 <div id="stage"><canvas id="cv"></canvas></div>
@@ -119,7 +120,7 @@ function rewarp() {
       if (warpedLab) warpedLab[y * W + x] = labImg[Math.round(sy) * W + Math.round(sx)];
     }
   }
-  paintOff(); stats(); draw();
+  paintOff(); stats(); draw(); putPoints(true);
 }
 function dispAt(y, x) {                              // the current warp at a CT point (same lattice as the image)
   const { ly, lx, gw, G } = dispX, gy = Math.min(Math.max(y / G, 0), (ly.length / gw) - 1.001), gx = Math.min(Math.max(x / G, 0), gw - 1.001);
@@ -263,18 +264,28 @@ function table(r) {
   $("tab").querySelectorAll("tr[data-i]").forEach(tr => tr.onclick = () => { sel = +tr.dataset.i; const p = pairs[sel];
     const P = panels()[0]; s = Math.max(s, 2); ox = P.w / 2 - p.ct[1] * s; oy = cv.height / 2 - p.ct[0] * s; table(); draw(); });
 }
-$("save").onclick = () => {
-  const out = { fragment: meta.fragment, grid_um: meta.grid_um, step: meta.step, smoothing: +$("lam").value, coords: "grid px (y, x); canvas px = grid px * step",
-    pairs: pairs.map(p => ({ ct: p.ct.map(v => +v.toFixed(2)), ir: p.ir.map(v => +v.toFixed(2)) })) };
-  const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(out, null, 1)], { type: "application/json" }));
-  a.download = "points.json"; a.click(); msg(`saved ${pairs.length} pairs`);
+function pointsJSON() {
+  return JSON.stringify({ fragment: meta.fragment, grid_um: meta.grid_um, step: meta.step, smoothing: +$("lam").value, coords: "grid px (y, x); canvas px = grid px * step",
+    pairs: pairs.map(p => ({ ct: p.ct.map(v => +v.toFixed(2)), ir: p.ir.map(v => +v.toFixed(2)) })) }, null, 1);
+}
+let serverSave = true, loaded = false;
+async function putPoints(quiet) {   // to the server (editprep.py --serve): FRAGDIR/edit/points.json
+  if (!serverSave || !loaded) return false;
+  try { const r = await fetch("points.json", { method: "PUT", headers: { "Content-Type": "application/json" }, body: pointsJSON() });
+    if (r.ok) { msg(`saved ${pairs.length} pairs to the server`); return true; } } catch (e) {}
+  serverSave = false; if (!quiet) msg("this server cannot save: use the download"); return false;
+}
+$("save").onclick = async () => {
+  if (await putPoints(false)) return;
+  const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([pointsJSON()], { type: "application/json" }));
+  a.download = "points.json"; a.click(); msg(`downloaded points.json (${pairs.length} pairs): put it in FRAGDIR/edit/`);
 };
 (async () => {
   meta = await (await fetch("meta.json")).json(); $("title").textContent = meta.fragment;
   const c = await loadGray("ct.png"), i = await loadGray("ir.png"); W = c.w; H = c.h; ctImg = c.a; irImg = i.a;
   try { labImg = (await loadGray("labels.png")).a; } catch (e) { labImg = null; $("lab").disabled = true; }
   try { const p = await fetch("points.json"); if (p.ok) pairs = (await p.json()).pairs; } catch (e) {}
-  resize(); rewarp(); fit();
+  resize(); rewarp(); fit(); loaded = true;
 })();
 </script>
 </body>

@@ -2,8 +2,8 @@
 FRAGDIR/edit/: ct.png (the CT face: vol9 sampled along the normal over t = -2..0 on surf.npz's grid, every STEP-th canvas px; percentile
 window), ir.png (the published IR, box-averaged onto the same grid), labels.png (inklabels, same grid), meta.json (grid px um, STEP,
 the canvas size) and edit.html. With --serve [--port P] (default 18732; not 8765, the coordinator dashboard's): serves FRAGDIR/edit on
-127.0.0.1:P (python http.server) for a browser through an ssh tunnel (ssh -L P:localhost:P forlindesk2, then http://localhost:P/edit.html). The editor saves points.json (download), which
-tools/fragir/applywarp.py turns into the warped IR."""
+127.0.0.1:P (python http.server) for a browser through an ssh tunnel (ssh -L P:localhost:P forlindesk2, then http://localhost:P/edit.html). The editor saves points.json to FRAGDIR/edit
+(PUT, after every change; earlier versions kept as points-TIME.json), which tools/fragir/applywarp.py turns into the warped IR."""
 import json, os, shutil, subprocess, sys
 import numpy as np
 from PIL import Image
@@ -27,6 +27,20 @@ json.dump({"fragment": os.path.basename(D), "grid_um": st * um, "step": st, "can
 shutil.copy(H + "/edit.html", E + "/edit.html")
 print(f"{E}: {w} x {h} px at {st * um:.2f} um")
 if "--serve" in sys.argv or "--port" in sys.argv:
-    p = PORT
-    print(f"serving on localhost:{p}: ssh -L {p}:localhost:{p} forlindesk2, then http://localhost:{p}/edit.html", flush=True)
-    subprocess.run([sys.executable, "-m", "http.server", p, "--bind", "127.0.0.1", "--directory", E])
+    import http.server, time
+    class H(http.server.SimpleHTTPRequestHandler):   # static files, plus PUT /points.json (the editor's save and autosave)
+        def __init__(s_, *a, **k): super().__init__(*a, directory=E, **k)
+        def do_PUT(s_):
+            if s_.path.split("?")[0] != "/points.json": s_.send_error(403); return
+            body = s_.rfile.read(int(s_.headers.get("Content-Length", 0)))
+            try: json.loads(body)
+            except ValueError: s_.send_error(400); return
+            if os.path.exists(E + "/points.json"):   # keep the previous version, at most one a minute
+                bk = E + "/points-" + time.strftime("%Y%m%d-%H%M") + ".json"
+                if not os.path.exists(bk): shutil.copy(E + "/points.json", bk)
+            open(E + "/points.json.tmp", "wb").write(body); os.replace(E + "/points.json.tmp", E + "/points.json")
+            s_.send_response(204); s_.end_headers()
+        def log_message(s_, f, *a):
+            if s_.command == "PUT": super().log_message(f, *a)
+    print(f"serving on 127.0.0.1:{PORT}: ssh -L {PORT}:localhost:{PORT} forlindesk2, then http://localhost:{PORT}/edit.html; points save to {E}/points.json", flush=True)
+    http.server.ThreadingHTTPServer(("127.0.0.1", int(PORT)), H).serve_forever()
