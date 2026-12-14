@@ -121,7 +121,7 @@ static int cmd_infer(int argc, char **argv)
     const int64_t nw = teacher_region(argv[2], a, o, n, T, step, y);
     if (nw < 0) status_line("error", "\"msg\": \"teacher_region failed\"");
     if (nw < 0) return 1;
-    const double ti = now() - t0;
+    const double ti = now() - t0, ta = now();
     for (int64_t i = 0; i < N; i++) {
         const double p = 1 / (1 + exp(-(double)y[i]));
         u[i] = (uint8_t)lround(255 * p);
@@ -132,6 +132,7 @@ static int cmd_infer(int argc, char **argv)
                            argv[2], argv[3], (long long)o[0], (long long)o[1], (long long)o[2], (long long)n[0], (long long)n[1], (long long)n[2], (long long)T,
                            step, (long long)nw, ti);
     if (wfile(argv[4], "infer.json", b, (size_t)m)) return 1;
+    fprintf(stderr, "mega infer wall: windows %.1f s, sigmoid + write %.1f s\n", ti, now() - ta);
     status_line("end", "\"mvox_s\": %.4g, \"gpu_s\": %.1f, \"msg\": \"%lld windows, out %s\"", (double)N / 1e6 / ti, ti, (long long)nw, argv[4]);
     printf("mega infer: %lld x %lld x %lld, %lld windows, %.1f s (%.2f Mvox/s of output)\n", (long long)n[0], (long long)n[1], (long long)n[2], (long long)nw,
            ti, (double)N / 1e6 / ti);
@@ -440,6 +441,7 @@ static int cmd_ft(int argc, char **argv)
         else if (!strcmp(a, "--seed")) seed ^= (uint64_t)atoll(v) * 0x2545F4914F6CDD1Dull;
         else return fprintf(stderr, "mega ft: unknown %s\n", a), 2;
     }
+    const double tstart = now();
     ftitem it[64];
     int ni = 0;
     double wsum = 0;
@@ -480,7 +482,8 @@ static int cmd_ft(int argc, char **argv)
     status_open("ft", nullptr);
     status_line("start", "\"of\": %lld, \"cfg\": {\"side\": %lld, \"batch\": %d, \"lr\": %g, \"items\": %d, \"ckpt\": \"%s\", \"resume\": %lld}", (long long)steps,
                 (long long)S, B, lr0, ni, ckpt, (long long)(step0 > 0 ? step0 : 0));
-    double tlast = now(), tck = now(), lsum = 0;
+    const double topen = now() - tstart;
+    double tlast = now(), tck = now(), lsum = 0, twait = 0, tsave = 0, tfirst = 0, tsteps = 0;
     int64_t lnum = 0, st = step0 > 0 ? step0 : 0;
     seed ^= (uint64_t)st * 0x9E3779B97F4A7C15ull;
     F.seed = seed;
@@ -489,8 +492,11 @@ static int cmd_ft(int argc, char **argv)
     char last[1024] = "";
     for (int64_t k = 0; st < steps && (until < 0 || st < until) && !FT_TERM; st++, k++) {
         const int slot = (int)(k & 1);
+        const double tw0 = now();
         pthread_mutex_lock(&F.mu);
         while (!F.ready[slot]) pthread_cond_wait(&F.cv, &F.mu);
+        const double ts0 = now();
+        if (k) twait += ts0 - tw0;
         const int ferr = F.err;
         pthread_mutex_unlock(&F.mu);
         if (ferr) return 1;
@@ -520,6 +526,8 @@ static int cmd_ft(int argc, char **argv)
         nt_opt_step(&opt, g);
         free(p), free(g);
         nt_step_end();
+        if (!k) tfirst = now() - tw0;
+        else tsteps += now() - ts0;
         pthread_mutex_lock(&F.mu);
         F.ready[slot] = 0;
         pthread_cond_broadcast(&F.cv);
@@ -533,9 +541,10 @@ static int cmd_ft(int argc, char **argv)
         if (now() - tck >= 60 * ckmin) {
             char pth[1024];
             snprintf(pth, sizeof pth, "%s/ft-%08lld.nwc", out, (long long)(st + 1));
+            const double tv = now();
             if (nt_save_opt(pth, &opt)) return fprintf(stderr, "mega ft: cannot write %s\n", pth), 1;
             if (last[0]) remove(last);
-            snprintf(last, sizeof last, "%s", pth), tck = now();
+            snprintf(last, sizeof last, "%s", pth), tck = now(), tsave += tck - tv;
         }
     }
     pthread_mutex_lock(&F.mu);
@@ -547,9 +556,14 @@ static int cmd_ft(int argc, char **argv)
         char pth[1024];
         snprintf(pth, sizeof pth, "%s/ft-%08lld.nwc", out, (long long)st);
         if (strcmp(pth, last)) {
+            const double tv = now();
             if (nt_save_opt(pth, &opt)) return fprintf(stderr, "mega ft: cannot write %s\n", pth), 1;
             if (last[0]) remove(last);
+            tsave += now() - tv;
         }
+        const int64_t ns = st - (step0 > 0 ? step0 : 0);
+        printf("mega ft wall: %.1f s: items %.1f s, first step %.1f s (load + compile), %lld steps %.1f s (%.3f s a step), data wait %.1f s, saves %.1f s\n",
+               now() - tstart, topen, tfirst, (long long)(ns > 1 ? ns - 1 : 0), tsteps, ns > 1 ? tsteps / (double)(ns - 1) : 0.0, twait, tsave);
         printf("mega ft: %lld steps, %s\n", (long long)st, pth);
         status_line("end", "\"step\": %lld, \"msg\": \"%s\"", (long long)st, pth);
     }

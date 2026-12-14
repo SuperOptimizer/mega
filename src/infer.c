@@ -162,6 +162,7 @@ int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const in
     pthread_t rt;
     const int threaded = !serial && !pthread_create(&rt, nullptr, reader_main, &r);
     int64_t nw = 0, skipped = 0, bad = 0;
+    double tw = 0, tg = 0, tb = 0, tfirst = 0, tq = now();   /* wall time: waiting on reads, the net (GPU, synchronous), the blend; the first window */
     for (int64_t w = 0; w < NW && !bad; w++) {
         const int s = (int)(w & 1);
         wbuf *b = &r.b[s];
@@ -170,12 +171,17 @@ int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const in
             while (!r.full[s]) pthread_cond_wait(&r.cv, &r.mu);
             pthread_mutex_unlock(&r.mu);
         } else read_window(&r, w, b);
+        const double t1 = now();
+        tw += t1 - tq;
         if (b->err) bad = 1;
         else if (b->skip) skipped++;
         else {
             teacher_run(ckpt, b->x, T, y);
+            if (!nw) tfirst = now() - t1;
+            else tg += now() - t1;
             nw++;
         }
+        const double t2 = now();
         const int64_t iz = w / (ns[1] * ns[2]), iy = w / ns[2] % ns[1], ix = w % ns[2], run_it = !b->err && !b->skip;
         if (threaded) {   /* (the buffer back to the reader: y holds this window's logits) */
             pthread_mutex_lock(&r.mu);
@@ -184,6 +190,7 @@ int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const in
             pthread_mutex_unlock(&r.mu);
         }
         if (run_it) blend_window(nth, out, wsum, g, y, T, n[1], n[2], pos[0][iz], pos[1][iy], pos[2][ix]);
+        tq = now(), tb += tq - t2;
     }
     if (threaded) {
         pthread_mutex_lock(&r.mu);
@@ -200,6 +207,8 @@ int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const in
     }
     for (int64_t i = 0; i < N3; i++) out[i] = wsum[i] > 0 ? out[i] / wsum[i] : -20.0f;   /* no window read it: masked, no ink */
     if (skipped) fprintf(stderr, "mega: teacher: %lld of %lld windows outside the mask, skipped\n", (long long)skipped, (long long)(nw + skipped));
+    fprintf(stderr, "mega: teacher wall: first window %.1f s (load + compile), net %.1f s (%.3f s a window), read wait %.1f s, blend %.1f s\n", tfirst, tg,
+            nw > 1 ? tg / (double)(nw - 1) : 0.0, tw, tb);
     free(g), free(y), free(wsum);
     return nw;
 }
