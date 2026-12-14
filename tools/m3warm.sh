@@ -7,7 +7,7 @@
 # desk-built cache the coordinator ships straight to the instance (no Hugging Face: the user, 2026-12-13), the fallback to
 # compiling there. tools/m3launch.sh requires it.
 set -eu
-GPU=$1 NG=$2 G=$3 MCC=${MCC:-20d5995}
+GPU=$1 NG=$2 G=$3 MCC=${MCC:-5956969}
 case $GPU in rtx5090) V=${4:-31000M} ;; rtx5060ti) V=${4:-15104M} ;; *) V=${4:?VRAM for $GPU} ;; esac
 cd "$(dirname "$0")/.."
 git fetch -q origin main   # (the pin read from origin/main: this checkout is left as it is)

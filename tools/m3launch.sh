@@ -6,7 +6,7 @@
 # 4 GPUs, requeued with the same spec whenever the instance is lost (--resume, -t 0); checkpoints every 2 h to verditelabs/mega-ckpt/m3
 # (tools/m3.sh), which a requeued instance resumes from. Defaults: 600000 samples (the first leg), G 16. Prints the job id.
 set -eu
-GPU=${1:?GPU (rtx5090)} SAMPLES=${2:-600000} G=${3:-16} XA=${4:-} NG=4 MCC=20d5995
+GPU=${1:?GPU (rtx5090)} SAMPLES=${2:-600000} G=${3:-16} XA=${4:-} NG=4 MCC=5956969
 case $GPU in rtx5090) NAME="RTX 5090" V=31000M ;; *) echo "m3launch: no precompile description for $GPU" >&2; exit 2 ;; esac
 cd "$(dirname "$0")/.." && git fetch -q origin main
 S=$(git rev-parse origin/main) PIN=$(git rev-parse origin/main:third_party/nwc | cut -c1-8)
