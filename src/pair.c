@@ -167,9 +167,9 @@ int wfile(const char *dir, const char *name, const void *b, size_t n)
         const size_t cap = ZSTD_compressBound(n);
         z = malloc(cap);
         ZSTD_CCtx *c = ZSTD_createCCtx();
-        /* (level 19 for the small arrays; a large one - a fragment's prediction is ~4.7 GB - at level 3 on 16 threads: level 19 kept
-           the CPU busy for 20+ min a file while the GPU waited) */
-        ZSTD_CCtx_setParameter(c, ZSTD_c_compressionLevel, n > (size_t)512 << 20 ? 3 : 19);
+        /* (level 19 only for small arrays; anything over 16 MB at level 3 on 16 threads: level 19 kept the CPU busy for 20+ min on a
+           fragment's ~4.7 GB prediction, and 12-21 s on a 35 MB p4h box's, while the GPU waited) */
+        ZSTD_CCtx_setParameter(c, ZSTD_c_compressionLevel, n > (size_t)16 << 20 ? 3 : 19);
         ZSTD_CCtx_setParameter(c, ZSTD_c_nbWorkers, 16);
         const size_t r = ZSTD_compress2(c, z, cap, b, n);
         ZSTD_freeCCtx(c);

@@ -127,6 +127,31 @@ static void blend_window(int nth, float *out, float *wsum, const float *g, const
         if (th[t]) pthread_join(th[t], nullptr);
 }
 
+/* fn(lo, hi, arg) over [0, n) split across the cores (at most 32 threads) */
+typedef struct { void (*fn)(int64_t, int64_t, void *); void *arg; int64_t lo, hi; } pfjob;
+static void *pf_main(void *p) { const pfjob *j = p; j->fn(j->lo, j->hi, j->arg); return nullptr; }
+void par_for(int64_t n, void (*fn)(int64_t lo, int64_t hi, void *arg), void *arg)
+{
+    enum { MAXT = 32 };
+    long nc = sysconf(_SC_NPROCESSORS_ONLN);
+    int nt = (int)(nc < 1 ? 1 : nc > MAXT ? MAXT : nc);
+    if (n < (int64_t)nt * 65536) nt = 1;
+    pfjob j[MAXT];
+    pthread_t th[MAXT];
+    for (int t = 0; t < nt; t++) j[t] = (pfjob){fn, arg, n * t / nt, n * (t + 1) / nt};
+    for (int t = 1; t < nt; t++)
+        if (pthread_create(&th[t], nullptr, pf_main, &j[t])) pf_main(&j[t]), th[t] = 0;
+    pf_main(&j[0]);
+    for (int t = 1; t < nt; t++)
+        if (th[t]) pthread_join(th[t], nullptr);
+}
+typedef struct { float *out; const float *wsum; } normjob;
+static void norm_range(int64_t lo, int64_t hi, void *p)
+{
+    const normjob *q = p;
+    for (int64_t i = lo; i < hi; i++) q->out[i] = q->wsum[i] > 0 ? q->out[i] / q->wsum[i] : -20.0f;   /* no window read it: masked, no ink */
+}
+
 int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const int64_t n[3], int64_t T, double step, float *out)
 {
     int64_t ns[3], pos[3][256];
@@ -205,7 +230,7 @@ int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const in
         free(g), free(y), free(wsum);
         return -1;
     }
-    for (int64_t i = 0; i < N3; i++) out[i] = wsum[i] > 0 ? out[i] / wsum[i] : -20.0f;   /* no window read it: masked, no ink */
+    par_for(N3, norm_range, &(normjob){out, wsum});
     if (skipped) fprintf(stderr, "mega: teacher: %lld of %lld windows outside the mask, skipped\n", (long long)skipped, (long long)(nw + skipped));
     fprintf(stderr, "mega: teacher wall: first window %.1f s (load + compile), net %.1f s (%.3f s a window), read wait %.1f s, blend %.1f s\n", tfirst, tg,
             nw > 1 ? tg / (double)(nw - 1) : 0.0, tw, tb);

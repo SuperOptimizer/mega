@@ -25,6 +25,10 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#define MEGA_INFER_GRAPH 1   /* (bump when teacher_run's graph changes: data/prec-infer.set's site indices follow it) */
+#ifndef NWC_SHA
+#define NWC_SHA ""
+#endif
 #include "nt.h"
 #include "nt_data.h"
 #include "resenc.h"
@@ -97,6 +101,13 @@ static int cmd_box(int argc, char **argv)
     return 0;
 }
 
+typedef struct { const float *y; uint8_t *u; } sigjob;
+static void sig_range(int64_t lo, int64_t hi, void *p)
+{
+    const sigjob *q = p;
+    for (int64_t i = lo; i < hi; i++) q->u[i] = (uint8_t)lround(255 * (1 / (1 + exp(-(double)q->y[i]))));
+}
+
 /* the teacher's ink probability (x 255, u8, zstd) over a whole u8 array, or a box of it: for the validation harness */
 static int cmd_infer(int argc, char **argv)
 {
@@ -123,17 +134,15 @@ static int cmd_infer(int argc, char **argv)
     if (nw < 0) status_line("error", "\"msg\": \"teacher_region failed\"");
     if (nw < 0) return 1;
     const double ti = now() - t0, ta = now();
-    for (int64_t i = 0; i < N; i++) {
-        const double p = 1 / (1 + exp(-(double)y[i]));
-        u[i] = (uint8_t)lround(255 * p);
-    }
+    par_for(N, sig_range, &(sigjob){y, u});   /* (on the cores: one thread took 40-70 s of a fragment's run, the GPU idle) */
+    const double tsg = now() - ta;
     if (wfile(argv[4], "ink.u8.zst", u, (size_t)N)) return 1;
     char b[512];
     const int m = snprintf(b, sizeof b, "{\"ckpt\": \"%s\", \"zarr\": \"%s\", \"origin\": [%lld, %lld, %lld], \"shape\": [%lld, %lld, %lld], \"tile\": %lld, \"step\": %g, \"windows\": %lld, \"s\": %.1f}\n",
                            argv[2], argv[3], (long long)o[0], (long long)o[1], (long long)o[2], (long long)n[0], (long long)n[1], (long long)n[2], (long long)T,
                            step, (long long)nw, ti);
     if (wfile(argv[4], "infer.json", b, (size_t)m)) return 1;
-    fprintf(stderr, "mega infer wall: windows %.1f s, sigmoid + write %.1f s\n", ti, now() - ta);
+    fprintf(stderr, "mega infer wall: windows %.1f s, sigmoid %.1f s, write %.1f s\n", ti, tsg, now() - ta - tsg);
     status_line("end", "\"mvox_s\": %.4g, \"gpu_s\": %.1f, \"msg\": \"%lld windows, out %s\"", (double)N / 1e6 / ti, ti, (long long)nw, argv[4]);
     printf("mega infer: %lld x %lld x %lld, %lld windows, %.1f s (%.2f Mvox/s of output)\n", (long long)n[0], (long long)n[1], (long long)n[2], (long long)nw,
            ti, (double)N / 1e6 / ti);
@@ -571,27 +580,55 @@ static int cmd_ft(int argc, char **argv)
     return 0;
 }
 
-/* inference's precision: every activation site e4m3, the weights following (data/prec-infer.set, a7da's a8): AUC on p4h / frag6 within
-   0.003 of bf16 on A2 eval-15000 (the user's accept rule), frag5 end to end 247 -> 231 s on a 5060 Ti. Unless NWC_PREC_SET is set already;
-   MEGA_INFER_PREC=bf16 keeps nwc's default. */
+/* inference's precision: data/prec-infer.set (a7da's S2: fp8 on the decoder and the deep encoder stages, bf16 on the stem, the
+   high-res stages and the skips; within the user's 0.003 AUC rule, frag5's windows -13% vs bf16). Its sites go by index, so it holds
+   a key ("# key nwc=SHA net=HASH": nwc's sha, the net's shape and MEGA_INFER_GRAPH, bumped when teacher_run's graph changes): on a mismatch (another nwc or net) data/prec-infer-any.set (every activation e4m3, -8%, also
+   accepted) instead. NWC_PREC_SET set already wins; MEGA_INFER_PREC=bf16 keeps nwc's default. */
+static void net_key(char *want, size_t wn)
+{
+    const resenc_cfg *c = &RESENC_DINO_GUIDED;   /* (the net's shape: FNV-1a over its stages, widths, blocks, strides and heads) */
+    uint64_t h = 1469598103934665603ull;
+    const int v[] = {c->ns, c->dconv, c->nheads, MEGA_INFER_GRAPH};
+    for (size_t i = 0; i < sizeof v / sizeof *v; i++) h = (h ^ (uint64_t)(uint32_t)v[i]) * 1099511628211ull;
+    for (int i = 0; i < RESENC_MAXS; i++) h = (((((h ^ (uint64_t)(uint32_t)c->feat[i]) * 1099511628211ull) ^ (uint64_t)(uint32_t)c->blocks[i]) * 1099511628211ull) ^ (uint64_t)(uint32_t)c->stride[i]) * 1099511628211ull;
+    for (int i = 0; i < RESENC_MAXH; i++) h = (h ^ (uint64_t)(uint32_t)c->hout[i]) * 1099511628211ull;
+    snprintf(want, wn, "# key nwc=%s net=%016llx", NWC_SHA, (unsigned long long)h);
+}
 static void infer_prec(void)
 {
     const char *e = getenv("MEGA_INFER_PREC");
     if (getenv("NWC_PREC_SET") || (e && !strcmp(e, "bf16"))) return;
-    char x[1024];
+    char x[1024], want[128], ln[256];
     const ssize_t k = readlink("/proc/self/exe", x, sizeof x - 64);
     if (k <= 0) return;
     x[k] = 0;
     char *sl = strrchr(x, '/');
     if (!sl) return;
     strcpy(sl, "/../data/prec-infer.set");   /* (build/mega -> data/) */
-    if (access(x, R_OK)) return (void)fprintf(stderr, "mega: %s missing: nwc's default precision\n", x);
+    net_key(want, sizeof want);
+    FILE *f = fopen(x, "r");
+    int ok = 0, keyed = 0;
+    while (f && fgets(ln, sizeof ln, f)) {
+        if (strncmp(ln, "# key ", 6)) continue;
+        keyed = 1, ln[strcspn(ln, "\n")] = 0, ok = !strcmp(ln, want);
+    }
+    if (f) fclose(f);
+    if (!f || (keyed && !ok)) {
+        fprintf(stderr, "mega: %s %s (want \"%s\"): data/prec-infer-any.set instead\n", x, f ? "is keyed to another graph" : "missing", want);
+        strcpy(strrchr(x, '/'), "/prec-infer-any.set");
+        if (access(x, R_OK)) return (void)fprintf(stderr, "mega: %s missing: nwc's default precision\n", x);
+    }
     setenv("NWC_PREC_SET", x, 1);
 }
 
 int main(int argc, char **argv)
 {
     status_argv(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "netkey")) {   /* (the key line data/prec-infer.set needs for this build) */
+        char k[128];
+        net_key(k, sizeof k);
+        return puts(k), 0;
+    }
     if (argc >= 2 && (!strcmp(argv[1], "box") || !strcmp(argv[1], "infer"))) infer_prec();
     if (argc >= 2 && !strcmp(argv[1], "cmp")) return cmd_cmp(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "box")) return cmd_box(argc, argv);
