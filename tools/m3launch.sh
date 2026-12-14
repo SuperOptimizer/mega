@@ -30,7 +30,7 @@ DL=""; [ "$N" -gt 1 ] && DL="-e M3_H=$H -e M3_STEPS=$((SAMPLES / (N * G)))"
 for i in $(seq 1 "$N"); do
     # shellcheck disable=SC2086
     /data/coordinator/coord submit -w vast -k train -r mega -s "$S" -v MCC=$MCC -g "RTX 5060 Ti" -n 1 -M 15 -R 48 -t 0 --resume -S hf -o mega-lead \
-        -e M3_SAMPLES="$SAMPLES" -e M3_G="$G" -e M3_ARGS="$XA" -e NWC_VRAM=15000M -e MEGADV_CROPS=2 $LB $DL \
+        -e M3_SAMPLES="$SAMPLES" -e M3_G="$G" -e M3_ARGS="$XA" -e NWC_VRAM=15000M -e MEGADV_CROPS=2 -e MEGADV_VERBOSE=1 $LB $DL \
         -e TRAIN_RESUME_URL=verditelabs/mega-ckpt -e M3_NAME="$NAME" -- sh tools/m3.sh
 done
 if [ "$N" -gt 1 ]; then

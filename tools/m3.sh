@@ -90,6 +90,7 @@ if [ -n "${M3_H:-}" ]; then
         # shellcheck disable=SC2086
         env -u TRAIN_RESUME_URL MEGA_RUN=$NAME $MD train "$INIT" --feed /root/feed --global "$G" --steps "$STEPS" --until "$end" --ckpt-min 100000 ${M3_ARGS:-} \
             >> /root/m3-train.log 2>&1 || { log "round $g: megadv exit $?"; exit 1; }
+        grep '^step ' /root/m3-train.log | tail -n $((end - g * H)) | sed "s/^/m3 round $g: /" | cut -c1-160   # (MEGADV_VERBOSE=1: the round's losses)
         f=$CK/ssl-$(printf %08d "$end").nwc
         [ -f "$f" ] || { log "round $g: no $f"; exit 1; }
         build/mega diloco delta /root/global.nwc "$f" /root/delta.dz | sed "s/^/m3 round $g: /"
