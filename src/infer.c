@@ -152,6 +152,20 @@ static void norm_range(int64_t lo, int64_t hi, void *p)
     for (int64_t i = lo; i < hi; i++) q->out[i] = q->wsum[i] > 0 ? q->out[i] / q->wsum[i] : -20.0f;   /* no window read it: masked, no ink */
 }
 
+/* a window's blend on its own thread, overlapping the next window's net */
+typedef struct {
+    int nth;
+    float *out, *wsum;
+    const float *g, *y;
+    int64_t T, n1, n2, pz, py, px;
+} ablend;
+static void *ablend_main(void *p)
+{
+    const ablend *a = p;
+    blend_window(a->nth, a->out, a->wsum, a->g, a->y, a->T, a->n1, a->n2, a->pz, a->py, a->px);
+    return nullptr;
+}
+
 int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const int64_t n[3], int64_t T, double step, float *out)
 {
     int64_t ns[3], pos[3][256];
@@ -162,7 +176,7 @@ int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const in
         for (int64_t i = 0; i < ns[k]; i++) pos[k][i] = ns[k] > 1 ? (int64_t)llround((double)i * (double)(n[k] - T) / (double)(ns[k] - 1)) : 0;
     }
     const int64_t T3 = T * T * T, N3 = n[0] * n[1] * n[2], NW = ns[0] * ns[1] * ns[2];
-    float *g = malloc(sizeof *g * (size_t)T3), *y = malloc(sizeof *y * (size_t)T3);
+    float *g = malloc(sizeof *g * (size_t)T3), *yb[2] = {malloc(sizeof(float) * (size_t)T3), malloc(sizeof(float) * (size_t)T3)};
     float *wsum = calloc((size_t)N3, sizeof *wsum);
     {   /* gaussian importance (sigma T / 8, max 1, zeros raised to the smallest positive) */
         const double sg = (double)T / 8, c = (double)(T - 1) / 2;
@@ -187,6 +201,9 @@ int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const in
     pthread_t rt;
     const int threaded = !serial && !pthread_create(&rt, nullptr, reader_main, &r);
     int64_t nw = 0, skipped = 0, bad = 0;
+    ablend ab;
+    pthread_t bt;
+    int bon = 0;   /* a blend running on bt (the previous window's, from yb[the other]) */
     double tw = 0, tg = 0, tb = 0, tfirst = 0, tq = now();   /* wall time: waiting on reads, the net (GPU, synchronous), the blend; the first window */
     for (int64_t w = 0; w < NW && !bad; w++) {
         const int s = (int)(w & 1);
@@ -201,7 +218,7 @@ int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const in
         if (b->err) bad = 1;
         else if (b->skip) skipped++;
         else {
-            teacher_run(ckpt, b->x, T, y);
+            teacher_run(ckpt, b->x, T, yb[nw & 1]);
             if (!nw) tfirst = now() - t1;
             else tg += now() - t1;
             nw++;
@@ -214,9 +231,15 @@ int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const in
             pthread_cond_broadcast(&r.cv);
             pthread_mutex_unlock(&r.mu);
         }
-        if (run_it) blend_window(nth, out, wsum, g, y, T, n[1], n[2], pos[0][iz], pos[1][iy], pos[2][ix]);
+        if (bon) pthread_join(bt, nullptr), bon = 0;   /* (the blend before must finish: same output, and its buffer is next) */
+        if (run_it) {
+            ab = (ablend){nth, out, wsum, g, yb[(nw - 1) & 1], T, n[1], n[2], pos[0][iz], pos[1][iy], pos[2][ix]};
+            if (serial || pthread_create(&bt, nullptr, ablend_main, &ab)) ablend_main(&ab);
+            else bon = 1;
+        }
         tq = now(), tb += tq - t2;
     }
+    if (bon) pthread_join(bt, nullptr);
     if (threaded) {
         pthread_mutex_lock(&r.mu);
         r.quit = 1;
@@ -227,13 +250,13 @@ int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const in
     pthread_mutex_destroy(&r.mu), pthread_cond_destroy(&r.cv);
     for (int s = 0; s < 2; s++) free(r.b[s].u), free(r.b[s].x);
     if (bad) {
-        free(g), free(y), free(wsum);
+        free(g), free(yb[0]), free(yb[1]), free(wsum);
         return -1;
     }
     par_for(N3, norm_range, &(normjob){out, wsum});
     if (skipped) fprintf(stderr, "mega: teacher: %lld of %lld windows outside the mask, skipped\n", (long long)skipped, (long long)(nw + skipped));
-    fprintf(stderr, "mega: teacher wall: first window %.1f s (load + compile), net %.1f s (%.3f s a window), read wait %.1f s, blend %.1f s\n", tfirst, tg,
+    fprintf(stderr, "mega: teacher wall: first window %.1f s (load + compile), net %.1f s (%.3f s a window), read wait %.1f s, blend wait %.1f s\n", tfirst, tg,
             nw > 1 ? tg / (double)(nw - 1) : 0.0, tw, tb);
-    free(g), free(y), free(wsum);
+    free(g), free(yb[0]), free(yb[1]), free(wsum);
     return nw;
 }
