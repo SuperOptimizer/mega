@@ -197,7 +197,8 @@ static int ends(const char *s, const char *e) { const size_t a = strlen(s), b = 
 /* 0 local (moments, accumulators), 1 the student's parameters (outer step), 2 an EMA (teacher, DINO centre: averaged) */
 static int kind(const char *nm)
 {
-    if (ends(nm, ".m") || ends(nm, ".v") || !strncmp(nm, "acc.", 4)) return 0;
+    /* (per-worker: optimiser moments, the micro-batch / MEGADV_CROPS accumulators and the kept teacher targets) */
+    if (ends(nm, ".m") || ends(nm, ".v") || ends(nm, ".acc") || !strncmp(nm, "acc.", 4) || !strncmp(nm, "crop.", 5)) return 0;
     if (!strncmp(nm, "t.", 2) || !strncmp(nm, "dino_center", 11) || !strncmp(nm, "ibot_center", 11)) return 2;
     return 1;
 }
