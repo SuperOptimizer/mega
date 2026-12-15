@@ -6,6 +6,8 @@
 #include "nt_data.h"
 
 double now(void);
+/* diloco.c: mega diloco delta|merge|patch|init (multi-instance M3) */
+int cmd_diloco(int argc, char **argv);
 /* infer.c: fn(lo, hi, arg) over [0, n) on the cores */
 void par_for(int64_t n, void (*fn)(int64_t lo, int64_t hi, void *arg), void *arg);
 /* infer.c: the dino_guided teacher's ink logits over o + [0, n) (level-0 z y x) of a u8 zarr, villa's sliding window (T^3, `step` of a tile
