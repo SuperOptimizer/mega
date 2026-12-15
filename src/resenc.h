@@ -23,7 +23,8 @@ extern const resenc_cfg RESENC_DINO_GUIDED;
    heads[h]: [N][hout][D][H][W] logits. Returns the last decoder features [N][feat0][D][H][W]. */
 nt resenc_forward(const resenc_cfg *, nt x, nt *heads);
 int resenc_params(nt *p, const char **names);   /* the parameters made so far (null: the count) */
-int64_t resenc_count(void);                     /* their elements */
+int64_t resenc_count(void);
+int resenc_ctprior(void);                     /* their elements */
 
 /* villa's percentile_minmax (vc_reader Normalize('percentile', lower, upper)): clipped to the crop's own numpy-linear lower / upper
    percentiles, scaled to [0, 1]; a span under 1e-6 gives zeros */

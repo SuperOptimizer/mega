@@ -612,7 +612,7 @@ static int cmd_ft(int argc, char **argv)
                 if (nt_load_opt(rp, &opt)) return fprintf(stderr, "mega ft: cannot resume from %s\n", rp), 1;
                 fprintf(stderr, "mega ft: resumed from %s (step %lld)\n", rp, (long long)step0);
                 snprintf(last, sizeof last, "%s", rp);
-            } else if (nt_load_pt(ckpt, "ema_model", nullptr) != np) return fprintf(stderr, "mega ft: %s: not every parameter loaded\n", ckpt), 1;
+            } else if (nt_load_pt(ckpt, "ema_model", nullptr) != np - resenc_ctprior()) return fprintf(stderr, "mega ft: %s: not every parameter loaded\n", ckpt), 1;
             loaded = 1;
         }
         opt.lr = lr;

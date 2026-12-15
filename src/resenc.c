@@ -48,6 +48,12 @@ int resenc_params(nt *p, const char **names)
     return NREG;
 }
 int64_t resenc_count(void) { return NPAR; }
+int resenc_ctprior(void)   /* MEGA_CTPRIOR set (not 0): the CT-prior branch's 4 parameters, which no torch checkpoint holds */
+{
+    static int ctp = -1;
+    if (ctp < 0) { const char *e = getenv("MEGA_CTPRIOR"); ctp = e && strcmp(e, "0") ? 4 : 0; }
+    return ctp;
+}
 
 /* ---- layers ---- */
 static nt chanv(nt v, int rank)   /* [C] -> [1][C][1...] */
@@ -138,6 +144,29 @@ nt resenc_forward(const resenc_cfg *c, nt x, nt *heads)
     for (int h = 0; h < c->nheads; h++) {
         snprintf(nm, sizeof nm, "task_heads.%s", c->head[h]);
         heads[h] = conv3(lr, nm, c->hout[h], 1, 1, 1);
+    }
+    if (resenc_ctprior() && c->nheads) {   /* MEGA_CTPRIOR=1 (M4's CT-prior arm): the input and its 9^3 / 25^3 box means (separable, zero-padded) through
+                                 a per-voxel 3 -> 8 -> 1 MLP, added to the first head's logits; the last layer starts at zero (the net's
+                                 output unchanged at step 0): a direct path for coarse density, which the net's texture features miss */
+        static float box[25];   /* (box means as fixed separable convs: nt_avg_pool's 25-tap chains fused into one kernel past mcc's parameter limit) */
+        for (int i = 0; i < 25; i++) box[i] = 1.0f / 25;
+        static float box9[9];
+        for (int i = 0; i < 9; i++) box9[i] = 1.0f / 9;
+        nt f[3] = {x, x, x};
+        for (int q = 1; q < 3; q++) {
+            const int k = q == 1 ? 9 : 25;
+            for (int a = 0; a < 3; a++) {
+                int64_t ws[5] = {1, 1, 1, 1, 1};
+                int pp[3] = {0, 0, 0};
+                ws[2 + a] = k, pp[a] = k / 2;
+                f[q] = nt_conv(f[q], nt_input(NT_F32, 5, ws, k == 9 ? box9 : box), nullptr, pp, nullptr, 1);
+            }
+        }
+        nt z = nt_concat(3, f, 1);
+        nt w1 = P(5, (int64_t[]){8, 3, 1, 1, 1}, sqrt(2.0 / 3), "task_heads.ctprior.0.weight");
+        z = lrelu(nt_add(nt_conv(z, w1, nullptr, nullptr, nullptr, 1), chanv(P(1, (int64_t[]){8}, 0, "task_heads.ctprior.0.bias"), 5)));
+        nt w2 = P(5, (int64_t[]){1, 8, 1, 1, 1}, 0, "task_heads.ctprior.1.weight");
+        heads[0] = nt_add(heads[0], nt_add(nt_conv(z, w2, nullptr, nullptr, nullptr, 1), chanv(P(1, (int64_t[]){1}, 0, "task_heads.ctprior.1.bias"), 5)));
     }
     return lr;
 }

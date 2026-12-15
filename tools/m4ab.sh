@@ -2,14 +2,16 @@
 # m4ab.sh: M4's generalisation arms on the ink fine-tune, at equal steps against the A5 recipe (armA5's items, side 192, 3000 steps,
 # warmup 300, lr 3e-5 cosine to 1e-6, --aug-int 0.8, NWC_STORE_BF16=100; as tools/ftab.sh's crop192, which is ctl seed 7):
 #   ctl   the A5 recipe                 rc   + --aug-rc 0.5 (RandConv)       deg   + --aug-deg 0.5 (M1 degradation)
+#   degct deg + MEGA_CTPRIOR=1 (resenc's CT-prior branch: the CT and its 9^3 / 25^3 box means into the logits, in ft and infer)
 # each scored by val.sh (frag5 frag6 p4h ink9, k 2 AUC) at tile 256, plain and with test-time quantile matching (--qmatch to the
 # training items' distribution, /data/mega/ft/qref-armA5.txt from tools/qref.py): NAME-sSEED and NAME-sSEED-qm.
-# ARMS (default "ctl rc deg"), SEEDS (default "7 8").
+# ARMS (default "ctl rc deg"), SEEDS (default "7 8"); NOQM=1: no quantile-matched scoring.
 cd "$(dirname "$0")/.." || exit 1
 export MCUDA_DRIVER=libcuda NWC_TUNE=cached NWC_SEARCH=cached NWC_MCC=${MCCP:-$HOME/.local/mcc-e65fb69/mcc} NWC_CACHE=/data/nwc-warm NWC_STORE_BF16=100
 C=/data/mega/hf/ink_3d_dino_guided/ckpt_78k_fullsup.pth I=/data/mega/ft/items-armA5.tsv Q=/data/mega/ft/qref-armA5.txt
 for sd in ${SEEDS:-7 8}; do for a in ${ARMS:-ctl rc deg}; do
-  case $a in ctl) X= ;; rc) X="--aug-rc 0.5" ;; deg) X="--aug-deg 0.5" ;; *) echo "m4ab: unknown arm $a"; exit 2 ;; esac
+  export MEGA_CTPRIOR=0
+  case $a in ctl) X= ;; rc) X="--aug-rc 0.5" ;; deg) X="--aug-deg 0.5" ;; degct) X="--aug-deg 0.5" MEGA_CTPRIOR=1 ;; *) echo "m4ab: unknown arm $a"; exit 2 ;; esac
   N=m4$a-s$sd O=/data/mega/ft/m4$a-s$sd
   [ $a.$sd = ctl.7 ] && [ -f /data/mega/ft/crop192/eval-3000.nwc ] && { mkdir -p $O; [ -f $O/eval-3000.nwc ] || cp /data/mega/ft/crop192/eval-3000.nwc $O/; }
   mkdir -p $O
@@ -20,6 +22,6 @@ for sd in ${SEEDS:-7 8}; do for a in ${ARMS:-ctl rc deg}; do
     [ -f $O/ft-00003000.nwc ] && cp $O/ft-00003000.nwc $O/eval-3000.nwc; }
   [ -f $O/eval-3000.nwc ] || continue
   [ -f /data/mega/val/$N.txt ] || sh tools/val.sh $O/eval-3000.nwc $N "frag5 frag6 p4h ink9" > $O-eval.log 2>&1
-  [ -f /data/mega/val/$N-qm.txt ] || INFER_ARGS="--qmatch $Q" sh tools/val.sh $O/eval-3000.nwc $N-qm "frag5 frag6 p4h ink9" > $O-evalqm.log 2>&1
-  for v in $N $N-qm; do echo "$v $(grep -E "^==|k 2:" /data/mega/val/$v.txt | paste - - | awk '{printf "%s %s  ", $2, $(NF-11)}')"; done
+  [ -n "${NOQM:-}" ] || [ -f /data/mega/val/$N-qm.txt ] || INFER_ARGS="--qmatch $Q" sh tools/val.sh $O/eval-3000.nwc $N-qm "frag5 frag6 p4h ink9" > $O-evalqm.log 2>&1
+  for v in $N $([ -n "${NOQM:-}" ] || echo $N-qm); do echo "$v $(grep -E "^==|k 2:" /data/mega/val/$v.txt | paste - - | awk '{printf "%s %s  ", $2, $(NF-11)}')"; done
 done; done
