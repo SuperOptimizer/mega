@@ -346,7 +346,7 @@ static int cmd_bench(int argc, char **argv)
 }
 
 /* ---- mega ft: M4's ink-head fine-tune of the dino_guided net on soft 3D targets ----
-   mega ft CKPT ITEMS.tsv OUTDIR [--side S] [--batch B] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--ckpt-min M] [--seed S] [--until N] [--aug-int P] [--aug-rc P] [--aug-deg P] [--lr-backbone F] [--lr-decoder F] [--upres PAIRS] [--up-every K] [--up-w W] [--up-grad G]
+   mega ft CKPT ITEMS.tsv OUTDIR [--side S] [--batch B] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--ckpt-min M] [--seed S] [--until N] [--aug-int P] [--aug-rc P] [--aug-deg P] [--lr-backbone F] [--lr-decoder F] [--upres PAIRS] [--up-every K] [--up-w W] [--up-grad G] [--aug-inv P] [--aug-illum P] [--aug-blank P] [--label-smooth L]
    (--aug-int P: with probability P a crop's normalised CT gets a random contrast (x0.75..1.25), brightness (+-0.1), curvature
    (+-0.15 v^2) and gaussian noise (sd 0..0.08): the fragments' DLS, the M1-degraded ESRF boxes and real 9 um scans differ in these)
    (CKPT: dino_guided's torch checkpoint (base dg), tools/wsmextract.py's WSM v2 file (base wsm2: resenc.c's WSM net, a new ink
@@ -356,6 +356,9 @@ static int cmd_bench(int argc, char **argv)
    line: tools/pair's bulk pairs) adds the up-res task every --up-every K (2) steps: WSM's own decoder (pretrained, lr x --lr-decoder,
    0.3) to 32 channels at 9 um, a 64^3 window at a pair's sub-window, megadv's uphr stages to 256^3 at 4x; the loss --up-w (1) x
    (L1 + --up-grad (0.5) x the finite differences' L1) on the 2.4 um CT standardised by its own mean / std)
+   (ink_9um's recipe pieces: --aug-inv P intensity inversion about the crop's mean, --aug-illum P a smooth random gain field and
+   per-slice gain, --aug-blank P 1-3 boxes set to the mean, --label-smooth L on the BCE term; MEGA_NORM=mad: the base's input
+   normalisation replaced by clip to p1 / p99, then (v - median) / max(1.4826 MAD, 1))
    (--until N: stop, with a checkpoint, at global step N; the schedules still span --steps: a long run in slices)
    ITEMS.tsv (tab-separated, # comments): name, vol9 zarr (u8 CT at ~9.4 um), target zarr (u8), confidence zarr or -, weight, encoding:
      irt   tools/irtarget.py's: 0 = no target (not trained on), 1..255 = ink (v - 1) / 254
@@ -434,7 +437,7 @@ static int64_t ft_newest(const char *dir, char *path, size_t pn)
 typedef struct {
     ftitem *it;
     int ni, B;
-    double wsum, augi, augrc, augdeg;
+    double wsum, augi, augrc, augdeg, augv, augl, augb;
     int64_t S;
     uint64_t seed;
     float *x[2], *t[2], *m[2], *tmp, *nz;
@@ -518,6 +521,62 @@ static void ft_degrade(float *a, int64_t S, uint64_t *s, float *tmp, float *nz)
     q = sqrt(q / (double)n);
     for (int64_t i = 0; i < n; i++) a[i] += (float)(sd * nz[i] / (q > 0 ? q : 1));
 }
+/* ink_9um's InhomogeneousSliceIllumination, in 3D: the crop times a smooth random gain field (1 + a f, f a 4^3 grid of U(-1, 1)
+   upsampled trilinearly, a in [0.1, 0.4]) plus a per-z-slice gain (1 +- 0.1, smoothed over 8 slices); about the crop's mean */
+static void ft_illum(float *x, int64_t S, uint64_t *seed)
+{
+    float g[4][4][4], zs[1024];
+    const double a = 0.1 + 0.3 * ft_u(seed);
+    for (int i = 0; i < 64; i++) (&g[0][0][0])[i] = (float)(2 * ft_u(seed) - 1);
+    for (int64_t z = 0; z < S && z < 1024; z++) zs[z] = (float)(0.2 * ft_u(seed) - 0.1);
+    for (int pass = 0; pass < 3; pass++)
+        for (int64_t z = 1; z < S && z < 1024; z++) zs[z] = 0.6f * zs[z - 1] + 0.4f * zs[z];
+    double mu = 0;
+    const int64_t n = S * S * S;
+    for (int64_t i = 0; i < n; i++) mu += x[i];
+    mu /= (double)n;
+    for (int64_t z = 0; z < S; z++) {
+        const double fz = 3.0 * (double)z / (double)(S - 1);
+        const int z0 = fz >= 3 ? 2 : (int)fz;
+        const double wz = fz - z0;
+        for (int64_t y = 0; y < S; y++) {
+            const double fy = 3.0 * (double)y / (double)(S - 1);
+            const int y0 = fy >= 3 ? 2 : (int)fy;
+            const double wy = fy - y0;
+            for (int64_t xx = 0; xx < S; xx++) {
+                const double fx = 3.0 * (double)xx / (double)(S - 1);
+                const int x0 = fx >= 3 ? 2 : (int)fx;
+                const double wx = fx - x0;
+                double f = 0;
+                for (int c = 0; c < 8; c++) {
+                    const int dz = c >> 2, dy = (c >> 1) & 1, dx = c & 1;
+                    f += (dz ? wz : 1 - wz) * (dy ? wy : 1 - wy) * (dx ? wx : 1 - wx) * g[z0 + dz][y0 + dy][x0 + dx];
+                }
+                float *v = &x[(z * S + y) * S + xx];
+                *v = (float)(mu + (*v - mu) * (1 + a * f) * (1 + zs[z < 1024 ? z : 1023]));
+            }
+        }
+    }
+}
+/* ink_9um's BlankRectangle: 1 to 3 boxes (each side 10-40% of the crop) set to the crop's mean */
+static void ft_blank(float *x, int64_t S, uint64_t *seed)
+{
+    const int64_t n = S * S * S;
+    double mu = 0;
+    for (int64_t i = 0; i < n; i++) mu += x[i];
+    mu /= (double)n;
+    const int nb = 1 + (int)(rng(seed) % 3);
+    for (int k = 0; k < nb; k++) {
+        int64_t lo[3], hi[3];
+        for (int a = 0; a < 3; a++) {
+            const int64_t w = (int64_t)((0.1 + 0.3 * ft_u(seed)) * (double)S);
+            lo[a] = (int64_t)(rng(seed) % (uint64_t)(S - w + 1)), hi[a] = lo[a] + w;
+        }
+        for (int64_t z = lo[0]; z < hi[0]; z++)
+            for (int64_t y = lo[1]; y < hi[1]; y++)
+                for (int64_t xx = lo[2]; xx < hi[2]; xx++) x[(z * S + y) * S + xx] = (float)mu;
+    }
+}
 static int ft_fill(ftfill *F, float *x, float *t, float *m)
 {
     const int64_t S = F->S, n = S * S * S;
@@ -551,6 +610,15 @@ static int ft_fill(ftfill *F, float *x, float *t, float *m)
         }
         if (F->augdeg > 0 && ft_u(seed) < F->augdeg) ft_degrade(x + b * n, S, seed, F->tmp, F->nz);
         if (F->augrc > 0 && ft_u(seed) < F->augrc) ft_randconv(x + b * n, S, seed, F->tmp);
+        if (F->augl > 0 && ft_u(seed) < F->augl) ft_illum(x + b * n, S, seed);
+        if (F->augv > 0 && ft_u(seed) < F->augv) {   /* intensity inversion about the crop's mean (ink_9um's InvertImageTransform) */
+            float *xb = x + b * n;
+            double mu = 0;
+            for (int64_t i = 0; i < n; i++) mu += xb[i];
+            mu /= (double)n;
+            for (int64_t i = 0; i < n; i++) xb[i] = (float)(2 * mu - xb[i]);
+        }
+        if (F->augb > 0 && ft_u(seed) < F->augb) ft_blank(x + b * n, S, seed);
         if (nt_arr_read(I->tg, cr, NT_D_U8, F->u)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), -1;
         if (I->cf && nt_arr_read(I->cf, cr, NT_D_U8, F->uc)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), -1;
         float *tb = t + b * n, *mb = m + b * n;
@@ -738,7 +806,7 @@ static int cmd_ft(int argc, char **argv)
     const char *ckpt = argv[2], *out = argv[4];
     int64_t S = 192, steps = 20000, warm = 500, until = -1;
     int B = 1;
-    double lr0 = 1e-4, lr1 = 1e-6, ckmin = 30, augi = 0, augrc = 0, augdeg = 0, bbm = 0.1, dlm = 0.3, upw = 1, upg = 0.5;
+    double lr0 = 1e-4, lr1 = 1e-6, ckmin = 30, augi = 0, augrc = 0, augdeg = 0, bbm = 0.1, dlm = 0.3, upw = 1, upg = 0.5, augv = 0, augl = 0, augb = 0, lsm = 0;
     const char *upf = nullptr;
     int upk = 2;
     uint64_t seed = 0x9E3779B97F4A7C15ull;
@@ -757,6 +825,10 @@ static int cmd_ft(int argc, char **argv)
         else if (!strcmp(a, "--aug-deg")) augdeg = atof(v);
         else if (!strcmp(a, "--lr-backbone")) bbm = atof(v);
         else if (!strcmp(a, "--lr-decoder")) dlm = atof(v);
+        else if (!strcmp(a, "--aug-inv")) augv = atof(v);
+        else if (!strcmp(a, "--aug-illum")) augl = atof(v);
+        else if (!strcmp(a, "--aug-blank")) augb = atof(v);
+        else if (!strcmp(a, "--label-smooth")) lsm = atof(v);
         else if (!strcmp(a, "--upres")) upf = v;
         else if (!strcmp(a, "--up-every")) upk = atoi(v);
         else if (!strcmp(a, "--up-w")) upw = atof(v);
@@ -795,13 +867,14 @@ static int cmd_ft(int argc, char **argv)
         char bp[1100];
         snprintf(bp, sizeof bp, "%s/base.txt", out);
         FILE *bf = fopen(bp, "w");
-        if (bf) fprintf(bf, "%s\n", mega_base_name()), fclose(bf);
+        const char *nmz = getenv("MEGA_NORM");
+        if (bf) fprintf(bf, "%s%s\n", mega_base_name(), nmz && !strcmp(nmz, "mad") ? " mad" : ""), fclose(bf);
         fprintf(stderr, "mega ft: base %s%s\n", (const char *[]){"dg (dino_guided ResEnc)", "wsm2 (the full winding surface model v2 + ink head)",
                 "wsmb (WSM v2 backbone + mega's arm B decoder, ink head)"}[mega_wsm()],
                 mega_wsm() ? (bbm != 1 ? ", backbone lr x the --lr-backbone factor" : "") : "");
     }
     const int64_t n = S * S * S, nb = (int64_t)B * n;
-    ftfill F = {.it = it, .ni = ni, .B = B, .wsum = wsum, .augi = augi, .augrc = augrc, .augdeg = augdeg, .S = S, .tmp = malloc(sizeof(float) * (size_t)n),
+    ftfill F = {.it = it, .ni = ni, .B = B, .wsum = wsum, .augi = augi, .augrc = augrc, .augdeg = augdeg, .augv = augv, .augl = augl, .augb = augb, .S = S, .tmp = malloc(sizeof(float) * (size_t)n),
                 .nz = malloc(sizeof(float) * (size_t)n), .u = malloc((size_t)n),
                 .uc = malloc((size_t)n)};
     for (int s2 = 0; s2 < 2; s2++)
@@ -865,7 +938,10 @@ static int cmd_ft(int argc, char **argv)
         if (doi) {
             MEGA_NO_INK = 0;
             resenc_forward(c, nt_input(NT_F32, 5, (int64_t[]){B, 1, S, S, S}, x), h);
-            l = nt_soft_bce_dice(h[0], nt_input(NT_F32, 5, (int64_t[]){B, 1, S, S, S}, t), nt_input(NT_F32, 4, (int64_t[]){B, S, S, S}, m), 1.0, 1.0);   /* (mask [N][spatial]) */
+            nt tt = nt_input(NT_F32, 5, (int64_t[]){B, 1, S, S, S}, t), mm = nt_input(NT_F32, 4, (int64_t[]){B, S, S, S}, m);   /* (mask [N][spatial]) */
+            if (lsm > 0)   /* --label-smooth L: the BCE term's target t (1 - L) + L / 2 (ink_9um's 0.5: 0.25 .. 0.75), the Dice term's t as it is */
+                l = nt_add(nt_soft_bce_dice(h[0], nt_adds(nt_muls(tt, 1 - lsm), lsm / 2), mm, 1.0, 0.0), nt_soft_bce_dice(h[0], tt, mm, 0.0, 1.0));
+            else l = nt_soft_bce_dice(h[0], tt, mm, 1.0, 1.0);
         }
         if (dou) {
             MEGA_NO_INK = 1;

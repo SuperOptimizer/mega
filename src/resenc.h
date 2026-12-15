@@ -39,6 +39,7 @@ void wsm_norm(const uint8_t *u, int64_t n, float *dst);   /* standardise(): (v -
 int wsm_load_torch(const char *ckpt);                     /* tools/wsmextract.py's file into everything but heads.ink */
 int wsm_group(int i);   /* parameter i (resenc_params' order): 1 backbone.*, 2 decoder.* (WSM's), 0 new */
 extern nt WSM_FEAT, WSM_TOK;
+extern nt WSM_Y24, WSM_Y48, WSM_Y96;   /* mega_wsm_dec's levels: y_24 [B][256][S/8^3], y_48 [128][S/4^3], y_96 [64][S/2^3] (atlas_surface's names) */
 extern int MEGA_NO_INK;   /* wsmb: resenc_forward stops after the backbone (heads[0] null) */
 nt mega_wsm_dec(void);    /* WSM's CleanTrilinearDecoder on the last forward's backbone -> [B][32][S^3] */
 const char *mega_base_name(void);              /* dg, wsm2 or wsmb */

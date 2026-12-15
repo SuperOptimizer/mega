@@ -230,7 +230,9 @@ void mega_set_base(const char *ckpt)
     snprintf(sl ? sl + 1 : d, sizeof d - (size_t)(sl ? sl + 1 - d : 0), "base.txt");
     FILE *f = fopen(d, "r");
     if (f) {
-        if (fscanf(f, "%31s", b) == 1) BASE = base_of(b);
+        char nm[32] = "";
+        if (fscanf(f, "%31s %31s", b, nm) >= 1) BASE = base_of(b);
+        if (!strcmp(nm, "mad")) setenv("MEGA_NORM", "mad", 0);   /* (base.txt's second word: the input normalisation it trained with) */
         fclose(f);
         return;
     }
@@ -250,8 +252,37 @@ void wsm_norm(const uint8_t *u, int64_t n, float *dst)
     const double is = 1 / (sd > 1 ? sd : 1);
     for (int64_t i = 0; i < n; i++) dst[i] = (float)((u[i] - mu) * is);
 }
+static void mad_norm(const uint8_t *u, int64_t n, float *dst)   /* MEGA_NORM=mad: ink_9um's robust_mad */
+{
+    int64_t c[256] = {0};
+    for (int64_t i = 0; i < n; i++) c[u[i]]++;
+    int p1 = 0, p99 = 255, med = 0;
+    int64_t a = 0;
+    for (int v = 0; v < 256; v++) {
+        if (a <= n / 100 && a + c[v] > n / 100) p1 = v;
+        if (a <= n / 2 && a + c[v] > n / 2) med = v;
+        if (a <= n - n / 100 - 1 && a + c[v] > n - n / 100 - 1) p99 = v;
+        a += c[v];
+    }
+    int64_t d[256] = {0};
+    for (int v = 0; v < 256; v++) d[abs(v - med)] += c[v];
+    int mad = 0;
+    a = 0;
+    for (int v = 0; v < 256; v++) {
+        if (a <= n / 2 && a + d[v] > n / 2) { mad = v; break; }
+        a += d[v];
+    }
+    const double is = 1 / fmax(1.4826 * mad, 1);
+    for (int64_t i = 0; i < n; i++) {
+        const int v = u[i] < p1 ? p1 : u[i] > p99 ? p99 : u[i];
+        dst[i] = (float)((v - med) * is);
+    }
+}
 void net_norm(const uint8_t *u, int64_t n, float *dst)
 {
+    static int mad = -1;
+    if (mad < 0) { const char *e = getenv("MEGA_NORM"); mad = e && !strcmp(e, "mad"); }
+    if (mad) { mad_norm(u, n, dst); return; }
     if (mega_wsm()) wsm_norm(u, n, dst);
     else resenc_norm_pct(u, n, dst, 1.0, 99.0);
 }
@@ -423,7 +454,7 @@ nt mega_uphr(nt feat, const int32_t *zyx)
     w = bstage(bstage(w, nullptr, "up.s0", 32), nullptr, "up.s1", 16);
     return bconv(w, "up.head", 1, 1);
 }
-nt WSM_FEAT, WSM_TOK, WSM_SK0, WSM_SK1, WSM_SK2, WSM_X;
+nt WSM_FEAT, WSM_TOK, WSM_SK0, WSM_SK1, WSM_SK2, WSM_X, WSM_Y24, WSM_Y48, WSM_Y96;
 int MEGA_NO_INK;   /* wsmb: the forward stops at the backbone (an up-res step) */
 nt mega_wsm_dec(void);
 /* the last forward's 192^3 decoder features and normed patch tokens (the check) */
@@ -477,5 +508,6 @@ nt mega_wsm_dec(void)
     nt y48 = wblock(nt_concat(2, (nt[]){wup2(wproj(y24, "decoder.proj_24", 128)), wproj(sk[2], "decoder.skip2_proj", 128)}, 1), "decoder.block_48", 128);
     nt y96 = wblock(nt_concat(2, (nt[]){wup2(wproj(y48, "decoder.proj_48", 64)), wproj(sk[1], "decoder.skip1_proj", 64)}, 1), "decoder.block_96", 64);
     nt s0 = wproj(nt_concat(2, (nt[]){sk[0], x}, 1), "decoder.skip0_proj", 32);
+    WSM_Y24 = y24, WSM_Y48 = y48, WSM_Y96 = y96;
     return WSM_FEAT = wblock(nt_concat(2, (nt[]){wup2(wproj(y96, "decoder.proj_96", 32)), s0}, 1), "decoder.block_192", 32);
 }
