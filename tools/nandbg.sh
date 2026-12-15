@@ -22,6 +22,7 @@ for i in 1 2 3 4 5; do
     curl -sfL -C - --retry 3 -o "$INIT" "$INITURL" || true
 done
 [ "$(wc -c < "$INIT")" = $INITSZ ] || { log "init incomplete"; exit 1; }
+log "mega $(git rev-parse --short HEAD), nwc $(git -C third_party/nwc rev-parse --short HEAD), built, init ok"
 TH=$(($(nproc) - 4)); [ "$TH" -ge 4 ] || TH=4
 ( while :; do
     build/mega feed data/sslsources.tsv $NDR/feed --b 1 --k 1 --queue 32 --pool 48 --threads "$TH" --fetch 8 \
@@ -43,8 +44,10 @@ arm() {
     if [ -n "${PRE:-}" ]; then cp "$PRE" "$d/ssl-00000000.nwc"; fi
     t0=$(date +%s)
     # shellcheck disable=SC2086
-    env -u TRAIN_RESUME_URL NWC_CKPT_DIR=$d $e $MD train "$INIT" --global 8 --steps 300 $XA --until "$U" --ckpt-min 100000 "$@" > "$d/log" 2>&1
-    rc=$?
+    log "arm $n: start"
+    : > "$d/log"; ( tail -n 0 -F "$d/log" 2>/dev/null | grep --line-buffered -E '^step |nancheck|rror|nwc plan' | cut -c1-200 | sed -u "s/^/  $n live: /" ) & TP=$!
+    env -u TRAIN_RESUME_URL NWC_CKPT_DIR=$d $e $MD train "$INIT" --global 8 --steps 300 $XA --until "$U" --ckpt-min 100000 "$@" >> "$d/log" 2>&1
+    rc=$?; sleep 1; kill $TP 2>/dev/null
     log "arm $n [$e ] $*: rc $rc, $(($(date +%s) - t0)) s"
     grep -E '^step |nancheck|rror|resumed' "$d/log" | head -n 16 | cut -c1-200 | sed "s/^/  $n: /"
     [ $rc = 0 ] || tail -n 4 "$d/log" | cut -c1-200 | sed "s/^/  $n: /"
