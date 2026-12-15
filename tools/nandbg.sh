@@ -9,6 +9,10 @@ log() { echo "nandbg $(date '+%H:%M:%S'): $*"; }
 INIT=/root/init/teacher_step_640000.pt INITSZ=642926527
 INITURL=https://huggingface.co/scrollprize/dinovol_8um_ps192_102126/resolve/main/teacher_step_640000.pt
 mkdir -p /root/init /root/feed /root/feedcache /root/nd
+want=$(git rev-parse HEAD:third_party/nwc)   # (the nwc checkout made to match the pin: see tools/m3.sh step 1)
+[ "$(git -C third_party/nwc rev-parse HEAD 2>/dev/null)" = "$want" ] || { log "nwc checkout was $(git -C third_party/nwc rev-parse HEAD 2>/dev/null), the pin $want"
+    git submodule update --init third_party/nwc > /dev/null 2>&1 || { git -C third_party/nwc fetch -q origin "$want" && git -C third_party/nwc checkout -q "$want"; }; }
+[ "$(git -C third_party/nwc rev-parse HEAD 2>/dev/null)" = "$want" ] || { log "nwc is not the pin"; exit 1; }
 M=$(readlink -f "${NWC_MCC:-/root/mcc}")
 make -s -j"$(nproc)" MCC="$M" > /root/nd/build.log 2>&1 && make -s -C third_party/nwc -j"$(nproc)" MCC="$M" build/examples/megadv >> /root/nd/build.log 2>&1 ||
     { log "build failed"; tail -20 /root/nd/build.log; exit 1; }

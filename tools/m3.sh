@@ -30,7 +30,17 @@ if [ -f "$CK/.m3name" ] && [ "$(cat "$CK/.m3name")" != "$NAME" ]; then
 fi
 echo "$NAME" > "$CK/.m3name"
 export MCUDA_SASS_FALLBACKS=${MCUDA_SASS_FALLBACKS:-$CK/sass-fallbacks.log}   # (a950's audit; comes back with the checkpoints)
-# 1. build
+# 1. build (the nwc checkout made to match the pin first: a reused instance's clone kept an older nwc - megadv built from it
+#    lacked the pin's feed crop and exited 2, "layout.json does not match this run", jobs 467-477)
+want=$(git rev-parse HEAD:third_party/nwc) have=$(git -C third_party/nwc rev-parse HEAD 2>/dev/null || echo none)
+if [ "$want" != "$have" ]; then
+    log "nwc checkout was $have, the pin is $want: updating"
+    git submodule update --init third_party/nwc > /dev/null 2>&1 ||
+        { git -C third_party/nwc fetch -q origin "$want" && git -C third_party/nwc checkout -q "$want"; }
+fi
+have=$(git -C third_party/nwc rev-parse HEAD 2>/dev/null || echo none)
+[ "$want" = "$have" ] || { log "nwc checkout $have is not the pin $want"; exit 1; }
+log "mega $(git rev-parse --short HEAD), nwc $(git -C third_party/nwc rev-parse --short HEAD) (the pin)"
 M=$(readlink -f "${NWC_MCC:-/root/mcc}")
 make -s -j"$(nproc)" MCC="$M" > /root/m3-build.log 2>&1 && make -s -C third_party/nwc -j"$(nproc)" MCC="$M" build/examples/megadv >> /root/m3-build.log 2>&1 ||
     { log "build failed (/root/m3-build.log)"; tail -20 /root/m3-build.log; exit 1; }
