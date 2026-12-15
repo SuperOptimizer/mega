@@ -52,9 +52,12 @@ trap 'exit 143' INT TERM   # (the EXIT trap cleans up; a TERM trap alone would r
 # 4. the feed (B = one sample a replica: a file is a micro-batch of NWC_DEVICES samples)
 ND=${NWC_DEVICES:-$(nvidia-smi -L 2>/dev/null | grep -c '^GPU')}; [ "$ND" -ge 1 ] || ND=1; export NWC_DEVICES=$ND
 TH=${M3_FEED_THREADS:-$(($(nproc) - 4))}; [ "$TH" -ge 4 ] || TH=4
+# (M3_FEED_SEED: a fixed feed seed for comparisons; a DiLoCo worker adds its id's hash, so the workers see different samples)
+FSEED=${M3_FEED_SEED:-$(date +%s)}
+[ -n "${M3_H:-}" ] && [ -n "${M3_FEED_SEED:-}" ] && FSEED=$((FSEED + $(echo "${M3_WID:-$(hostname)}" | cksum | cut -d' ' -f1) % 100000))
 ( while :; do
     build/mega feed data/sslsources.tsv /root/feed --b "$ND" --k 1 --queue 32 --pool 48 --threads "$TH" --fetch 8 \
-        --deg data/degmodel-v1.json --cache /root/feedcache --log "$CK/boxes.log" --seed "$(date +%s)" >> /root/feed.log 2>&1
+        --deg data/degmodel-v1.json --cache /root/feedcache --log "$CK/boxes.log" --seed "$FSEED" >> /root/feed.log 2>&1
     echo "m3: feed ended ($?), restarting" >> /root/feed.log; sleep 5
   done ) &
 FP=$!
