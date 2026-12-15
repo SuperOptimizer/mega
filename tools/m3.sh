@@ -62,6 +62,7 @@ if [ -n "$R" ] && [ -s "${HF_TOKEN_FILE:-/root/.hf_token}" ]; then
         else log "nothing in $R/$NAME: from the init"; fi
     fi
 fi
+UP=
 trap 'kill $FP $UP 2>/dev/null; rm -f $HH' EXIT
 trap 'exit 143' INT TERM   # (the EXIT trap cleans up; a TERM trap alone would run and let the script go on)
 # 4. the feed (B = one sample a replica: a file is a micro-batch of NWC_DEVICES samples)
@@ -93,8 +94,10 @@ if [ -n "${M3_H:-}" ]; then
     if [ -z "$g" ]; then
         log "round 0: no global weights yet: making them"
         env -u TRAIN_RESUME_URL NWC_CKPT_DIR=$RD/g0 MEGA_RUN=$NAME $MD train "$INIT" --global "$G" --steps "$STEPS" --until 0 --save-start 1 ${M3_ARGS:-} > $RD/g0.log 2>&1 &&
-            build/mega diloco init $RD/g0/ssl-00000000.nwc $RD/global.nwc && [ -z "$(newest)" ] &&
-            sh tools/hfput.sh "$R" "$NAME/global-000000.nwc" $RD/global.nwc >> $RD/up.log 2>&1 || { log "round 0 failed ($RD/g0.log)"; exit 1; }
+            build/mega diloco init $RD/g0/ssl-00000000.nwc $RD/global.nwc || { log "round 0 failed ($RD/g0.log)"; tail -n 6 $RD/g0.log; exit 1; }
+        # (workers starting together all make round 0: the first to upload wins, the others take its weights)
+        if [ -z "$(newest)" ]; then sh tools/hfput.sh "$R" "$NAME/global-000000.nwc" $RD/global.nwc >> $RD/up.log 2>&1 || { log "round 0: upload failed"; exit 1; }
+        else log "round 0: another worker's global weights are up: taking those"; fi
     fi
     while :; do
         g=$(newest); [ -n "$g" ] || { sleep 30; continue; }
