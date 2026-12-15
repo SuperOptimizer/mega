@@ -3,7 +3,7 @@
 # `mega infer` over each item (one gpurun -g mega call each, in a 60G systemd scope), then tools/fragscore.py (thin slab, k 0..4).
 # ITEMS (default "frag5 frag6 p4h"): frag5 / frag6 = fragments 5-6 (DLS 7.91 um -> 9.362 um, /data/mega/frag/fragN);
 # p4h = the Paris 4 held-out band's boxes (ESRF 2.4 um -> 9.362 um by M1, /data/mega/p4h/bK), pooled; ink9 = the official ink_9um
-# validation-mask segments on real 9.362 um scans (tools/ink9prep.py, /data/mega/ink9/CASE), pooled: PHerc0139 w016 and PHerc0814
+# validation-mask segments on real 9.362 um scans (tools/ink9prep.py, /data/mega/ink9/CASE): PHerc0814
 # 46527 (PHerc1667's degraded boxes left out: its labels peak > 8 voxels off, tools/ink9check.py, 2026-12-14); each item's k 2
 # AUC also to /data/mega/val/NAME.items.txt (the two scrolls disagree: pooled hides it).
 # Predictions go to <item>/pred-NAME; the table to /data/mega/val/NAME.txt. INFER_ARGS: added to `mega infer` (e.g. "--step 0.75").
@@ -27,7 +27,8 @@ for it in $ITEMS; do
     frag5|frag6) run $D/frag/$it; set -- $D/frag/$it $D/frag/$it/pred-$N ;;
     p4h) set --; for b in $D/p4h/b*/; do run ${b%/}; set -- "$@" ${b%/} ${b%/}/pred-$N; done ;;
     ink9) set --; for b in $D/ink9/*/; do [ -f ${b}surf.npz ] || continue
-              case $b in *pherc1667*) continue ;; esac   # (PHerc1667's labels sit > 8 voxels off its degraded boxes: tools/ink9check.py)
+              case $b in *pherc1667*|*pherc0139*) continue ;; esac   # (PHerc1667's labels sit > 8 voxels off its degraded boxes:
+              # tools/ink9check.py; PHerc0139 w016 is two small patches of one letter each, no transform-stable signal: tools/yardcheck.py)
               run ${b%/}; set -- "$@" ${b%/} ${b%/}/pred-$N
               echo "   $(basename $b): $(nice $PY tools/fragscore.py ${b%/} ${b%/}/pred-$N --k 2 | grep -oE "AUC [0-9.]+")" >> $D/val/$N.items.txt; done ;;
     esac

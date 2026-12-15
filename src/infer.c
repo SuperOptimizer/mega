@@ -42,6 +42,44 @@ void teacher_run(const char *ckpt, const float *x, int64_t T, float *out)
     nt_step_end();
 }
 
+const uint8_t *INFER_LUT;
+/* the item's nonzero CT distribution (64-deep slabs every 192 z, whole y x) matched to REF's quantiles (a text file: 1001 values, the
+   reference's 0.0 .. 100.0 % quantiles of its nonzero u8 voxels): lut[v] = Qref(F_item(v)), 0 kept 0 (outside the scan) */
+int qmatch_lut(nt_arr *a, const int64_t o[3], const int64_t n[3], const char *ref, uint8_t lut[256])
+{
+    double q[1001];
+    FILE *f = fopen(ref, "r");
+    if (!f) return fprintf(stderr, "mega: --qmatch: cannot read %s\n", ref), -1;
+    int nq = 0;
+    while (nq < 1001 && fscanf(f, "%lf", &q[nq]) == 1) nq++;
+    fclose(f);
+    if (nq != 1001) return fprintf(stderr, "mega: --qmatch: %s holds %d values, not 1001\n", ref, nq), -1;
+    double h[256] = {0};
+    const int64_t dz = n[0] < 64 ? n[0] : 64;
+    uint8_t *u = malloc((size_t)(dz * n[1] * n[2]));
+    for (int64_t z = 0; z + dz <= n[0]; z += 192) {
+        const int64_t c[6] = {o[0] + z, o[1], o[2], dz, n[1], n[2]};
+        if (nt_arr_read(a, c, NT_D_U8, u)) { free(u); return fprintf(stderr, "mega: --qmatch: read: %s\n", nt_data_error()), -1; }
+        for (int64_t i = 0; i < dz * n[1] * n[2]; i++) h[u[i]]++;
+    }
+    free(u);
+    double tot = 0;
+    for (int v = 1; v < 256; v++) tot += h[v];
+    if (tot <= 0) return fprintf(stderr, "mega: --qmatch: no nonzero voxels\n"), -1;
+    lut[0] = 0;
+    double c = 0;
+    for (int v = 1; v < 256; v++) {
+        const double F = (c + 0.5 * h[v]) / tot, x = F * 1000;
+        c += h[v];
+        const int i0 = x >= 1000 ? 999 : (int)x;
+        const double r = q[i0] + (x - i0) * (q[i0 + 1] - q[i0]);
+        const long lv = lround(r);
+        lut[v] = (uint8_t)(lv < 1 ? 1 : lv > 255 ? 255 : lv);
+    }
+    fprintf(stderr, "mega: --qmatch %s: the item's 32 / 64 / 128 / 192 -> %d / %d / %d / %d\n", ref, lut[32], lut[64], lut[128], lut[192]);
+    return 0;
+}
+
 /* ---- the windows' reads, on a thread ahead of the GPU ---- */
 typedef struct {
     int64_t w;      /* the window (in z, y, x order) this buffer holds; -1 none */
@@ -72,6 +110,7 @@ static void read_window(reader *r, int64_t w, wbuf *b)
     int64_t nz = 0;
     for (int64_t i = 0; i < T3; i++) nz += b->u[i] != 0;
     if (nz < T3 / 200) { b->skip = 1; return; }   /* outside the scan's mask (zeros): no papyrus to read */
+    if (INFER_LUT) for (int64_t i = 0; i < T3; i++) b->u[i] = INFER_LUT[b->u[i]];
     resenc_norm_pct(b->u, T3, b->x, 1.0, 99.0);
 }
 static void *reader_main(void *p)

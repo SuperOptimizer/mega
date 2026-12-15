@@ -111,17 +111,24 @@ static void sig_range(int64_t lo, int64_t hi, void *p)
 /* the teacher's ink probability (x 255, u8, zstd) over a whole u8 array, or a box of it: for the validation harness */
 static int cmd_infer(int argc, char **argv)
 {
-    if (argc < 5) return fprintf(stderr, "usage: mega infer CKPT ZARR OUTDIR [--box Z Y X DZ DY DX] [--tile T] [--step F]\n"), 2;
+    if (argc < 5) return fprintf(stderr, "usage: mega infer CKPT ZARR OUTDIR [--box Z Y X DZ DY DX] [--tile T] [--step F] [--qmatch REF]\n"), 2;
     nt_arr *a = nt_arr_open(argv[3]);
     if (!a) return fprintf(stderr, "mega: %s: %s\n", argv[3], nt_data_error()), 1;
     int64_t o[3] = {0, 0, 0}, n[3], T = 256;
+    const char *qm = nullptr;
     double step = 0.75;   /* (0.5 vs 0.75 on the harness: same AUC within noise, ~3x fewer windows; mega 2026-12-14) */
     nt_arr_shape(a, n);
     for (int i = 5; i < argc; i++) {
         if (!strcmp(argv[i], "--box") && i + 6 < argc) for (int k = 0; k < 6; k++) (k < 3 ? o : n)[k % 3] = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--tile") && i + 1 < argc) T = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--step") && i + 1 < argc) step = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--qmatch") && i + 1 < argc) qm = argv[++i];
         else return fprintf(stderr, "mega infer: unknown %s\n", argv[i]), 2;
+    }
+    static uint8_t lut[256];
+    if (qm) {
+        if (qmatch_lut(a, o, n, qm, lut)) return 1;
+        INFER_LUT = lut;
     }
     const int64_t N = n[0] * n[1] * n[2];
     float *y = malloc(sizeof *y * (size_t)N);
@@ -275,7 +282,7 @@ static int cmd_bench(int argc, char **argv)
 }
 
 /* ---- mega ft: M4's ink-head fine-tune of the dino_guided net on soft 3D targets ----
-   mega ft CKPT ITEMS.tsv OUTDIR [--side S] [--batch B] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--ckpt-min M] [--seed S] [--until N] [--aug-int P]
+   mega ft CKPT ITEMS.tsv OUTDIR [--side S] [--batch B] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--ckpt-min M] [--seed S] [--until N] [--aug-int P] [--aug-rc P] [--aug-deg P]
    (--aug-int P: with probability P a crop's normalised CT gets a random contrast (x0.75..1.25), brightness (+-0.1), curvature
    (+-0.15 v^2) and gaussian noise (sd 0..0.08): the fragments' DLS, the M1-degraded ESRF boxes and real 9 um scans differ in these)
    (--until N: stop, with a checkpoint, at global step N; the schedules still span --steps: a long run in slices)
@@ -356,15 +363,90 @@ static int64_t ft_newest(const char *dir, char *path, size_t pn)
 typedef struct {
     ftitem *it;
     int ni, B;
-    double wsum, augi;
+    double wsum, augi, augrc, augdeg;
     int64_t S;
     uint64_t seed;
-    float *x[2], *t[2], *m[2], *tmp;
+    float *x[2], *t[2], *m[2], *tmp, *nz;
     uint8_t *u, *uc;
     int ready[2], stop, err;
     pthread_mutex_t mu;
     pthread_cond_t cv;
 } ftfill;
+static double ft_u(uint64_t *s) { return (double)(rng(s) % 1000000) / 1e6; }
+static double ft_g(uint64_t *s) { double g = 0; for (int k = 0; k < 4; k++) g += (double)(rng(s) & 0xFFFF) / 65536.0; return (g - 2.0) * 1.7320508; }
+/* a separable gaussian blur of a [S][S][S] array along axis ax (0 z, 1 y, 2 x), sigma sg voxels (radius 3 sg, at most 4), clamped */
+static void ft_blur1(float *a, int64_t S, int ax, double sg, float *tmp)
+{
+    if (sg < 0.05) return;
+    int R = (int)ceil(3 * sg);
+    if (R > 4) R = 4;
+    double w[9], ws = 0;
+    for (int k = -R; k <= R; k++) w[k + R] = exp(-0.5 * k * k / (sg * sg)), ws += w[k + R];
+    const int64_t st = ax == 0 ? S * S : ax == 1 ? S : 1;
+    memcpy(tmp, a, sizeof *a * (size_t)(S * S * S));
+    for (int64_t z = 0; z < S; z++)
+        for (int64_t y = 0; y < S; y++)
+            for (int64_t x = 0; x < S; x++) {
+                const int64_t i = (z * S + y) * S + x, c = ax == 0 ? z : ax == 1 ? y : x;
+                double v = 0;
+                for (int k = -R; k <= R; k++) {
+                    int64_t cc = c + k;
+                    cc = cc < 0 ? 0 : cc >= S ? S - 1 : cc;
+                    v += w[k + R] * tmp[i + (cc - c) * st];
+                }
+                a[i] = (float)(v / ws);
+            }
+}
+/* --aug-rc P (M4's RandConv): a random 3^3 kernel (gaussian weights, dilation 1 or 2) over the crop, blended with the crop by a random
+   alpha, then put back to the crop's own mean and sd: random local texture / contrast transfer functions, the label unchanged */
+static void ft_randconv(float *a, int64_t S, uint64_t *s, float *tmp)
+{
+    const int64_t n = S * S * S;
+    double k[27], kn = 0, m0 = 0, q0 = 0;
+    for (int i = 0; i < 27; i++) k[i] = ft_g(s), kn += k[i] * k[i];
+    for (int i = 0; i < 27; i++) k[i] /= sqrt(kn);
+    const int d = 1 + (int)(rng(s) % 2);
+    const double al = ft_u(s);
+    for (int64_t i = 0; i < n; i++) m0 += a[i], q0 += (double)a[i] * a[i];
+    m0 /= (double)n, q0 = sqrt(fmax(q0 / (double)n - m0 * m0, 1e-12));
+    memcpy(tmp, a, sizeof *a * (size_t)n);
+    double m1 = 0, q1 = 0;
+    for (int64_t z = 0; z < S; z++)
+        for (int64_t y = 0; y < S; y++)
+            for (int64_t x = 0; x < S; x++) {
+                double v = 0;
+                int j = 0;
+                for (int dz = -1; dz <= 1; dz++)
+                    for (int dy = -1; dy <= 1; dy++)
+                        for (int dx = -1; dx <= 1; dx++, j++) {
+                            int64_t zz = z + d * dz, yy = y + d * dy, xx = x + d * dx;
+                            zz = zz < 0 ? 0 : zz >= S ? S - 1 : zz, yy = yy < 0 ? 0 : yy >= S ? S - 1 : yy, xx = xx < 0 ? 0 : xx >= S ? S - 1 : xx;
+                            v += k[j] * tmp[(zz * S + yy) * S + xx];
+                        }
+                a[(z * S + y) * S + x] = (float)v, m1 += v, q1 += v * v;
+            }
+    m1 /= (double)n, q1 = sqrt(fmax(q1 / (double)n - m1 * m1, 1e-12));
+    for (int64_t i = 0; i < n; i++) {
+        const double c = (a[i] - m1) / q1 * q0 + m0;
+        a[i] = (float)(al * tmp[i] + (1 - al) * c);
+    }
+}
+/* --aug-deg P (M4's degradation augmentation, after M1's model data/degmodel-v1.json: an anisotropic gaussian sigma xy 0.6, z 0.8 at
+   2.4 -> 9.4 um, and spatially correlated noise): a further blur of random strength (sigma xy 0..0.6, z 0..0.8 voxels) and noise
+   (white blurred by sigma 0.7, sd 0..0.15 of the normalised CT): scans and degradations blurrier and noisier than the training items */
+static void ft_degrade(float *a, int64_t S, uint64_t *s, float *tmp, float *nz)
+{
+    const int64_t n = S * S * S;
+    const double sxy = 0.6 * ft_u(s), sz = 0.8 * ft_u(s), sd = 0.15 * ft_u(s);
+    ft_blur1(a, S, 0, sz, tmp), ft_blur1(a, S, 1, sxy, tmp), ft_blur1(a, S, 2, sxy, tmp);
+    uint64_t ns = rng(s);
+    for (int64_t i = 0; i < n; i++) nz[i] = (float)ft_g(&ns);
+    for (int ax = 0; ax < 3; ax++) ft_blur1(nz, S, ax, 0.7, tmp);
+    double q = 0;
+    for (int64_t i = 0; i < n; i++) q += (double)nz[i] * nz[i];
+    q = sqrt(q / (double)n);
+    for (int64_t i = 0; i < n; i++) a[i] += (float)(sd * nz[i] / (q > 0 ? q : 1));
+}
 static int ft_fill(ftfill *F, float *x, float *t, float *m)
 {
     const int64_t S = F->S, n = S * S * S;
@@ -396,6 +478,8 @@ static int ft_fill(ftfill *F, float *x, float *t, float *m)
                 xb[i] = (float)(v + sd * (gsum - 2.0) * 1.7320508);
             }
         }
+        if (F->augdeg > 0 && ft_u(seed) < F->augdeg) ft_degrade(x + b * n, S, seed, F->tmp, F->nz);
+        if (F->augrc > 0 && ft_u(seed) < F->augrc) ft_randconv(x + b * n, S, seed, F->tmp);
         if (nt_arr_read(I->tg, cr, NT_D_U8, F->u)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), -1;
         if (I->cf && nt_arr_read(I->cf, cr, NT_D_U8, F->uc)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), -1;
         float *tb = t + b * n, *mb = m + b * n;
@@ -435,7 +519,7 @@ static int cmd_ft(int argc, char **argv)
     const char *ckpt = argv[2], *out = argv[4];
     int64_t S = 192, steps = 20000, warm = 500, until = -1;
     int B = 1;
-    double lr0 = 1e-4, lr1 = 1e-6, ckmin = 30, augi = 0;
+    double lr0 = 1e-4, lr1 = 1e-6, ckmin = 30, augi = 0, augrc = 0, augdeg = 0;
     uint64_t seed = 0x9E3779B97F4A7C15ull;
     for (int i = 5; i + 1 < argc; i += 2) {
         const char *a = argv[i], *v = argv[i + 1];
@@ -448,6 +532,8 @@ static int cmd_ft(int argc, char **argv)
         else if (!strcmp(a, "--ckpt-min")) ckmin = atof(v);
         else if (!strcmp(a, "--until")) until = atoll(v);
         else if (!strcmp(a, "--aug-int")) augi = atof(v);
+        else if (!strcmp(a, "--aug-rc")) augrc = atof(v);
+        else if (!strcmp(a, "--aug-deg")) augdeg = atof(v);
         else if (!strcmp(a, "--seed")) seed ^= (uint64_t)atoll(v) * 0x2545F4914F6CDD1Dull;
         else return fprintf(stderr, "mega ft: unknown %s\n", a), 2;
     }
@@ -478,7 +564,8 @@ static int cmd_ft(int argc, char **argv)
     if (!ni) return fprintf(stderr, "mega ft: no items\n"), 1;
     mkdir(out, 0777);
     const int64_t n = S * S * S, nb = (int64_t)B * n;
-    ftfill F = {.it = it, .ni = ni, .B = B, .wsum = wsum, .augi = augi, .S = S, .tmp = malloc(sizeof(float) * (size_t)n), .u = malloc((size_t)n),
+    ftfill F = {.it = it, .ni = ni, .B = B, .wsum = wsum, .augi = augi, .augrc = augrc, .augdeg = augdeg, .S = S, .tmp = malloc(sizeof(float) * (size_t)n),
+                .nz = malloc(sizeof(float) * (size_t)n), .u = malloc((size_t)n),
                 .uc = malloc((size_t)n)};
     for (int s2 = 0; s2 < 2; s2++)
         F.x[s2] = malloc(sizeof(float) * (size_t)nb), F.t[s2] = malloc(sizeof(float) * (size_t)nb), F.m[s2] = malloc(sizeof(float) * (size_t)nb);
