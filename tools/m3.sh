@@ -103,7 +103,8 @@ if [ -n "${M3_H:-}" ]; then
         TP=$!
         # shellcheck disable=SC2086
         env -u TRAIN_RESUME_URL MEGA_RUN=$NAME $MD train "$INIT" --feed /root/feed --global "$G" --steps "$STEPS" --until "$end" --ckpt-min 100000 ${M3_ARGS:-} \
-            >> /root/m3-train.log 2>&1 || { log "round $g: megadv exit $?"; kill $TP 2>/dev/null; tail -n 6 /root/m3-train.log | cut -c1-200 | sed "s/^/m3 round $g: /"; exit 1; }
+            >> /root/m3-train.log 2>&1 || { log "round $g: megadv exit $?"; kill $TP 2>/dev/null; tail -n 6 /root/m3-train.log | cut -c1-200 | sed "s/^/m3 round $g: /"
+            { echo "NWC_DEVICES=${NWC_DEVICES:-} ND=$ND"; ls -la /root/feed | head -5; tr -d '\n' < /root/feed/layout.json | cut -c1-900; echo; } | sed "s/^/m3 round $g dbg: /"; exit 1; }
         kill $TP 2>/dev/null
         grep '^step ' /root/m3-train.log | tail -n $((end - g * H)) | sed "s/^/m3 round $g: /" | cut -c1-160   # (MEGADV_VERBOSE=1: the round's losses)
         f=$CK/ssl-$(printf %08d "$end").nwc
