@@ -1,12 +1,16 @@
 #!/bin/sh
 # m3merge.sh NAME N [WAIT] (forlindesk2, CPU, niced): the outer loop of mega's multi-instance M3 (tools/m3.sh with M3_H; src/diloco.c).
-# Watches verditelabs/mega-ckpt/NAME: once round g has N worker deltas (delta-NNNNNN-WID.dz), or at least one and WAIT seconds
+# Watches verditelabs/mega-ckpt/NAME: once round g has N worker deltas (delta-NNNNNN-WID.dz), or a quorum (below) and WAIT seconds
 # (default 900) have passed since the first came, it merges them (mega diloco merge: outer Nesterov, M3_OUTER_LR 0.7, M3_OUTER_MU 0.9,
 # the momentum kept as mom-NNNNNN.nwc) into global-(g+1), uploads it, then deletes round g's deltas, the global before it and the old
 # momentum. Late deltas of a finished round are deleted unread. Restartable: the state is the repo's listing. Logs to stdout.
 # The token: HF_HDR (an "Authorization: Bearer" header file, mode 600), made from ~/huggingface here when unset.
 set -u
 NAME=${1:?NAME} N=${2:?N workers} WAIT=${3:-900} R=verditelabs/mega-ckpt
+# quorum: a round merges at N deltas, or at Q (M3_QUORUM, default half of N rounded up, at least 2, at most N) once WAIT has passed;
+# below Q it keeps waiting, and only after M3_QUORUM_WAIT (default 4 WAIT) merges what it has, logged "BELOW QUORUM"
+Q=${M3_QUORUM:-$(((N + 1) / 2))}; [ "$Q" -ge 2 ] || Q=2; [ "$Q" -le "$N" ] || Q=$N
+QW=${M3_QUORUM_WAIT:-$((4 * WAIT))}
 cd "$(dirname "$0")/.." || exit 1
 M=build/mega W=/data/mega/m3merge/$NAME
 mkdir -p "$W"
@@ -19,7 +23,7 @@ fi
 export HF_HDR
 log() { echo "m3merge $(date '+%m-%d %H:%M:%S'): $*"; }
 get() { curl -sfL --retry 3 -H @"$HF_HDR" -o "$2.part" "https://huggingface.co/$R/resolve/main/$1" && mv "$2.part" "$2"; }
-first="" fg=""
+first="" fg="" wq=""
 while :; do
     L=$(sh tools/hfput.sh ls "$R" "$NAME" 2>/dev/null) || { sleep 60; continue; }
     g=$(echo "$L" | sed -n 's|.*/global-\([0-9]*\)\.nwc$|\1|p' | sort | tail -1)
@@ -32,8 +36,15 @@ while :; do
     n=$(echo "$ds" | grep -c .)
     [ "$n" -gt 0 ] || { first="" fg=""; sleep 60; continue; }
     [ "$fg" = "$g" ] || { first=$(date +%s) fg=$g; log "round $gi: first delta"; }
-    [ "$n" -ge "$N" ] || [ $(($(date +%s) - first)) -ge "$WAIT" ] || { sleep 30; continue; }
-    log "round $gi: merging $n deltas"
+    el=$(($(date +%s) - first)) bq=""
+    if [ "$n" -lt "$N" ]; then
+        [ "$el" -ge "$WAIT" ] || { sleep 30; continue; }
+        if [ "$n" -lt "$Q" ]; then
+            [ "$el" -ge "$QW" ] || { [ "$wq" = "$g" ] || { log "round $gi: $n of $N deltas, below the quorum $Q: waiting (up to ${QW} s)"; wq=$g; }; sleep 30; continue; }
+            bq=" BELOW QUORUM"
+        fi
+    fi
+    log "round $gi: merging $n of $N deltas (quorum $Q)$bq: $(echo "$ds" | sed 's|.*/delta-[0-9]*-||; s|\.dz$||' | tr '\n' ' ')"
     get "$NAME/global-$g.nwc" "$W/global.nwc" || { sleep 60; continue; }
     mo=$(echo "$L" | sed -n 's|.*/\(mom-[0-9]*\.nwc\)$|\1|p' | sort | tail -1)
     MP=-
