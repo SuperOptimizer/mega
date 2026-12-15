@@ -26,6 +26,7 @@ def opt(k, d=None):
 PRED = opt("--pred")                 # M5: the teacher is PAIRDIR/pred-NAME (`mega infer`'s ink.u8.zst), not the dg ink9.u8.zst
 DGUARD = float(opt("--dens-guard", "0"))   # M5: no positive below this quantile of the sheet's local (9^3) CT mean (0 off; 1/3)
 W = float(opt("--weight", "1"))
+SOFT = "--soft" in A; A = [a for a in A if a != "--soft"]   # every sheet voxel the teacher's probability (irt 1 + 254 p; a positive capped at lo where the density guard fails), not the hi / lo classes
 LAB = opt("--labels", "pseudo-mega")   # the labels' source ID for the prize filter (data/allowed.tsv): the teacher's kind
 OUT, DIRS = A[0], A[1:]
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -74,8 +75,12 @@ for sc, rs in sorted(regs.items()):
     for name, d, p, sheet, dok in rs:
         p = p.astype(np.float32) / 255
         t = np.zeros(p.shape, np.uint8)
-        t[sheet & (p >= hi) & (dok if dok is not None else True)] = 255
-        t[sheet & (p <= lo)] = 1
+        if SOFT:
+            q = p if dok is None else np.where(dok, p, np.minimum(p, lo))
+            t[sheet] = (1 + np.rint(254 * q[sheet])).astype(np.uint8)
+        else:
+            t[sheet & (p >= hi) & (dok if dok is not None else True)] = 255
+            t[sheet & (p <= lo)] = 1
         zo = zarr.open(f"{OUT}/{name}/irtarget.zarr", mode="w", shape=t.shape, chunks=(128, 128, 128), dtype="u1", compressor=comp,
                        zarr_format=2)
         zo[:] = t
