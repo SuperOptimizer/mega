@@ -598,9 +598,11 @@ static void layout(void)
 }
 static int write_layout(const char *sources)
 {
-    char p[1024];
+    char p[1024], q[1100];   /* (written to a temporary name, then renamed: a reader never sees part of it - megadv train read a
+                                 half-written one on a fresh instance and exited 2, "does not match this run") */
     snprintf(p, sizeof p, "%s/layout.json", OUT);
-    FILE *f = fopen(p, "w");
+    snprintf(q, sizeof q, "%s.tmp", p);
+    FILE *f = fopen(q, "w");
     if (!f) return -1;
     const char *dt[8] = {"uint8", "float32", "uint8", "uint8", "uint8", "int32", "uint8", "float32"};
     char sh[8][96];
@@ -611,7 +613,8 @@ static int write_layout(const char *sources)
     for (int i = 0; i < 8; i++)
         fprintf(f, "  {\"name\": \"%s\", \"dtype\": \"%s\", \"shape\": %s, \"offset\": %lld}%s\n", AN[i], dt[i], sh[i], (long long)AOFF[i], i < 7 ? "," : "");
     fprintf(f, " ],\n \"bytes\": %lld\n}\n", (long long)ABYTES);
-    return fclose(f);
+    if (fclose(f)) return -1;
+    return rename(q, p);
 }
 
 static blk_t *take(uint64_t *rng)
