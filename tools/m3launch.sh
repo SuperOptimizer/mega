@@ -25,6 +25,7 @@ git -C third_party/nwc grep -q MEGADV_CROPS "$PIN" -- examples/megadv.c ||
 [ "$N" = 1 ] || git -C third_party/nwc grep -q '"--until"' "$PIN" -- examples/megadv.c ||
     { echo "m3launch: mega's nwc pin $PIN has no megadv --until (multi-instance rounds): bump the pin first" >&2; exit 2; }
 LB=""; [ "${M3_LOWBIT:-0}" = 1 ] && LB="-e NWC_CONV_FP8=1"
+for kv in ${M3_ENV:-}; do LB="$LB -e $kv"; done   # (M3_ENV="VAR=V ...": more env, e.g. a workaround; logged in the job spec)
 NAME=${M3_NAME:-m3} H=${M3_H:-100}
 DL=""; [ "$N" -gt 1 ] && DL="-e M3_H=$H -e M3_STEPS=$((SAMPLES / (N * G)))"
 for i in $(seq 1 "$N"); do
