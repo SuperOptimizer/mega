@@ -12,7 +12,10 @@ import math, subprocess, sys, os
 import torch
 src, dst = sys.argv[1], sys.argv[2]
 ck = torch.load(src, map_location="cpu", weights_only=False)
-E = {k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in ck["ema_model"].items()}
+if "ema_model" in ck: E = {k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in ck["ema_model"].items()}
+else:   # a DINOVOL checkpoint (scrollprize/g256_compassrope_qknorm_step_781000, the backbone WSM v2 was fine-tuned from): its
+        # evaluation_backbone, named as WSM's backbone.*; no decoder (the DINOVOL insurance arm: wsmb's recipe on the plain DINOVOL base)
+    E = {"backbone." + k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in ck["evaluation_backbone"].items()}
 T, D, nconv = {}, {}, 0
 for k, v in E.items():
     if not k.startswith("backbone."):
@@ -34,7 +37,7 @@ for k, v in E.items():
     T[k] = v.clone()
 print(f"teacher: {len(T)} tensors ({sum(v.numel() for v in T.values()) / 1e6:.2f}M), {nconv} RoPE converted; decoder: {len(D)} tensors "
       f"({sum(v.numel() for v in D.values()) / 1e6:.2f}M)")
-meta = {"source": "huggingface scrollprize/winding_surface_model_v2 wsm_v2_ckpt_025000.pt (ema_model)", "step": ck.get("step"),
+meta = {"source": f"{os.path.basename(src)} ({'ema_model' if 'ema_model' in ck else 'evaluation_backbone'})", "step": ck.get("step"),
         "val": ck.get("val"), "cfg": ck.get("cfg"), "rope": "Compass -> mixed (mix_frequencies), exact"}
 tmp = dst[:-4] if dst.endswith(".zst") else dst + ".raw"
 torch.save({"teacher": T, "decoder": D, "meta": meta}, tmp)

@@ -6,6 +6,8 @@
 #   w4deg a4deg on the WSM v2 base (tools/wsmextract.py's file: the full WSM net + a new ink head; backbone lr x0.1)
 #   w4aug w4deg + ink_9um's cheap recipe pieces: --aug-inv 0.1 --aug-illum 0.3 --aug-blank 0.1 --label-smooth 0.5, MEGA_NORM=mad
 #   b4deg a4deg on base wsmb (WSM v2 backbone + mega's arm B decoder + ink head)
+#   v4deg b4deg on the plain DINOVOL backbone WSM v2 was fine-tuned from (scrollprize/g256_compassrope_qknorm_step_781000, by
+#         tools/wsmextract.py -> dv781-enc.pt.zst; the insurance arm, optional: user 2026-12-15, only if the WSM arms keep losing on p4h/ink9)
 #   b4up  b4deg + the up-res task (--upres the 19 training pairs, every 2nd step: 6000 steps, 3000 of them ink; scored on the 5
 #         held-out pairs by tools/upscore.py into /data/mega/val/NAME-up.txt)
 #   degct deg + MEGA_CTPRIOR=1 (resenc's CT-prior branch: the CT and its 9^3 / 25^3 box means into the logits, in ft and infer)
@@ -14,17 +16,17 @@
 # ARMS (default "ctl rc deg"), SEEDS (default "7 8"); NOQM=1: no quantile-matched scoring.
 cd "$(dirname "$0")/.." || exit 1
 export MCUDA_DRIVER=libcuda NWC_TUNE=cached NWC_SEARCH=cached NWC_MCC=${MCCP:-$HOME/.local/mcc-e65fb69/mcc} NWC_CACHE=/data/nwc-warm NWC_STORE_BF16=100
-CDG=/data/mega/hf/ink_3d_dino_guided/ckpt_78k_fullsup.pth CW=/data/mega/wsm2/wsm2-enc.pt.zst I=/data/mega/ft/items-armA5.tsv Q=/data/mega/ft/qref-armA5.txt
+CDG=/data/mega/hf/ink_3d_dino_guided/ckpt_78k_fullsup.pth CW=/data/mega/wsm2/wsm2-enc.pt.zst CDV=/data/mega/hf/g256_compassrope_qknorm_step_781000/dv781-enc.pt.zst I=/data/mega/ft/items-armA5.tsv Q=/data/mega/ft/qref-armA5.txt
 for sd in ${SEEDS:-7 8}; do for a in ${ARMS:-ctl rc deg}; do
   export MEGA_CTPRIOR=0
   case $a in ctl) X= ;; rc) X="--aug-rc 0.5" ;; deg) X="--aug-deg 0.5" ;; degct) X="--aug-deg 0.5" MEGA_CTPRIOR=1 ;; degct30) X="--aug-deg 0.5" MEGA_CTPRIOR=30 ;;
-    a4deg|w4deg|b4deg) X="--aug-deg 0.5" ;;
+    a4deg|w4deg|b4deg|v4deg) X="--aug-deg 0.5" ;;
     w4aug) X="--aug-deg 0.5 --aug-inv 0.1 --aug-illum 0.3 --aug-blank 0.1 --label-smooth 0.5" ;;
     b4up) X="--aug-deg 0.5 --upres /data/mega/ft/up-train.txt --up-every 2" ;; *) echo "m4ab: unknown arm $a"; exit 2 ;; esac
   N=m4$a-s$sd O=/data/mega/ft/m4$a-s$sd I=/data/mega/ft/items-armA5.tsv
-  C=$CDG ST=3000; case $a in w4deg|w4aug|b4deg) C=$CW ;; b4up) C=$CW ST=6000 ;; esac
-  case $a in a4deg|w4deg|w4aug|b4deg|b4up) I=/data/mega/ft/items-armA4.tsv ;; esac
-  case $a in b4deg|b4up) export MEGA_BASE=wsmb ;; w4deg) export MEGA_BASE=wsm2 ;; w4aug) export MEGA_BASE=wsm2 MEGA_NORM=mad ;; *) unset MEGA_BASE ;; esac
+  C=$CDG ST=3000; case $a in w4deg|w4aug|b4deg) C=$CW ;; v4deg) C=$CDV ;; b4up) C=$CW ST=6000 ;; esac
+  case $a in a4deg|w4deg|w4aug|b4deg|b4up|v4deg) I=/data/mega/ft/items-armA4.tsv ;; esac
+  unset MEGA_BASE_SRC; case $a in b4deg|b4up) export MEGA_BASE=wsmb ;; v4deg) export MEGA_BASE=wsmb MEGA_BASE_SRC=base:dinovol ;; w4deg) export MEGA_BASE=wsm2 ;; w4aug) export MEGA_BASE=wsm2 MEGA_NORM=mad ;; *) unset MEGA_BASE ;; esac
   [ $a = w4aug ] || unset MEGA_NORM
   [ $a.$sd = ctl.7 ] && [ -f /data/mega/ft/crop192/eval-3000.nwc ] && { mkdir -p $O; [ -f $O/eval-3000.nwc ] || cp /data/mega/ft/crop192/eval-3000.nwc $O/; }
   mkdir -p $O

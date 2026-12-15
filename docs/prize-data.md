@@ -68,10 +68,10 @@ A source whose provenance can't be shown to meet these is excluded until it can 
 | ink_3d_dino_guided (base dg) | allowed | trained on non-GP scrolls (Paris4, 0139, 0500P2, 0814, 0841, 1667, MAN5, 0009B); DINO guidance from ps8_352500 (non-GP) |
 | ATLAS-15k rev fabd0c5 | allowed only where 3DINK_PRIZE_ALLOWED is true | 12,868 of 14,678 patches; the CT around each patch is checked as well |
 | Qualzz20/atlas-mini-h | not allowed (presumed) | trained on ATLAS-15k without the flag filter; its -3d-ink-prize variant exists for that reason |
-| qual's AutomatedFiberVolumes (.afv) | excluded until shown clean | see below |
+| qual's AutomatedFiberVolumes (.afv) | **allowed, spatially filtered** (user, 2026-12-15) | every point in a reserved region dropped, polylines split there, pieces under the file's minimum length dropped; see below |
 | Qualzz20/afv_fiber_9um(_v2), scrollprize/fiber_hz_vt | not used (user, 2026-12-15) | afv_v2 trained on 12 of the 13 GP scrolls, with no z restriction stated |
 | scrollprize S3 fibre predictions | excluded until shown clean | the model behind them isn't documented |
-| WSM v2 (scrollprize/winding_surface_model_v2) | **open question** | see below |
+| WSM v2 (scrollprize/winding_surface_model_v2) | **allowed** (ruled by the user, 2026-12-15) | see below |
 
 ### qual's AutomatedFiberVolumes
 
@@ -88,11 +88,11 @@ So the polylines are traced from a fibre model's predictions. They are pseudo-la
 repo (github.com/Qualzz/afv-fiber-9um-training) trains on regions of nine scrolls, PHerc0125 among them, and says
 nothing about the reserved z ranges.
 
-Until qual confirms that model's training regions avoid the reserved thirds, every .afv set is excluded. That
-includes the ones on non-GP scrolls (Paris4, 0175A), because the teacher rule applies to them too.
-
-PHerc0125_3mm_v2's own bounds (native z 9425–11985) are below PHerc0125's reserved start (13893). So its CT would
-pass build/reserved; only the teacher question blocks it.
+**Ruling (user, 2026-12-15): use them, spatially filtered.** Every polyline point inside a reserved region (build/reserved -r:
+the top-z third of the 13 Grand-Prize volumes and every other scan of the same region) is dropped; a polyline is split where it
+crosses the boundary; pieces shorter than the file's minimum length (metadata minimum_length_mm) are dropped. The points and fibres
+removed are logged per file. Only the cut product is a training source (data/allowed.tsv labels:afv-qual-cut; the raw files are
+labels:afv-qual-raw, excluded). PHerc0125_3mm_v2 (native z 9425-11985) lies wholly below PHerc0125's reserved start (13893).
 
 ### WSM v2
 
@@ -113,4 +113,16 @@ Three points need a ruling:
 It is a Vesuvius Challenge team model. The rules allow "popular team and community models" and name the m7 surface
 model as an example, so WSM may be covered. But it isn't named.
 
-This needs the user's (or the organisers') ruling before any model we'd submit uses it.
+**Ruling (user, 2026-12-15): allowed.** data/allowed.tsv base:wsm2 (wsm2 and wsmb runs).
+
+## The filter (src/allow.c, data/allowed.tsv)
+
+- data/allowed.tsv: one source a line, ID VERDICT NOTE; VERDICT allowed, pending (experiments only, flagged), lower (a Grand-Prize
+  scroll: allowed only with reserved-checked, i.e. the item's boxes passed build/reserved -r when it was built) or excluded. An ID
+  not in the table is excluded.
+- Every mega ft item names its sources in a 7th field (its scan's scroll, its labels, reserved-checked where it applies); up-res
+  pair lists take them as a second field; the base is base:dg or base:wsm2. The item builders write them (tools/p4train.py,
+  pseudo.py --labels, segitems.py; existing tables converted 2026-12-15).
+- mega ft leaves out excluded items and pairs (refuses an excluded base), warns at start and end on pending ones ("not for a
+  submission"), and appends every verdict to OUTDIR/allow.txt: the run's training-data record for the submission.
+- The reserved geometry stays in data/reserved.tsv / build/reserved, run where items are built.

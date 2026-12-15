@@ -523,6 +523,10 @@ static int cmd_bench(int argc, char **argv)
    ITEMS.tsv (tab-separated, # comments): name, vol9 zarr (u8 CT at ~9.4 um), target zarr (u8), confidence zarr or -, weight, encoding:
      irt   tools/irtarget.py's: 0 = no target (not trained on), 1..255 = ink (v - 1) / 254
      prob  every voxel a probability v / 255
+   and a 7th field, the item's sources (comma-separated IDs of data/allowed.tsv: its scan's scroll, its labels, reserved-checked for a
+   Grand-Prize scroll's lower two-thirds): the prize data filter (src/allow.c) leaves out an item whose sources are excluded or not
+   listed, warns on a pending one, and logs every verdict, the base's and the up-res pairs' (PAIRS: an optional second field) too, to
+   OUTDIR/allow.txt
    Each step: B crops of S^3 (default 192), each from an item picked by weight, centred on a random 32^3 block that holds targets
    (found once per item at the start), jittered, with random flips and axis transposes; loss nt_soft_bce_dice (dice weight 1) over
    the known voxels (irt: target > 0; and confidence > 0 where given). AdamW, lr warm-up then cosine to --min-lr. Checkpoints
@@ -814,7 +818,7 @@ static void *ft_producer(void *arg)
 }
 /* ---- the up-res task (mega ft --upres PAIRS): tools/pair's bulk pairs (DIR/ct9.u8.zst, 384^3 at 9 um; DIR/pair.json's subs_zyx:
    64^3 windows of it with the registered 2.4 um CT at 4x, DIR/subNN_ct2.u8.zst, 256^3) ---- */
-typedef struct { char dir[512]; int64_t R; int ns; int32_t sub[8][3]; uint8_t *ct9, *ct2[8]; } uppair;
+typedef struct { char dir[512], src[256]; int64_t R; int ns; int32_t sub[8][3]; uint8_t *ct9, *ct2[8]; } uppair;
 static uint8_t *zread(const char *path, size_t want)
 {
     FILE *f = fopen(path, "rb");
@@ -839,11 +843,13 @@ int up_load(const char *list, uppair **out)   /* PAIRS: one pair directory a lin
     int n = 0;
     for (char ln[1024]; fgets(ln, sizeof ln, f);) {
         if (ln[0] == '#' || ln[0] == '\n') continue;
+        char src[256] = "-";   /* (an optional second field: the pair's sources for the prize filter, src/allow.c) */
+        sscanf(ln, "%*s %255s", src);
         ln[strcspn(ln, " \t\n")] = 0;
         P = realloc(P, sizeof *P * (size_t)(n + 1));
         uppair *q = &P[n];
         memset(q, 0, sizeof *q);
-        snprintf(q->dir, sizeof q->dir, "%s", ln);
+        snprintf(q->dir, sizeof q->dir, "%s", ln), snprintf(q->src, sizeof q->src, "%s", src);
         char pj[1100], js[8192] = "";
         snprintf(pj, sizeof pj, "%s/pair.json", ln);
         FILE *g = fopen(pj, "r");
@@ -998,15 +1004,23 @@ static int cmd_ft(int argc, char **argv)
     }
     const double tstart = now();
     ftitem it[64];
-    int ni = 0;
+    int ni = 0, nexcl = 0, npend = 0;
+    char *al = nullptr;   /* (OUTDIR/allow.txt: every source's verdict) */
+    size_t al_n = 0;
     double wsum = 0;
     FILE *f = fopen(argv[3], "r");
     if (!f) return fprintf(stderr, "mega ft: cannot read %s\n", argv[3]), 1;
     for (char ln[4096]; fgets(ln, sizeof ln, f) && ni < 64;) {
         if (ln[0] == '#' || ln[0] == '\n') continue;
-        char nm[64], ctp[1024], tgp[1024], cfp[1024], enc[16];
+        char nm[64], ctp[1024], tgp[1024], cfp[1024], enc[16], src[512] = "-", why[512];
         double w;
-        if (sscanf(ln, "%63s %1023s %1023s %1023s %lf %15s", nm, ctp, tgp, cfp, &w, enc) != 6) return fprintf(stderr, "mega ft: bad line: %s", ln), 1;
+        if (sscanf(ln, "%63s %1023s %1023s %1023s %lf %15s %511s", nm, ctp, tgp, cfp, &w, enc, src) < 6) return fprintf(stderr, "mega ft: bad line: %s", ln), 1;
+        {   /* (the prize data filter: data/allowed.tsv, src/allow.c) */
+            const int av = allow_check(src, why, sizeof why);
+            al = realloc(al, al_n + 1200), al_n += (size_t)snprintf(al + al_n, 1200, "item\t%s\t%s\t%s\t%s\n", nm, allow_name(av), src, why);
+            if (av == ALLOW_EXCLUDED) { fprintf(stderr, "mega ft: allow: %s EXCLUDED (%s): %s\n", nm, src, why), nexcl++; continue; }
+            if (av == ALLOW_PENDING) fprintf(stderr, "mega ft: allow: WARNING %s uses a pending source: %s\n", nm, why), npend++;
+        }
         ftitem *t = &it[ni];
         memset(t, 0, sizeof *t);
         snprintf(t->name, sizeof t->name, "%s", nm), t->w = w, t->irt = !strcmp(enc, "irt");
@@ -1023,6 +1037,15 @@ static int cmd_ft(int argc, char **argv)
     if (!ni) return fprintf(stderr, "mega ft: no items\n"), 1;
     mkdir(out, 0777);
     mega_set_base(ckpt);
+    {   /* (the base's source; the up-res pairs' are checked where they load) */
+        char why[512];
+        const char *bs = getenv("MEGA_BASE_SRC");   /* (MEGA_BASE_SRC: a base whose source is not its net's, e.g. base:dinovol for wsmb on DINOVOL) */
+        if (!bs) bs = mega_wsm() ? "base:wsm2" : "base:dg";
+        const int av = allow_check(bs, why, sizeof why);
+        al = realloc(al, al_n + 1200), al_n += (size_t)snprintf(al + al_n, 1200, "base\t%s\t%s\t%s\t%s\n", ckpt, allow_name(av), bs, why);
+        if (av == ALLOW_EXCLUDED) return fprintf(stderr, "mega ft: allow: the base %s is EXCLUDED: %s\n", bs, why), 1;
+        if (av == ALLOW_PENDING) fprintf(stderr, "mega ft: allow: WARNING the base uses a pending source: %s\n", why), npend++;
+    }
     {   /* (OUTDIR/base.txt: the net its checkpoints hold, for mega infer and later rounds) */
         char bp[1100];
         snprintf(bp, sizeof bp, "%s/base.txt", out);
@@ -1045,8 +1068,29 @@ static int cmd_ft(int argc, char **argv)
                               (wsmb; 1 for wsm2); the last two's moments are not checkpointed: a resume restarts them) */
     const double gm[3] = {1, mega_wsm() ? bbm : 1, mega_wsm() == 2 ? dlm : 1};
     uppair *UP = nullptr;
-    const int nup = upf ? up_load(upf, &UP) : 0;
+    int nup = upf ? up_load(upf, &UP) : 0;
     if (nup < 0) return 1;
+    int kup = 0;
+    for (int i = 0; i < nup; i++) {   /* (the prize filter on the up-res pairs: excluded ones dropped) */
+        char why[512];
+        const int av = allow_check(UP[i].src, why, sizeof why);
+        al = realloc(al, al_n + 1200), al_n += (size_t)snprintf(al + al_n, 1200, "upres\t%s\t%s\t%s\t%s\n", UP[i].dir, allow_name(av), UP[i].src, why);
+        if (av == ALLOW_EXCLUDED) fprintf(stderr, "mega ft: allow: up-res pair %s EXCLUDED (%s): %s\n", UP[i].dir, UP[i].src, why), nexcl++;
+        else {
+            if (av == ALLOW_PENDING) fprintf(stderr, "mega ft: allow: WARNING up-res pair %s uses a pending source: %s\n", UP[i].dir, why), npend++;
+            UP[kup++] = UP[i];
+        }
+    }
+    nup = kup;
+    {   /* (OUTDIR/allow.txt: what this run used and left out, for the submission's training-data list) */
+        char ap[1100];
+        snprintf(ap, sizeof ap, "%s/allow.txt", out);
+        FILE *af = fopen(ap, "a");
+        if (af) fprintf(af, "# mega ft %s: %d excluded, %d pending (src/allow.c, data/allowed.tsv)\n%s", out, nexcl, npend, al ? al : ""), fclose(af);
+        fprintf(stderr, "mega ft: allow: %d item(s) or pair(s) excluded, %d pending%s (%s)\n", nexcl, npend,
+                npend ? ": WARNING this run uses pending sources and its checkpoints are not for a submission" : "", ap);
+        free(al);
+    }
     if (upf && mega_wsm() != 2) return fprintf(stderr, "mega ft: --upres needs the wsmb base\n"), 1;
     float *ux = nup ? malloc(sizeof(float) * (size_t)(S * S * S)) : nullptr, *ut = nup ? malloc(sizeof(float) * 256 * 256 * 256) : nullptr;
     uint8_t *uu = nup ? malloc((size_t)(S * S * S)) : nullptr;
@@ -1199,6 +1243,7 @@ static int cmd_ft(int argc, char **argv)
             if (last[0]) remove(last);
             tsave += now() - tv;
         }
+        if (npend) fprintf(stderr, "mega ft: allow: WARNING this run used %d pending source(s) (OUTDIR/allow.txt): not for a submission\n", npend);
         printf("mega ft wall: %.1f s: items %.1f s, first step %.1f s (load + compile), %lld ink steps %.1f s (%.3f s a step), %lld up-res steps %.1f s (%.3f s a step), data wait %.1f s, saves %.1f s\n",
                now() - tstart, topen, tfirst, (long long)nis, tsteps, nis ? tsteps / (double)nis : 0.0, (long long)nus, tup, nus ? tup / (double)nus : 0.0, twait, tsave);
         printf("mega ft: %lld steps, %s\n", (long long)st, pth);

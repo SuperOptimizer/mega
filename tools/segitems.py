@@ -8,7 +8,7 @@ mask's pixels left out (pherc0814-46527 refused: mega's ink9 validation item). P
 2.4 um) holding the most points, each through build/reserved before any chunk is read. Per box OUT-bK/: vol9.zarr (u8), irtarget.zarr
 (mega ft's irt: 0 no target, 1 not ink, 255 ink): each labelled point splatted along its normal at -1.5..+1.5 voxels (step 0.5,
 nearest voxel; ink wins where both), only on the sheet (CT smoothed (sigma 1) above the box's Otsu threshold, or within 1 voxel of
-it); boxes.txt, prep.json; one items line printed (name, vol9, target, -, weight 1, irt)."""
+it); boxes.txt, prep.json; one items line printed (name, vol9, target, -, weight 1, irt, the prize filter's sources)."""
 import json, os, re, subprocess, sys, urllib.request
 import numpy as np, tifffile, zarr
 from numcodecs import Blosc
@@ -141,7 +141,7 @@ comp = Blosc(cname="zstd", clevel=5, shuffle=Blosc.BITSHUFFLE)
 if DEG: sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import degrade; model = json.load(open(ROOT + "/data/degmodel-v1.json"))
 for k, (lo, hi, inb) in enumerate(boxes):
     od = f"{OUT}-b{k}"; os.makedirs(od, exist_ok=True)
-    if os.path.exists(od + "/irtarget.zarr/.zarray"): print(f"{os.path.basename(od)}\t{od}/vol9.zarr\t{od}/irtarget.zarr\t-\t1\tirt"); continue
+    if os.path.exists(od + "/irtarget.zarr/.zarray"): print(f"{os.path.basename(od)}\t{od}/vol9.zarr\t{od}/irtarget.zarr\t-\t1\tirt\tscroll:{SCROLL},labels:vc-ink-human,reserved-checked"); continue
     box = f"{SCROLL} {FIXED} {lo[0]} {lo[1]} {lo[2]} {hi[0]} {hi[1]} {hi[2]}"
     r = subprocess.run([ROOT + "/build/reserved", "-l", OUT + "-boxes.log", "-"], input=box + "\n", capture_output=True, text=True)
     if r.returncode != 0: print(f"{od}: RESERVED, skipped ({r.stdout.strip()[:120]})", flush=True); continue
@@ -173,5 +173,5 @@ for k, (lo, hi, inb) in enumerate(boxes):
     json.dump({"case": CASE, "scroll": SCROLL, "segment": SEG, "moving": MOVING, "fixed": FIXED, "degraded_from_um": float(MUM) if DEG else None,
                "box_level0": [lo.tolist(), hi.tolist()], "shape9": sh.tolist(), "points": int(inb.sum()), "ink_points": int(ik.sum()),
                "target_ink_vox": int((t == 255).sum()), "target_noink_vox": int((t == 1).sum())}, open(od + "/prep.json", "w"), indent=1)
-    print(f"{os.path.basename(od)}\t{od}/vol9.zarr\t{od}/irtarget.zarr\t-\t1\tirt", flush=True)
+    print(f"{os.path.basename(od)}\t{od}/vol9.zarr\t{od}/irtarget.zarr\t-\t1\tirt\tscroll:{SCROLL},labels:vc-ink-human,reserved-checked", flush=True)
     print(f"  {od}: {sh.tolist()}, {int(inb.sum())} points (ink {ik.mean():.3f}), target ink {int((t == 255).sum())} / not {int((t == 1).sum())} voxels", flush=True)

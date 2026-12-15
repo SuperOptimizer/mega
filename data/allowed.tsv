@@ -1,0 +1,59 @@
+# mega's prize data filter (src/allow.c, docs/prize-data.md): ID VERDICT NOTE. VERDICT: allowed | pending | lower | excluded.
+# lower = a Grand-Prize scroll: only its lower two-thirds, allowed for an item that also lists reserved-checked (build/reserved -r at build).
+# An ID not listed here is excluded. Every training item names its scan's scroll, its labels and, for ft, the base (base:*).
+#
+# --- bases (the checkpoint a run starts from) ---
+base:dg	allowed	ink_3d_dino_guided ckpt_78k_fullsup: trained on non-GP scrolls (Paris4 0139 0500P2 0814 0841 1667 MAN5 0009B)
+base:dinovol	allowed	scrollprize DINOVOL checkpoints: the rules' explicit exception
+base:wsm2	allowed	scrollprize/winding_surface_model_v2 (wsm2 and wsmb): ruled allowed by the user, 2026-12-15
+# --- scans: fragments and non-Grand-Prize scrolls (whole) ---
+scroll:frag-dls	allowed	fragments 1-6 (DLS), not scrolls
+scroll:PHercParis4	allowed	not a Grand-Prize scroll
+scroll:PHerc0009B	allowed	non-GP
+scroll:PHerc0139	allowed	non-GP
+scroll:PHerc0172	allowed	non-GP
+scroll:PHerc0175A	allowed	non-GP
+scroll:PHerc0175B	allowed	non-GP
+scroll:PHerc0306B	allowed	non-GP
+scroll:PHerc0332	allowed	non-GP
+scroll:PHerc0343	allowed	non-GP
+scroll:PHerc0343P	allowed	non-GP
+scroll:PHerc0483A	allowed	non-GP
+scroll:PHerc0483B	allowed	non-GP
+scroll:PHerc0490A	allowed	non-GP
+scroll:PHerc0490B	allowed	non-GP
+scroll:PHerc0500P2	allowed	non-GP
+scroll:PHerc0814	allowed	non-GP
+scroll:PHerc0841	allowed	non-GP
+scroll:PHerc0846A	allowed	non-GP
+scroll:PHerc0846B	allowed	non-GP
+scroll:PHerc1451	allowed	non-GP
+scroll:PHerc1667	allowed	non-GP
+# --- the 13 Grand-Prize scrolls: lower two-thirds only (data/reserved.tsv) ---
+scroll:PHerc0125	lower	GP
+scroll:PHerc0191	lower	GP
+scroll:PHerc0211	lower	GP
+scroll:PHerc0257	lower	GP
+scroll:PHerc0268	lower	GP
+scroll:PHerc0358	lower	GP
+scroll:PHerc0800	lower	GP
+scroll:PHerc0813	lower	GP
+scroll:PHerc0826	lower	GP
+scroll:PHerc1203	lower	GP
+scroll:PHerc1218	lower	GP
+scroll:PHerc1447	lower	GP
+scroll:PHerc1545	lower	GP
+# --- labels ---
+labels:frag-ir	allowed	the fragments' IR photographs registered to CT (tools/irtarget.py)
+labels:vc-ink-human	allowed	VC's human ink labels on non-GP segments (Paris4 ink-segments; ink_9um's 24 cases)
+labels:ink9um	allowed	ink_9um predictions (a named community model) lifted to 3D
+labels:dg-pseudo	allowed	base dg's predictions (allowed model)
+labels:pseudo-mega	allowed	a mega model's predictions: the teacher run's own OUTDIR/allow.txt must show no pending or excluded source
+labels:ct2-registered	allowed	the registered 2.4 um CT of the same region (up-res targets, M1 pairs)
+labels:afv-qual-cut	allowed	qual's AFV traces, spatially filtered (tools/afvcut: reserved points dropped, polylines split, short ones dropped): ruled by the user, 2026-12-15
+labels:afv-qual-raw	excluded	qual's AFV traces before the cut
+labels:atlas15k-allowed	allowed	ATLAS-15k rev fabd0c5 patches with 3DINK_PRIZE_ALLOWED = true
+labels:atlas15k-reserved	excluded	ATLAS-15k patches with 3DINK_PRIZE_ALLOWED = false
+labels:s3-fibre	pending	scrollprize's published fibre predictions: the model is not documented; ask before relying on them
+model:atlas-mini-h	excluded	trained on unfiltered ATLAS-15k
+model:afv-fiber-9um	excluded	trained on 12 GP scrolls, z unrestricted (not used: user, 2026-12-15)

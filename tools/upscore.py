@@ -37,7 +37,7 @@ def psm(p, t):
     k = len(lr) // 3
     return lr[:k].mean(), lr[k:2 * k].mean(), lr[2 * k:].mean()
 
-pairs = [l.strip() for l in open(sys.argv[1]) if l.strip() and not l.startswith("#")]
+pairs = [l.split()[0] for l in open(sys.argv[1]) if l.strip() and not l.startswith("#")]   # (a second field: the pair's prize-filter sources)
 pd = sys.argv[2]
 out = open(sys.argv[3], "w") if len(sys.argv) > 3 else None
 def say(s):

@@ -26,6 +26,7 @@ def opt(k, d=None):
 PRED = opt("--pred")                 # M5: the teacher is PAIRDIR/pred-NAME (`mega infer`'s ink.u8.zst), not the dg ink9.u8.zst
 DGUARD = float(opt("--dens-guard", "0"))   # M5: no positive below this quantile of the sheet's local (9^3) CT mean (0 off; 1/3)
 W = float(opt("--weight", "1"))
+LAB = opt("--labels", "pseudo-mega")   # the labels' source ID for the prize filter (data/allowed.tsv): the teacher's kind
 OUT, DIRS = A[0], A[1:]
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.makedirs(OUT, exist_ok=True)
@@ -80,10 +81,10 @@ for sc, rs in sorted(regs.items()):
         zo[:] = t
         npos, nneg = int((t == 255).sum()), int((t == 1).sum())
         s_["regions"][name] = {"pos": npos, "neg": nneg, "sheet": int(sheet.sum()), "voxels": int(t.size)}
-        items.append(f"ps-{name}\t{d}/vol9.zarr\t{OUT}/{name}/irtarget.zarr\t-\t{W:g}\tirt")
+        items.append(f"ps-{name}\t{d}/vol9.zarr\t{OUT}/{name}/irtarget.zarr\t-\t{W:g}\tirt\tscroll:{sc},labels:{LAB},reserved-checked")
         print(f"pseudo: {name}: pos {npos / t.size:.4f} neg {nneg / t.size:.4f} of the box (sheet {sheet.mean():.3f}); {sc} f {f:.4f} hi {hi:.3f} lo {lo:.3f}",
               flush=True)
     summ[sc] = s_
-open(OUT + "/items.tsv", "w").write("# name\tvol9\ttarget\tconf\tweight\tenc\n" + "\n".join(items) + "\n")
+open(OUT + "/items.tsv", "w").write("# name\tvol9\ttarget\tconf\tweight\tenc\tsrc\n" + "\n".join(items) + "\n")
 json.dump(summ, open(OUT + "/pseudo.json", "w"), indent=1)
 print(f"pseudo: {len(items)} regions of {len(summ)} scrolls -> {OUT}/items.tsv", flush=True)

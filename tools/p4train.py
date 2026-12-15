@@ -93,7 +93,7 @@ def fetch_box(url, d, o, e, c=128):
 
 s = 9.362 / UM
 os.makedirs(OUT, exist_ok=True)
-items = open(f"{OUT}/items.tsv", "w"); items.write("# name\tvol9\ttarget\tconf\tweight\tenc\n")
+items = open(f"{OUT}/items.tsv", "w"); items.write("# name\tvol9\ttarget\tconf\tweight\tenc\tsrc\n")
 bx = open(f"{OUT}/boxes.txt", "w")
 for k, (o, inb) in enumerate(boxes):
     d = f"{OUT}/b{k}"; os.makedirs(d + "/src", exist_ok=True)
@@ -119,7 +119,7 @@ for k, (o, inb) in enumerate(boxes):
         q = np.rint(p9 + t * n9).astype(int); okq = np.all((q >= 0) & (q < np.array(v9.shape)), 1)
         np.maximum.at(tg, (q[okq, 0], q[okq, 1], q[okq, 2]), val[okq])
     zt = zarr.open(d + "/target.zarr", mode="w", shape=v9.shape, chunks=(128, 128, 128), dtype="u1", compressor=comp, zarr_format=2); zt[:] = tg
-    items.write(f"p4t{k}\t{os.path.abspath(d)}/vol9.zarr\t{os.path.abspath(d)}/target.zarr\t-\t1\tirt\n"); items.flush()
+    items.write(f"p4t{k}\t{os.path.abspath(d)}/vol9.zarr\t{os.path.abspath(d)}/target.zarr\t-\t1\tirt\tscroll:PHercParis4,labels:vc-ink-human\n"); items.flush()
     bx.write(f"PHercParis4 20260411134726 {o[0]} {o[1]} {o[2]} {o[0] + E} {o[1] + E} {o[2] + E}\n"); bx.flush()
     print(f"b{k} at {o.tolist()}: {inb.sum()} points, ink {I[inb].mean():.3f}, vol9 {v9.shape}, target voxels {int((tg > 0).sum())}", flush=True)
     import shutil; shutil.rmtree(d + "/src")   # (the 2.4 um chunks: re-fetchable, ~2 GB a box)

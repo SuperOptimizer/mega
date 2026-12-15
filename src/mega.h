@@ -28,4 +28,9 @@ int wfile(const char *dir, const char *name, const void *b, size_t n);
 void status_open(const char *kind, const char *name);
 void status_argv(int argc, char **argv);
 void status_line(const char *event, const char *fmt, ...);
+/* allow.c: the prize data filter (data/allowed.tsv, docs/prize-data.md): SRCS (comma-separated source IDs) -> the worst verdict;
+   WHY gets the IDs that are not plainly allowed */
+enum { ALLOW_OK, ALLOW_PENDING, ALLOW_LOWER, ALLOW_EXCLUDED };
+int allow_check(const char *srcs, char *why, size_t wn);
+const char *allow_name(int v);
 #endif
