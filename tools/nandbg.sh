@@ -45,9 +45,15 @@ arm() {
     t0=$(date +%s)
     # shellcheck disable=SC2086
     log "arm $n: start"
-    : > "$d/log"; ( tail -n 0 -F "$d/log" 2>/dev/null | grep --line-buffered -E '^step |nancheck|rror|nwc plan' | cut -c1-200 | sed -u "s/^/  $n live: /" ) & TP=$!
+    : > "$d/log"; ( tail -n 0 -F "$d/log" 2>/dev/null | grep --line-buffered -E '^step |nancheck|rror|nwc plan' | cut -c1-200 |
+        while IFS= read -r l; do echo "  $n live $(date +%H:%M:%S): $l"; done ) & TP=$!
+    FL=""; if [ -n "${FEEDLOG:-}" ]; then   # (each feed batch megadv takes - it deletes them - with the time, for rec per sample)
+        ( prev=""; while :; do cur=$(ls "$NDR/feed" 2>/dev/null | grep '\.bin\.zst$' | sort)
+            for f in $prev; do echo "$cur" | grep -qx "$f" || echo "  $n took $(date +%H:%M:%S): $f"; done; prev=$cur; sleep 0.5; done ) & FL=$!; fi
     env -u TRAIN_RESUME_URL NWC_CKPT_DIR=$d $e $MD train "$INIT" --global 8 --steps 300 $XA --until "$U" --ckpt-min 100000 "$@" >> "$d/log" 2>&1
-    rc=$?; sleep 1; kill $TP 2>/dev/null
+    rc=$?; sleep 1; kill $TP $FL 2>/dev/null
+    [ -n "${MEMREP:-}" ] && { awk '/^nwc mem \((un)?planned\)/{p=1} p && /^nwc mem/' "$d/log" | grep -E '^nwc mem \(|bf16|e4m3|rec|stashed by format' | sort -u | head -n 80 | cut -c1-220 | sed "s/^/  $n mem: /"; }
+    [ -n "${FEEDLOG:-}" ] && [ -s "$NDR/boxes.log" ] && { echo "  $n boxes.log (head):"; head -n 3 "$NDR/boxes.log" | cut -c1-200; }
     log "arm $n [$e ] $*: rc $rc, $(($(date +%s) - t0)) s"
     grep -E '^step |nancheck|rror|resumed' "$d/log" | head -n 16 | cut -c1-200 | sed "s/^/  $n: /"
     [ $rc = 0 ] || tail -n 4 "$d/log" | cut -c1-200 | sed "s/^/  $n: /"
@@ -56,6 +62,7 @@ FEED="--feed $NDR/feed"
 for a in ${ARMS:-base syn g1 dil fp8 s128c s128n}; do
     case $a in
     base) arm base MEGADV_CROPS=2 -- $FEED ;;                                      # job 415: CROPS, G8, the feed, the init
+    rec) FEEDLOG=1 MEMREP=1 arm rec MEGADV_CROPS=2 NWC_MEM_REPORT=2 -- $FEED ;;   # base with the batches taken and the plan's formats (501's rec jump)
     syn) arm syn MEGADV_CROPS=2 -- ;;                                              # synthetic views
     g1) arm g1 MEGADV_CROPS=2 -- $FEED --global 1 ;;                               # one micro-batch a step
     dil) env -u TRAIN_RESUME_URL NWC_CKPT_DIR=$NDR/g0 MEGADV_CROPS=2 $MD train "$INIT" --global 8 --steps 300 $XA --until 0 --save-start 1 > $NDR/g0.log 2>&1 &&
