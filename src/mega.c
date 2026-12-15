@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <zstd.h>
 #define MEGA_INFER_GRAPH 1   /* (bump when teacher_run's graph changes: data/prec-infer.set's site indices follow it) */
 #ifndef NWC_SHA
 #define NWC_SHA ""
@@ -345,12 +346,16 @@ static int cmd_bench(int argc, char **argv)
 }
 
 /* ---- mega ft: M4's ink-head fine-tune of the dino_guided net on soft 3D targets ----
-   mega ft CKPT ITEMS.tsv OUTDIR [--side S] [--batch B] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--ckpt-min M] [--seed S] [--until N] [--aug-int P] [--aug-rc P] [--aug-deg P] [--lr-backbone F]
+   mega ft CKPT ITEMS.tsv OUTDIR [--side S] [--batch B] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--ckpt-min M] [--seed S] [--until N] [--aug-int P] [--aug-rc P] [--aug-deg P] [--lr-backbone F] [--lr-decoder F] [--upres PAIRS] [--up-every K] [--up-w W] [--up-grad G]
    (--aug-int P: with probability P a crop's normalised CT gets a random contrast (x0.75..1.25), brightness (+-0.1), curvature
    (+-0.15 v^2) and gaussian noise (sd 0..0.08): the fragments' DLS, the M1-degraded ESRF boxes and real 9 um scans differ in these)
    (CKPT: dino_guided's torch checkpoint (base dg), tools/wsmextract.py's WSM v2 file (base wsm2: resenc.c's WSM net, a new ink
    head on its 192^3 decoder features; --lr-backbone F, default 0.1: its backbone's lr is F x the lr (WSM's own fine-tune
    config: backbone 2e-6, heads 3e-5), by a second AdamW whose moments a checkpoint does not keep: a resume restarts them) or a mega ft .nwc; MEGA_BASE overrides; OUTDIR/base.txt records it)
+   (base wsmb, the default for a WSM file: WSM v2's backbone, mega's arm B decoder and ink head; --upres PAIRS (pair directories, one a
+   line: tools/pair's bulk pairs) adds the up-res task every --up-every K (2) steps: WSM's own decoder (pretrained, lr x --lr-decoder,
+   0.3) to 32 channels at 9 um, a 64^3 window at a pair's sub-window, megadv's uphr stages to 256^3 at 4x; the loss --up-w (1) x
+   (L1 + --up-grad (0.5) x the finite differences' L1) on the 2.4 um CT standardised by its own mean / std)
    (--until N: stop, with a checkpoint, at global step N; the schedules still span --steps: a long run in slices)
    ITEMS.tsv (tab-separated, # comments): name, vol9 zarr (u8 CT at ~9.4 um), target zarr (u8), confidence zarr or -, weight, encoding:
      irt   tools/irtarget.py's: 0 = no target (not trained on), 1..255 = ink (v - 1) / 254
@@ -579,13 +584,163 @@ static void *ft_producer(void *arg)
     }
     return nullptr;
 }
+/* ---- the up-res task (mega ft --upres PAIRS): tools/pair's bulk pairs (DIR/ct9.u8.zst, 384^3 at 9 um; DIR/pair.json's subs_zyx:
+   64^3 windows of it with the registered 2.4 um CT at 4x, DIR/subNN_ct2.u8.zst, 256^3) ---- */
+typedef struct { char dir[512]; int64_t R; int ns; int32_t sub[8][3]; uint8_t *ct9, *ct2[8]; } uppair;
+static uint8_t *zread(const char *path, size_t want)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return nullptr;
+    fseek(f, 0, SEEK_END);
+    const long n = ftell(f);
+    rewind(f);
+    void *z = malloc((size_t)n);
+    uint8_t *o = malloc(want);
+    const int ok = fread(z, 1, (size_t)n, f) == (size_t)n;
+    fclose(f);
+    const size_t r = ok ? ZSTD_decompress(o, want, z, (size_t)n) : 0;
+    free(z);
+    if (!ok || ZSTD_isError(r) || r != want) return free(o), nullptr;
+    return o;
+}
+int up_load(const char *list, uppair **out)   /* PAIRS: one pair directory a line (# comments); the count, or -1 */
+{
+    FILE *f = fopen(list, "r");
+    if (!f) return fprintf(stderr, "mega: cannot read %s\n", list), -1;
+    uppair *P = nullptr;
+    int n = 0;
+    for (char ln[1024]; fgets(ln, sizeof ln, f);) {
+        if (ln[0] == '#' || ln[0] == '\n') continue;
+        ln[strcspn(ln, " \t\n")] = 0;
+        P = realloc(P, sizeof *P * (size_t)(n + 1));
+        uppair *q = &P[n];
+        memset(q, 0, sizeof *q);
+        snprintf(q->dir, sizeof q->dir, "%s", ln);
+        char pj[1100], js[8192] = "";
+        snprintf(pj, sizeof pj, "%s/pair.json", ln);
+        FILE *g = fopen(pj, "r");
+        if (!g) return fprintf(stderr, "mega: no %s\n", pj), -1;
+        const size_t jl = fread(js, 1, sizeof js - 1, g);
+        fclose(g);
+        js[jl] = 0;
+        const char *r = strstr(js, "\"R\":"), *sb = strstr(js, "\"subs_zyx\":");
+        q->R = r ? atoll(r + 4) : 384;
+        for (const char *c = sb ? strchr(sb, '[') + 1 : nullptr; c && q->ns < 8;) {
+            c = strchr(c, '[');
+            if (!c || sscanf(c, "[%d, %d, %d]", &q->sub[q->ns][0], &q->sub[q->ns][1], &q->sub[q->ns][2]) != 3) break;
+            q->ns++, c++;
+        }
+        char zp[1100];
+        snprintf(zp, sizeof zp, "%s/ct9.u8.zst", ln);
+        if (!(q->ct9 = zread(zp, (size_t)(q->R * q->R * q->R)))) return fprintf(stderr, "mega: %s: cannot read\n", zp), -1;
+        for (int j = 0; j < q->ns; j++) {
+            snprintf(zp, sizeof zp, "%s/sub%02d_ct2.u8.zst", ln, j);
+            if (!(q->ct2[j] = zread(zp, 256 * 256 * 256))) return fprintf(stderr, "mega: %s: cannot read\n", zp), -1;
+        }
+        n++;
+    }
+    fclose(f);
+    *out = P;
+    return n;
+}
+/* one up-res sample: pair p's sub-window j inside an S^3 crop (origin random where it holds the window): the crop normalised as the
+   base's input into x, the window's offset in the crop into zyx, the 2.4 um target standardised by its own mean / std into t */
+void up_sample(const uppair *q, int j, int64_t S, uint64_t *rs, float *x, uint8_t *u, float *t, int32_t *zyx)
+{
+    int64_t o[3];
+    for (int a = 0; a < 3; a++) {
+        const int64_t lo = q->sub[j][a] + 64 - S > 0 ? q->sub[j][a] + 64 - S : 0, hi = q->sub[j][a] < q->R - S ? q->sub[j][a] : q->R - S;
+        o[a] = lo + (hi > lo ? (int64_t)(rng(rs) % (uint64_t)(hi - lo + 1)) : 0);
+        zyx[a] = (int32_t)(q->sub[j][a] - o[a]);
+    }
+    for (int64_t z = 0; z < S; z++)
+        for (int64_t y = 0; y < S; y++)
+            memcpy(u + (z * S + y) * S, q->ct9 + ((z + o[0]) * q->R + y + o[1]) * q->R + o[2], (size_t)S);
+    net_norm(u, S * S * S, x);
+    wsm_norm(q->ct2[j], 256 * 256 * 256, t);
+}
+static nt shift_d(nt v, int a, int hi)   /* v along axis a (2..4) without its first (hi) or last voxel */
+{
+    int64_t lo[5] = {0}, up[5];
+    for (int i = 0; i < 5; i++) up[i] = nt_dim(v, i);
+    if (hi) lo[a] = 1;
+    else up[a] -= 1;
+    return nt_slice(v, lo, up);
+}
+nt up_loss(nt u, nt t, double gw)   /* L1 + gw x L1 of the finite differences along the 3 axes */
+{
+    nt l = nt_mean_all(nt_abs(nt_sub(u, t)));
+    for (int a = 2; a < 5 && gw > 0; a++)
+        l = nt_add(l, nt_muls(nt_mean_all(nt_abs(nt_sub(nt_sub(shift_d(u, a, 1), shift_d(u, a, 0)), nt_sub(shift_d(t, a, 1), shift_d(t, a, 0))))), gw / 3));
+    return l;
+}
+
+/* mega upinfer CKPT PAIRS OUTDIR: the up-res head (base wsmb) on every sub-window of each pair: an S^3 (192) crop centred on the
+   window (clamped to the cube), WSM's decoder, uphr -> OUTDIR/PAIRNAME-subNN.f32.zst (256^3 f32, the target's standardised units),
+   for tools/upscore.py */
+static int cmd_upinfer(int argc, char **argv)
+{
+    if (argc < 5) return fprintf(stderr, "usage: mega upinfer CKPT PAIRS OUTDIR\n"), 2;
+    setenv("MEGA_BASE", "wsmb", 0);
+    mega_set_base(argv[2]);
+    if (mega_wsm() != 2) return fprintf(stderr, "mega upinfer: needs base wsmb\n"), 1;
+    uppair *UP;
+    const int n = up_load(argv[3], &UP);
+    if (n < 0) return 1;
+    mkdir(argv[4], 0777);
+    const int64_t S = 192, N = S * S * S, M = 256 * 256 * 256;
+    float *x = malloc(sizeof *x * (size_t)N), *y = malloc(sizeof *y * (size_t)M);
+    uint8_t *u = malloc((size_t)N);
+    int loaded = 0;
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < UP[i].ns; j++) {
+            int64_t o[3];
+            int32_t zyx[3];
+            for (int a = 0; a < 3; a++) {
+                int64_t c = UP[i].sub[j][a] + 32 - S / 2;
+                c = c < 0 ? 0 : c > UP[i].R - S ? UP[i].R - S : c;
+                o[a] = c, zyx[a] = (int32_t)(UP[i].sub[j][a] - c);
+            }
+            for (int64_t z = 0; z < S; z++)
+                for (int64_t yy = 0; yy < S; yy++)
+                    memcpy(u + (z * S + yy) * S, UP[i].ct9 + ((z + o[0]) * UP[i].R + yy + o[1]) * UP[i].R + o[2], (size_t)S);
+            net_norm(u, N, x);
+            nt_step_begin();
+            nt h[RESENC_MAXH];
+            MEGA_NO_INK = 1;
+            resenc_forward(&RESENC_DINO_GUIDED, nt_input(NT_F32, 5, (int64_t[]){1, 1, S, S, S}, x), h);
+            nt up = mega_uphr(mega_wsm_dec(), zyx);
+            if (!loaded) {
+                const char *ck = argv[2];
+                if (strlen(ck) > 4 && !strcmp(ck + strlen(ck) - 4, ".nwc")) {
+                    if (nt_load(ck)) return fprintf(stderr, "mega upinfer: %s: cannot load\n", ck), 1;
+                } else if (wsm_load_torch(ck)) return 1;
+                loaded = 1;
+            }
+            nt_out(up, y);
+            nt_step_end();
+            const char *b = strrchr(UP[i].dir, '/');
+            char op[1200];
+            snprintf(op, sizeof op, "%s/%s-sub%02d.f32.zst", argv[4], b ? b + 1 : UP[i].dir, j);
+            const size_t cap = ZSTD_compressBound(sizeof *y * (size_t)M);
+            void *z = malloc(cap);
+            const size_t zn = ZSTD_compress(z, cap, y, sizeof *y * (size_t)M, 3);
+            FILE *f = fopen(op, "wb");
+            if (!f || ZSTD_isError(zn) || fwrite(z, 1, zn, f) != zn) return fprintf(stderr, "mega upinfer: cannot write %s\n", op), 1;
+            fclose(f), free(z);
+            fprintf(stderr, "mega upinfer: %s\n", op);
+        }
+    return 0;
+}
 static int cmd_ft(int argc, char **argv)
 {
     if (argc < 5) return fprintf(stderr, "usage: mega ft CKPT ITEMS.tsv OUTDIR [--side S] [--batch B] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--ckpt-min M] [--seed S]\n"), 2;
     const char *ckpt = argv[2], *out = argv[4];
     int64_t S = 192, steps = 20000, warm = 500, until = -1;
     int B = 1;
-    double lr0 = 1e-4, lr1 = 1e-6, ckmin = 30, augi = 0, augrc = 0, augdeg = 0, bbm = 0.1;
+    double lr0 = 1e-4, lr1 = 1e-6, ckmin = 30, augi = 0, augrc = 0, augdeg = 0, bbm = 0.1, dlm = 0.3, upw = 1, upg = 0.5;
+    const char *upf = nullptr;
+    int upk = 2;
     uint64_t seed = 0x9E3779B97F4A7C15ull;
     for (int i = 5; i + 1 < argc; i += 2) {
         const char *a = argv[i], *v = argv[i + 1];
@@ -601,6 +756,11 @@ static int cmd_ft(int argc, char **argv)
         else if (!strcmp(a, "--aug-rc")) augrc = atof(v);
         else if (!strcmp(a, "--aug-deg")) augdeg = atof(v);
         else if (!strcmp(a, "--lr-backbone")) bbm = atof(v);
+        else if (!strcmp(a, "--lr-decoder")) dlm = atof(v);
+        else if (!strcmp(a, "--upres")) upf = v;
+        else if (!strcmp(a, "--up-every")) upk = atoi(v);
+        else if (!strcmp(a, "--up-w")) upw = atof(v);
+        else if (!strcmp(a, "--up-grad")) upg = atof(v);
         else if (!strcmp(a, "--seed")) seed ^= (uint64_t)atoll(v) * 0x2545F4914F6CDD1Dull;
         else return fprintf(stderr, "mega ft: unknown %s\n", a), 2;
     }
@@ -635,8 +795,9 @@ static int cmd_ft(int argc, char **argv)
         char bp[1100];
         snprintf(bp, sizeof bp, "%s/base.txt", out);
         FILE *bf = fopen(bp, "w");
-        if (bf) fprintf(bf, "%s\n", mega_wsm() ? "wsm2" : "dg"), fclose(bf);
-        fprintf(stderr, "mega ft: base %s%s\n", mega_wsm() ? "wsm2 (winding surface model v2 + ink head)" : "dg (dino_guided ResEnc)",
+        if (bf) fprintf(bf, "%s\n", mega_base_name()), fclose(bf);
+        fprintf(stderr, "mega ft: base %s%s\n", (const char *[]){"dg (dino_guided ResEnc)", "wsm2 (the full winding surface model v2 + ink head)",
+                "wsmb (WSM v2 backbone + mega's arm B decoder, ink head)"}[mega_wsm()],
                 mega_wsm() ? (bbm != 1 ? ", backbone lr x the --lr-backbone factor" : "") : "");
     }
     const int64_t n = S * S * S, nb = (int64_t)B * n;
@@ -647,7 +808,21 @@ static int cmd_ft(int argc, char **argv)
         F.x[s2] = malloc(sizeof(float) * (size_t)nb), F.t[s2] = malloc(sizeof(float) * (size_t)nb), F.m[s2] = malloc(sizeof(float) * (size_t)nb);
     pthread_mutex_init(&F.mu, nullptr), pthread_cond_init(&F.cv, nullptr);
     const resenc_cfg *c = &RESENC_DINO_GUIDED;
-    nt_opt opt = {0}, optb = {0};   /* (optb: the WSM backbone's, at --lr-backbone x the lr; its moments are not checkpointed) */
+    nt_opt opt[3] = {0};   /* (by wsm_group: new parameters at the lr, the WSM backbone at --lr-backbone x, WSM's decoder at --lr-decoder x
+                              (wsmb; 1 for wsm2); the last two's moments are not checkpointed: a resume restarts them) */
+    const double gm[3] = {1, mega_wsm() ? bbm : 1, mega_wsm() == 2 ? dlm : 1};
+    uppair *UP = nullptr;
+    const int nup = upf ? up_load(upf, &UP) : 0;
+    if (nup < 0) return 1;
+    if (upf && mega_wsm() != 2) return fprintf(stderr, "mega ft: --upres needs the wsmb base\n"), 1;
+    float *ux = nup ? malloc(sizeof(float) * (size_t)(S * S * S)) : nullptr, *ut = nup ? malloc(sizeof(float) * 256 * 256 * 256) : nullptr;
+    uint8_t *uu = nup ? malloc((size_t)(S * S * S)) : nullptr;
+    uint64_t urs = seed ^ 0xA5A5A5A5u;
+    if (nup) {
+        int nw = 0;
+        for (int i = 0; i < nup; i++) nw += UP[i].ns;
+        fprintf(stderr, "mega ft: up-res: %d pairs, %d windows; every %d steps, weight %g, gradient term %g\n", nup, nw, upk, upw, upg);
+    }
     char rp[1024];
     int64_t step0 = ft_newest(out, rp, sizeof rp);
     int loaded = 0;
@@ -656,45 +831,63 @@ static int cmd_ft(int argc, char **argv)
     status_line("start", "\"of\": %lld, \"cfg\": {\"side\": %lld, \"batch\": %d, \"lr\": %g, \"items\": %d, \"ckpt\": \"%s\", \"resume\": %lld}", (long long)steps,
                 (long long)S, B, lr0, ni, ckpt, (long long)(step0 > 0 ? step0 : 0));
     const double topen = now() - tstart;
-    double tlast = now(), tck = now(), lsum = 0, twait = 0, tsave = 0, tfirst = 0, tsteps = 0;
-    int64_t lnum = 0, st = step0 > 0 ? step0 : 0;
+    double tlast = now(), tck = now(), lsum = 0, usum = 0, twait = 0, tsave = 0, tfirst = 0, tsteps = 0, tup = 0;
+    int64_t lnum = 0, unum = 0, st = step0 > 0 ? step0 : 0, ki = 0, nis = 0, nus = 0;
     seed ^= (uint64_t)st * 0x9E3779B97F4A7C15ull;
     F.seed = seed;
     pthread_t prod;
     pthread_create(&prod, nullptr, ft_producer, &F);
     char last[1024] = "";
     for (int64_t k = 0; st < steps && (until < 0 || st < until) && !FT_TERM; st++, k++) {
-        const int slot = (int)(k & 1);
+        /* a step: ink (a producer batch) or, every --up-every steps, up-res (one pair window); the first step both (every parameter made) */
+        const int dou = nup && k % upk == 0, doi = !dou || k == 0;
+        const int slot = (int)(ki & 1);
         const double tw0 = now();
-        pthread_mutex_lock(&F.mu);
-        while (!F.ready[slot]) pthread_cond_wait(&F.cv, &F.mu);
+        if (doi) {
+            pthread_mutex_lock(&F.mu);
+            while (!F.ready[slot]) pthread_cond_wait(&F.cv, &F.mu);
+            const int ferr = F.err;
+            pthread_mutex_unlock(&F.mu);
+            if (ferr) return 1;
+        }
         const double ts0 = now();
         if (k) twait += ts0 - tw0;
-        const int ferr = F.err;
-        pthread_mutex_unlock(&F.mu);
-        if (ferr) return 1;
         float *x = F.x[slot], *t = F.t[slot], *m = F.m[slot];
+        int32_t zyx[3] = {0};
+        if (dou) {
+            const int pi = (int)(rng(&urs) % (uint64_t)nup), j = (int)(rng(&urs) % (uint64_t)UP[pi].ns);
+            up_sample(&UP[pi], j, S, &urs, ux, uu, ut, zyx);
+        }
         const double lr = st < warm ? lr0 * (double)(st + 1) / (double)warm
                                     : lr1 + 0.5 * (lr0 - lr1) * (1 + cos(M_PI * (double)(st - warm) / (double)(steps > warm ? steps - warm : 1)));
         nt_step_begin();
-        nt h[RESENC_MAXH];
-        resenc_forward(c, nt_input(NT_F32, 5, (int64_t[]){B, 1, S, S, S}, x), h);
+        nt h[RESENC_MAXH], l = nullptr, lu = nullptr;
+        if (doi) {
+            MEGA_NO_INK = 0;
+            resenc_forward(c, nt_input(NT_F32, 5, (int64_t[]){B, 1, S, S, S}, x), h);
+            l = nt_soft_bce_dice(h[0], nt_input(NT_F32, 5, (int64_t[]){B, 1, S, S, S}, t), nt_input(NT_F32, 4, (int64_t[]){B, S, S, S}, m), 1.0, 1.0);   /* (mask [N][spatial]) */
+        }
+        if (dou) {
+            MEGA_NO_INK = 1;
+            resenc_forward(c, nt_input(NT_F32, 5, (int64_t[]){1, 1, S, S, S}, ux), h);
+            lu = nt_muls(up_loss(mega_uphr(mega_wsm_dec(), zyx), nt_input(NT_F32, 5, (int64_t[]){1, 1, 256, 256, 256}, ut), upg), upw);
+            MEGA_NO_INK = 0;
+        }
         const int np = resenc_params(nullptr, nullptr);
-        nt *p = malloc(sizeof *p * (size_t)np), *g = malloc(sizeof *g * (size_t)np);
+        nt *p = malloc(sizeof *p * (size_t)np), *g = malloc(sizeof *g * (size_t)np), *pg[3], *gg[3];
         resenc_params(p, nullptr);
-        nt *pr = malloc(sizeof *pr * (size_t)np), *pb = malloc(sizeof *pb * (size_t)np), *gr = malloc(sizeof *gr * (size_t)np), *gb = malloc(sizeof *gb * (size_t)np);
-        int nr = 0, nbb = 0;
+        int ng[3] = {0};
+        for (int q = 0; q < 3; q++) pg[q] = malloc(sizeof(nt) * (size_t)np), gg[q] = malloc(sizeof(nt) * (size_t)np);
         for (int i = 0; i < np; i++) {
-            if (mega_wsm() && bbm != 1 && wsm_is_backbone(i)) pb[nbb++] = p[i];
-            else pr[nr++] = p[i];
+            const int q = mega_wsm() ? wsm_group(i) : 0;
+            pg[q][ng[q]++] = p[i];
         }
-        if (!opt.n) {
-            nt_opt_init(&opt, NT_ADAMW, nr, pr), opt.lr = lr0, opt.wd = 1e-4;
-            if (nbb) nt_opt_init(&optb, NT_ADAMW, nbb, pb), optb.lr = lr0 * bbm, optb.wd = 1e-4;
-        }
+        if (!opt[0].n)
+            for (int q = 0; q < 3; q++)
+                if (ng[q]) nt_opt_init(&opt[q], NT_ADAMW, ng[q], pg[q]), opt[q].lr = lr0 * gm[q], opt[q].wd = 1e-4;
         if (!loaded) {
             if (step0 > 0) {
-                if (nt_load_opt(rp, &opt)) return fprintf(stderr, "mega ft: cannot resume from %s\n", rp), 1;
+                if (nt_load_opt(rp, &opt[0])) return fprintf(stderr, "mega ft: cannot resume from %s\n", rp), 1;
                 fprintf(stderr, "mega ft: resumed from %s (step %lld)\n", rp, (long long)step0);
                 snprintf(last, sizeof last, "%s", rp);
             } else if (strlen(ckpt) > 4 && !strcmp(ckpt + strlen(ckpt) - 4, ".nwc")) {   /* a mega ft checkpoint (M5's rounds): its weights, a fresh optimiser */
@@ -705,38 +898,53 @@ static int cmd_ft(int argc, char **argv)
             } else if (nt_load_pt(ckpt, "ema_model", nullptr) != np - resenc_ctprior()) return fprintf(stderr, "mega ft: %s: not every parameter loaded\n", ckpt), 1;
             loaded = 1;
         }
-        opt.lr = lr, optb.lr = lr * bbm;
-        float loss = 0;
-        nt l = nt_soft_bce_dice(h[0], nt_input(NT_F32, 5, (int64_t[]){B, 1, S, S, S}, t), nt_input(NT_F32, 4, (int64_t[]){B, S, S, S}, m), 1.0, 1.0);   /* (mask [N][spatial]) */
-        nt_out(l, &loss);
-        nt_grad(l, np, p, g);
-        if (nbb) {
-            int jr = 0, jb = 0;
-            for (int i = 0; i < np; i++) {
-                if (wsm_is_backbone(i)) gb[jb++] = g[i];
-                else gr[jr++] = g[i];
-            }
-            nt_opt_step(&opt, gr), nt_opt_step(&optb, gb);
-        } else nt_opt_step(&opt, g);
-        free(p), free(g), free(pr), free(pb), free(gr), free(gb);
+        for (int q = 0; q < 3; q++) opt[q].lr = lr * gm[q];
+        float loss = 0, lossu = 0;
+        nt lt = l && lu ? nt_add(l, lu) : l ? l : lu;
+        if (l) nt_out(l, &loss);
+        if (lu) nt_out(lu, &lossu);
+        nt_grad(lt, np, p, g);
+        int jg[3] = {0};
+        for (int i = 0; i < np; i++) {
+            const int q = mega_wsm() ? wsm_group(i) : 0;
+            gg[q][jg[q]++] = g[i];
+        }
+        for (int q = 0; q < 3; q++)
+            if (ng[q]) nt_opt_step(&opt[q], gg[q]);
+        free(p), free(g);
+        for (int q = 0; q < 3; q++) free(pg[q]), free(gg[q]);
         nt_step_end();
+        if (k < 3) {   /* (each program's memory plan: the first step's, then an ink and an up-res one) */
+            const nt_mem_info mi = nt_mem_last();
+            fprintf(stderr, "mega ft: step %lld (%s) memory: live peak %.2f GB, arena %.2f GB, parameters %.2f GB, budget %.2f GB, host %.2f GB; "
+                    "%d recomputed, %d offloaded (+%.3f s)\n", (long long)k, dou && doi ? "ink + up-res" : dou ? "up-res" : "ink", (double)mi.live / 1e9,
+                    (double)mi.arena / 1e9, (double)mi.params / 1e9, (double)mi.budget / 1e9, (double)mi.host / 1e9, mi.recompute, mi.offload, mi.extra_s);
+        }
         if (!k) tfirst = now() - tw0;
-        else tsteps += now() - ts0;
-        pthread_mutex_lock(&F.mu);
-        F.ready[slot] = 0;
-        pthread_cond_broadcast(&F.cv);
-        pthread_mutex_unlock(&F.mu);
-        lsum += loss, lnum++;
+        else if (dou) tup += now() - ts0, nus++;
+        else tsteps += now() - ts0, nis++;
+        if (doi) {
+            pthread_mutex_lock(&F.mu);
+            F.ready[slot] = 0;
+            pthread_cond_broadcast(&F.cv);
+            pthread_mutex_unlock(&F.mu);
+            ki++;
+            lsum += loss, lnum++;
+        }
+        if (dou) usum += lossu, unum++;
         if (now() - tlast >= 60 || st + 1 == steps) {
-            status_line("step", "\"step\": %lld, \"of\": %lld, \"loss\": {\"total\": %.6g}, \"lr\": %.3g", (long long)(st + 1), (long long)steps, lsum / (double)lnum, lr);
-            printf("step %lld loss %.5f lr %.3g\n", (long long)(st + 1), lsum / (double)lnum, lr), fflush(stdout);
-            tlast = now(), lsum = 0, lnum = 0;
+            status_line("step", "\"step\": %lld, \"of\": %lld, \"loss\": {\"total\": %.6g, \"upres\": %.6g}, \"lr\": %.3g", (long long)(st + 1), (long long)steps,
+                        lnum ? lsum / (double)lnum : 0.0, unum ? usum / (double)unum : 0.0, lr);
+            printf("step %lld loss %.5f%s lr %.3g\n", (long long)(st + 1), lnum ? lsum / (double)lnum : 0.0, "", lr);
+            if (unum) printf("step %lld upres %.5f\n", (long long)(st + 1), usum / (double)unum);
+            fflush(stdout);
+            tlast = now(), lsum = 0, lnum = 0, usum = 0, unum = 0;
         }
         if (now() - tck >= 60 * ckmin) {
             char pth[1024];
             snprintf(pth, sizeof pth, "%s/ft-%08lld.nwc", out, (long long)(st + 1));
             const double tv = now();
-            if (nt_save_opt(pth, &opt)) return fprintf(stderr, "mega ft: cannot write %s\n", pth), 1;
+            if (nt_save_opt(pth, &opt[0])) return fprintf(stderr, "mega ft: cannot write %s\n", pth), 1;
             if (last[0]) remove(last);
             snprintf(last, sizeof last, "%s", pth), tck = now(), tsave += tck - tv;
         }
@@ -751,13 +959,12 @@ static int cmd_ft(int argc, char **argv)
         snprintf(pth, sizeof pth, "%s/ft-%08lld.nwc", out, (long long)st);
         if (strcmp(pth, last)) {
             const double tv = now();
-            if (nt_save_opt(pth, &opt)) return fprintf(stderr, "mega ft: cannot write %s\n", pth), 1;
+            if (nt_save_opt(pth, &opt[0])) return fprintf(stderr, "mega ft: cannot write %s\n", pth), 1;
             if (last[0]) remove(last);
             tsave += now() - tv;
         }
-        const int64_t ns = st - (step0 > 0 ? step0 : 0);
-        printf("mega ft wall: %.1f s: items %.1f s, first step %.1f s (load + compile), %lld steps %.1f s (%.3f s a step), data wait %.1f s, saves %.1f s\n",
-               now() - tstart, topen, tfirst, (long long)(ns > 1 ? ns - 1 : 0), tsteps, ns > 1 ? tsteps / (double)(ns - 1) : 0.0, twait, tsave);
+        printf("mega ft wall: %.1f s: items %.1f s, first step %.1f s (load + compile), %lld ink steps %.1f s (%.3f s a step), %lld up-res steps %.1f s (%.3f s a step), data wait %.1f s, saves %.1f s\n",
+               now() - tstart, topen, tfirst, (long long)nis, tsteps, nis ? tsteps / (double)nis : 0.0, (long long)nus, tup, nus ? tup / (double)nus : 0.0, twait, tsave);
         printf("mega ft: %lld steps, %s\n", (long long)st, pth);
         status_line("end", "\"step\": %lld, \"msg\": \"%s\"", (long long)st, pth);
     }
@@ -823,6 +1030,7 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "feed")) return cmd_feed(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "infer")) return cmd_infer(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "wsmref")) return cmd_wsmref(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "upinfer")) return cmd_upinfer(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "ft")) return cmd_ft(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "diloco")) return cmd_diloco(argc, argv);
     fprintf(stderr, "usage: mega cmp|box|bench|pair ... (see src/mega.c)\n");

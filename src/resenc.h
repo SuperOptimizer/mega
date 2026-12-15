@@ -29,13 +29,18 @@ int resenc_ctprior(void);                     /* their elements */
 /* villa's percentile_minmax (vc_reader Normalize('percentile', lower, upper)): clipped to the crop's own numpy-linear lower / upper
    percentiles, scaled to [0, 1]; a span under 1e-6 gives zeros */
 void resenc_norm_pct(const uint8_t *src, int64_t n, float *dst, double lower, double upper);
-/* the base net (MEGA_BASE=wsm2|dg; unset: the checkpoint's directory's base.txt, else "wsm" in its path; else dg): mega_wsm() 1
-   makes resenc_forward the winding surface model v2 with an ink head (resenc.c) */
+/* the base net (MEGA_BASE=wsmb|wsm2|dg; unset: the checkpoint's directory's base.txt, else wsmb for "wsm" in its path; else dg):
+   mega_wsm() 1 (wsm2): resenc_forward is the full winding surface model v2 with an ink head; 2 (wsmb): its backbone with mega's arm B
+   decoder and ink head (resenc.c) */
 void mega_set_base(const char *ckpt);
 int mega_wsm(void);
 void net_norm(const uint8_t *u, int64_t n, float *dst);   /* the base's input normalisation of a crop */
 void wsm_norm(const uint8_t *u, int64_t n, float *dst);   /* standardise(): (v - mean) / max(std, 1) */
 int wsm_load_torch(const char *ckpt);                     /* tools/wsmextract.py's file into everything but heads.ink */
-int wsm_is_backbone(int i);                               /* parameter i (resenc_params' order) is in backbone.* */
+int wsm_group(int i);   /* parameter i (resenc_params' order): 1 backbone.*, 2 decoder.* (WSM's), 0 new */
 extern nt WSM_FEAT, WSM_TOK;
+extern int MEGA_NO_INK;   /* wsmb: resenc_forward stops after the backbone (heads[0] null) */
+nt mega_wsm_dec(void);    /* WSM's CleanTrilinearDecoder on the last forward's backbone -> [B][32][S^3] */
+const char *mega_base_name(void);              /* dg, wsm2 or wsmb */
+nt mega_uphr(nt feat, const int32_t *zyx);    /* the up-res head on a 64^3 window of the stride-1 features -> [B][1][256^3] */
 #endif

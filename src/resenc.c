@@ -216,11 +216,12 @@ void resenc_norm_pct(const uint8_t *src, int64_t n, float *dst, double lower, do
    the skip being stage 0 with the standardised CT)), then a new 1^3 ink head on the 192^3 features (heads.ink). Its input is
    standardise(): (v - mean) / max(std, 1) per crop on the u8 scale (wsm_norm). Names as the checkpoint's: backbone.*, decoder.*,
    heads.ink.*; tools/wsmextract.py's file holds the first two under "teacher" and "decoder". */
-static int BASE = -1;   /* 1: wsm2 */
+static int BASE = -1;   /* 0 dg, 1 wsm2 (the full WSM net), 2 wsmb (WSM backbone + mega's arm B decoder: the default for a WSM file) */
+static int base_of(const char *b) { return !strcmp(b, "wsm2") ? 1 : !strcmp(b, "wsmb") ? 2 : 0; }
 void mega_set_base(const char *ckpt)
 {
     const char *e = getenv("MEGA_BASE");
-    if (e && *e) { BASE = !strcmp(e, "wsm2"); return; }
+    if (e && *e) { BASE = base_of(e); return; }
     BASE = 0;
     if (!ckpt) return;
     char d[1024], b[32] = "";
@@ -229,12 +230,13 @@ void mega_set_base(const char *ckpt)
     snprintf(sl ? sl + 1 : d, sizeof d - (size_t)(sl ? sl + 1 - d : 0), "base.txt");
     FILE *f = fopen(d, "r");
     if (f) {
-        if (fscanf(f, "%31s", b) == 1) BASE = !strcmp(b, "wsm2");
+        if (fscanf(f, "%31s", b) == 1) BASE = base_of(b);
         fclose(f);
         return;
     }
-    BASE = strstr(ckpt, "wsm") != nullptr;
+    BASE = strstr(ckpt, "wsm") ? 2 : 0;
 }
+const char *mega_base_name(void) { return (const char *[]){"dg", "wsm2", "wsmb"}[mega_wsm()]; }
 int mega_wsm(void)
 {
     if (BASE < 0) mega_set_base(nullptr);
@@ -253,13 +255,17 @@ void net_norm(const uint8_t *u, int64_t n, float *dst)
     if (mega_wsm()) wsm_norm(u, n, dst);
     else resenc_norm_pct(u, n, dst, 1.0, 99.0);
 }
-int wsm_is_backbone(int i) { return i >= 0 && i < NREG && !strncmp(REG[i].name, "backbone.", 9); }
+int wsm_group(int i)   /* 1 backbone.*, 2 decoder.* (WSM's pretrained decoder), 0 the rest (new) */
+{
+    if (i < 0 || i >= NREG) return 0;
+    return !strncmp(REG[i].name, "backbone.", 9) ? 1 : !strncmp(REG[i].name, "decoder.", 8) ? 2 : 0;
+}
 int wsm_load_torch(const char *ckpt)   /* tools/wsmextract.py's file: everything but heads.ink; 0, or -1 */
 {
     const int a = nt_load_pt(ckpt, "teacher", nullptr), b = nt_load_pt(ckpt, "decoder", nullptr);
     int want = 0;
-    for (int i = 0; i < NREG; i++) want += strncmp(REG[i].name, "heads.ink.", 10) != 0;
-    if (a < 0 || b < 0 || a + b != want) return fprintf(stderr, "mega: %s: %d + %d tensors loaded, the WSM net has %d besides its ink head\n", ckpt, a, b, want), -1;
+    for (int i = 0; i < NREG; i++) want += wsm_group(i) > 0;
+    if (a < 0 || b < 0 || a + b != want) return fprintf(stderr, "mega: %s: %d + %d tensors loaded, the net has %d to load\n", ckpt, a, b, want), -1;
     return 0;
 }
 static char *wj(const char *a, const char *b)
@@ -380,7 +386,47 @@ static nt wup2(nt x)   /* trilinear x2 (align_corners false): per axis, even 0.7
     }
     return x;
 }
-nt WSM_FEAT, WSM_TOK;   /* the last forward's 192^3 decoder features and normed patch tokens (the check) */
+static nt bconv(nt x, const char *pre, int64_t co, int k)   /* megadv's conv: zero padding, bias, init 1/sqrt(fan in) */
+{
+    const int64_t ci = nt_dim(x, 1);
+    nt w = P(5, (int64_t[]){co, ci, k, k, k}, 1 / sqrt((double)(ci * k * k * k)), "%s.weight", pre);
+    nt y = nt_conv(x, w, (int[]){1, 1, 1}, (int[]){k / 2, k / 2, k / 2}, nullptr, 1);
+    return nt_add(y, wch(P(1, (int64_t[]){co}, 0, "%s.bias", pre), 5));
+}
+static nt bconvT2(nt x, const char *pre, int64_t co)   /* ConvTranspose3d k = s = 2, weight [Ci][Co][2][2][2] */
+{
+    const int64_t ci = nt_dim(x, 1);
+    nt w = P(5, (int64_t[]){ci, co, 2, 2, 2}, 1 / sqrt((double)ci), "%s.weight", pre);
+    nt w1 = nt_reshape(nt_transpose(nt_reshape(w, 2, (int64_t[]){ci, co * 8}), 0, 1), 5, (int64_t[]){co * 8, ci, 1, 1, 1});
+    nt y = nt_pixel_shuffle(nt_conv(x, w1, nullptr, nullptr, nullptr, 1), (int[]){2, 2, 2});
+    return nt_add(y, wch(P(1, (int64_t[]){co}, 0, "%s.bias", pre), 5));
+}
+static nt bcbl(nt x, const char *pre, int64_t co)   /* conv3 + InstanceNorm (affine) + LeakyReLU(0.01) */
+{
+    nt y = bconv(x, wj(pre, ".conv"), co, 3);
+    y = nt_group_norm(y, (int)co, P(1, (int64_t[]){co}, -1, "%s.norm.weight", pre), P(1, (int64_t[]){co}, 0, "%s.norm.bias", pre), 1e-5);
+    return nt_max(y, nt_muls(y, 0.01));
+}
+static nt bstage(nt h, nt skip, const char *pre, int64_t w)
+{
+    h = bconvT2(h, wj(pre, ".up"), w);
+    if (skip) h = nt_concat(2, (nt[]){h, skip}, 1);
+    return bcbl(bcbl(h, wj(pre, ".c0"), w), wj(pre, ".c1"), w);
+}
+/* the up-resolution head (megadv's uphr, M2's pretext): a 64^3 window of the stride-1 features at the runtime offset zyx (one
+   program for every window), 2 x (ConvTranspose 2^3 + 2 x conv3 IN LReLU) at 32 then 16 channels, 1^3 to one channel: the CT at
+   4x per axis ([B][1][256^3]) */
+nt mega_uphr(nt feat, const int32_t *zyx)
+{
+    const int32_t o[5] = {0, 0, zyx[0], zyx[1], zyx[2]};
+    nt w = nt_slice_dyn(feat, nt_input(NT_I32, 1, (int64_t[]){5}, o), (int64_t[]){nt_dim(feat, 0), nt_dim(feat, 1), 64, 64, 64});
+    w = bstage(bstage(w, nullptr, "up.s0", 32), nullptr, "up.s1", 16);
+    return bconv(w, "up.head", 1, 1);
+}
+nt WSM_FEAT, WSM_TOK, WSM_SK0, WSM_SK1, WSM_SK2, WSM_X;
+int MEGA_NO_INK;   /* wsmb: the forward stops at the backbone (an up-res step) */
+nt mega_wsm_dec(void);
+/* the last forward's 192^3 decoder features and normed patch tokens (the check) */
 static nt wsm_forward(nt x, nt *heads)
 {
     const int64_t B = nt_dim(x, 0);
@@ -406,11 +452,30 @@ static nt wsm_forward(nt x, nt *heads)
     for (int b = 0; b < W_DEPTH; b++) t = weva(t, b, c);
     t = wln(t, "backbone.norm");
     nt tok = WSM_TOK = nt_reshape(nt_transpose(wsl(t, 1, W_NPRE, W_NPRE + T), 1, 2), 5, (int64_t[]){B, W_EMB, g, g, g});
+    WSM_SK0 = sk[0], WSM_SK1 = sk[1], WSM_SK2 = sk[2], WSM_X = x;
+    if (BASE == 2 && MEGA_NO_INK) return heads[0] = nullptr;
+    if (BASE == 2) {   /* megadv's arm B decoder (mega docs/plan.md): tokens + the stride-8 stage, 1^3 to 256; up 2x (ConvTranspose 2^3),
+                          concat the stage there, 2 x (conv3 + InstanceNorm + LeakyReLU 0.01) at 128 64 32; the ink head 1^3 */
+        nt hd = bconv(nt_concat(2, (nt[]){tok, sk[3]}, 1), "dec.bottleneck", 256, 1);
+        static const int64_t WD[3] = {128, 64, 32};
+        for (int i = 0; i < 3; i++) {
+            char pre[32];
+            snprintf(pre, sizeof pre, "dec.s%d", i);
+            hd = bstage(hd, sk[2 - i], pre, WD[i]);
+        }
+        WSM_FEAT = hd;
+        heads[0] = bconv(hd, "heads.ink", 1, 1);
+        return hd;
+    }
+    return heads[0] = wconv(mega_wsm_dec(), "heads.ink", 1, 1, 1, 1), WSM_FEAT;
+}
+/* WSM v2's CleanTrilinearDecoder on the last forward's backbone outputs -> [B][32][S^3] (wsm2's ink features; wsmb's up-res trunk) */
+nt mega_wsm_dec(void)
+{
+    nt tok = WSM_TOK, x = WSM_X, sk[3] = {WSM_SK0, WSM_SK1, WSM_SK2};
     nt y24 = wblock(wblock(wproj(tok, "decoder.tokens_proj", 256), "decoder.bottom1", 256), "decoder.bottom2", 256);
     nt y48 = wblock(nt_concat(2, (nt[]){wup2(wproj(y24, "decoder.proj_24", 128)), wproj(sk[2], "decoder.skip2_proj", 128)}, 1), "decoder.block_48", 128);
     nt y96 = wblock(nt_concat(2, (nt[]){wup2(wproj(y48, "decoder.proj_48", 64)), wproj(sk[1], "decoder.skip1_proj", 64)}, 1), "decoder.block_96", 64);
     nt s0 = wproj(nt_concat(2, (nt[]){sk[0], x}, 1), "decoder.skip0_proj", 32);
-    nt feat = WSM_FEAT = wblock(nt_concat(2, (nt[]){wup2(wproj(y96, "decoder.proj_96", 32)), s0}, 1), "decoder.block_192", 32);
-    heads[0] = wconv(feat, "heads.ink", 1, 1, 1, 1);
-    return feat;
+    return WSM_FEAT = wblock(nt_concat(2, (nt[]){wup2(wproj(y96, "decoder.proj_96", 32)), s0}, 1), "decoder.block_192", 32);
 }
