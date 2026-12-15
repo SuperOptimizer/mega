@@ -22,6 +22,13 @@ INIT=/root/init/teacher_step_640000.pt INITSZ=642926527
 INITURL=https://huggingface.co/scrollprize/dinovol_8um_ps192_102126/resolve/main/teacher_step_640000.pt
 log() { echo "m3 $(date '+%m-%d %H:%M:%S'): $*"; }
 mkdir -p "$CK" /root/init /root/feed /root/feedcache
+# (a reused instance keeps /root from its last job: an old feed's layout.json and batches, and checkpoints of another run - a worker
+#  of m3dc3 resumed 459's and read a layout.json that did not match. The feed is remade; another run's checkpoints are put aside)
+for f in /root/feed/layout.json /root/feed/layout.json.tmp /root/feed/s*.bin.zst; do [ -f "$f" ] && rm -f "$f"; done
+if [ -f "$CK/.m3name" ] && [ "$(cat "$CK/.m3name")" != "$NAME" ]; then
+    mkdir -p "/root/ckpt-old/$(cat "$CK/.m3name")" && for f in "$CK"/ssl-*.nwc; do [ -f "$f" ] && mv "$f" "/root/ckpt-old/$(cat "$CK/.m3name")/"; done
+fi
+echo "$NAME" > "$CK/.m3name"
 export MCUDA_SASS_FALLBACKS=${MCUDA_SASS_FALLBACKS:-$CK/sass-fallbacks.log}   # (a950's audit; comes back with the checkpoints)
 # 1. build
 M=$(readlink -f "${NWC_MCC:-/root/mcc}")
