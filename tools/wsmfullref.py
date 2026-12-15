@@ -2,7 +2,8 @@
 atlas_surface/model.py AtlasV9Model and its dinovol_2, read from a staged copy; CPU f32, eval) on one 192^3 u8 crop (default: the
 Paris 4 held-out box b0 at 68 68 68), the original checkpoint's ema_model loaded strictly. Writes to OUT, as raw f32: ct.u8, x
 (standardise()), stem, stage0..3, final_proj, block0, x_norm_patchtokens, x_norm_clstoken (dvref.py's names: `megadv ref`), and
-dec_y24, dec_y48, dec_y96, dec_feat (the decoder's outputs) and band (the band head's logits), for mega's WSM net check."""
+dec_y24, dec_y48, dec_y96, dec_feat (the decoder's outputs) and the heads' outputs (band logits, Q, phi_96, phasor_delta_96, phi_192),
+for mega's WSM net check (`mega wsmref`)."""
 import os, sys
 import numpy as np, torch, zarr
 S_ = os.environ.get("WSM_SRC", "/data/mega/wsm2/src78180bea")
@@ -45,5 +46,5 @@ with torch.no_grad():
     o = m(ct.float())
     x = standardise(ct.float())
 u8.tofile(f"{out}/ct.u8"); x.numpy().astype(np.float32).tofile(f"{out}/x.f32")
-for k, a in list(acts.items()) + [(k, v.float().numpy()) for k, v in dec.items()] + [("band", o["band"].float().numpy())]:
+for k, a in list(acts.items()) + [(k, v.float().numpy()) for k, v in dec.items()] + [(k, o[k].float().numpy()) for k in ("band", "Q", "phi_96", "phasor_delta_96", "phi_192") if k in o]:
     a.astype(np.float32).tofile(f"{out}/{k}.f32"); print(k, a.shape, float(np.abs(a).mean()))

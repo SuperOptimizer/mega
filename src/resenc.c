@@ -295,7 +295,7 @@ int wsm_load_torch(const char *ckpt)   /* tools/wsmextract.py's file: everything
 {
     const int a = nt_load_pt(ckpt, "teacher", nullptr), b = nt_load_pt(ckpt, "decoder", nullptr);
     int want = 0;
-    for (int i = 0; i < NREG; i++) want += wsm_group(i) > 0;
+    for (int i = 0; i < NREG; i++) want += wsm_group(i) > 0 || (!strncmp(REG[i].name, "heads.", 6) && strncmp(REG[i].name, "heads.ink", 9));   /* WSM's own heads */
     if (a < 0 || b < 0 || a + b != want) return fprintf(stderr, "mega: %s: %d + %d tensors loaded, the net has %d to load\n", ckpt, a, b, want), -1;
     return 0;
 }
@@ -510,4 +510,68 @@ nt mega_wsm_dec(void)
     nt s0 = wproj(nt_concat(2, (nt[]){sk[0], x}, 1), "decoder.skip0_proj", 32);
     WSM_Y24 = y24, WSM_Y48 = y48, WSM_Y96 = y96;
     return WSM_FEAT = wblock(nt_concat(2, (nt[]){wup2(wproj(y96, "decoder.proj_96", 32)), s0}, 1), "decoder.block_192", 32);
+}
+static nt wsum3(nt x) { return nt_sum(x, 7u << 2, 1); }
+static nt wmean3(nt x) { return nt_mean(x, 7u << 2, 1); }
+static nt wgrad(nt x, int a)   /* torch.gradient along axis a (spacing 1): central inside, one-sided at the ends */
+{
+    const int64_t n = nt_dim(x, a);
+    return nt_concat(3, (nt[]){nt_sub(wsl(x, a, 1, 2), wsl(x, a, 0, 1)), nt_muls(nt_sub(wsl(x, a, 2, n), wsl(x, a, 0, n - 2)), 0.5),
+                               nt_sub(wsl(x, a, n - 1, n), wsl(x, a, n - 2, n - 1))}, a);
+}
+static nt wspline(nt x)   /* atlas_surface _spline_samples: cardinal cubic B-spline at the knots, ends replicated */
+{
+    for (int a = 2; a < 5; a++) {
+        const int64_t n = nt_dim(x, a);
+        nt lo = nt_concat(2, (nt[]){wsl(x, a, 0, 1), wsl(x, a, 0, n - 1)}, a), hi = nt_concat(2, (nt[]){wsl(x, a, 1, n), wsl(x, a, n - 1, n)}, a);
+        x = nt_muls(nt_add(nt_add(lo, hi), nt_muls(x, 4)), 1.0 / 6);
+    }
+    return x;
+}
+/* WSM v2's winding heads on the last mega_wsm_dec() (atlas_surface AtlasV9Model.forward, 192^3 decoder, pooled phasor grid 16,
+   max turns 0.55); fg = (raw CT > 0) as f32 [B][1][S^3]. band: logits [B][1][S^3]; Q [B][5][S^3]; phi96: phi_96 [B][1][(S/2)^3]
+   (mean-free); dphi: the phasor head's delta_96; phic: phi_192 + c = up(phi_96) + up(delta_96) [B][1][S^3]; cs [B][2]: (cos, sin)
+   of 2 pi c, align_phase_circular_3d's ridge-weighted mean phase (1, 0 without ridge): phi_192 = phic - atan2(sin, cos) / 2 pi.
+   (nwc has no atan2, and c is one constant per cube: the demodulation uses cos / sin(2 pi (u - c)) by the angle-difference
+   identities, and the head's coarse phase gradient does not see c.) */
+void mega_wsm_heads(nt fg, nt *band, nt *Q, nt *phi96, nt *dphi, nt *phic, nt *cs)
+{
+    nt feat = WSM_FEAT, x = WSM_X;
+    const int64_t B = nt_dim(feat, 0), S = nt_dim(feat, 2), G = 16, s = S / G;
+    nt bd = *band = wconv(feat, "heads.band", 1, 1, 1, 1);
+    *Q = wconv(wgn(wconv(feat, "heads.Q.0", 32, 3, 1, 0), "heads.Q.1", 1), "heads.Q.3", 5, 1, 1, 1);
+    nt p48 = nt_add(wup2(wconv(WSM_Y24, "heads.phi_24", 1, 1, 1, 0)), wconv(WSM_Y48, "heads.delta_phi_48", 1, 1, 1, 0));
+    nt p96 = nt_add(wup2(p48), wconv(WSM_Y96, "heads.delta_phi_96", 1, 1, 1, 0));
+    p96 = *phi96 = nt_sub(p96, wmean3(p96));
+    /* align_phase_circular_3d on up(phi_96) with w = relu(sigmoid(band) - 0.5)^2 */
+    nt bp = nt_sigmoid(bd), u = wup2(p96), w = nt_square(nt_relu(nt_adds(bp, -0.5)));
+    nt ang = nt_muls(u, 2 * M_PI), cu = nt_cos(ang), su = nt_sin(ang);
+    nt sm = wsum3(nt_mul(w, su)), cm = wsum3(nt_mul(w, cu)), r = nt_sqrt(nt_add(nt_square(sm), nt_square(cm)));
+    const int64_t s1[5] = {B, 1, 1, 1, 1};
+    nt ok = nt_gt(nt_min(nt_adds(wsum3(w), -1e-4), r), nt_full(NT_F32, 5, s1, 0));
+    nt rr = nt_recip(nt_max(r, nt_full(NT_F32, 5, s1, 1e-30)));
+    nt cc = nt_where(ok, nt_mul(cm, rr), nt_full(NT_F32, 5, s1, 1)), ss = nt_where(ok, nt_mul(sm, rr), nt_full(NT_F32, 5, s1, 0));
+    *cs = nt_reshape(nt_concat(2, (nt[]){cc, ss}, 1), 2, (int64_t[]){B, 2});
+    nt cb = nt_add(nt_mul(cu, cc), nt_mul(su, ss)), sb = nt_sub(nt_mul(su, cc), nt_mul(cu, ss));   /* cos / sin 2 pi base_192 */
+    /* phasor_demod_pool_3d at S^3 onto G^3: basic cues (w, bp, CT std, 1), 12 projected decoder channels */
+    const int pk[3] = {(int)s, (int)s, (int)s};
+    nt evb = nt_concat(3, (nt[]){w, bp, x}, 1), one = nt_full(NT_F32, 5, (int64_t[]){B, 1, G, G, G}, 1);
+    nt reb = nt_concat(2, (nt[]){nt_avg_pool(nt_mul(evb, cb), pk, pk, nullptr), nt_avg_pool(cb, pk, pk, nullptr)}, 1);
+    nt imb = nt_concat(2, (nt[]){nt_avg_pool(nt_mul(evb, sb), pk, pk, nullptr), nt_avg_pool(sb, pk, pk, nullptr)}, 1);
+    nt mb = nt_concat(2, (nt[]){nt_avg_pool(evb, pk, pk, nullptr), one}, 1), fgp = nt_avg_pool(fg, pk, pk, nullptr);
+    nt evk = wconv(feat, "heads.phasor.ev_proj", 12, 1, 1, 1);
+    nt rek = nt_avg_pool(nt_mul(evk, cb), pk, pk, nullptr), imk = nt_avg_pool(nt_mul(evk, sb), pk, pk, nullptr);
+    const int ak[3] = {(int)(S / 2 / G), (int)(S / 2 / G), (int)(S / 2 / G)};
+    nt bg = nt_avg_pool(p96, ak, ak, nullptr);   /* F.interpolate area 96 -> G (c drops out of the gradient) */
+    nt gg = nt_muls(nt_concat(3, (nt[]){wgrad(bg, 2), wgrad(bg, 3), wgrad(bg, 4)}, 1), (double)G / 24);
+    nt magb = nt_sqrt(nt_adds(nt_add(nt_square(reb), nt_square(imb)), 1e-6)), magk = nt_sqrt(nt_adds(nt_add(nt_square(rek), nt_square(imk)), 1e-6));
+    nt ib = nt_recip(nt_adds(magb, 0.05)), ik = nt_recip(nt_adds(magk, 0.05));
+    nt in = nt_concat(9, (nt[]){nt_mul(reb, ib), nt_mul(imb, ib), magb, nt_mul(rek, ik), nt_mul(imk, ik), magk, mb, gg, fgp}, 1);
+    nt h0 = wblock(in, "heads.phasor.e0", 48);
+    nt h1 = wblock(nt_avg_pool(h0, (int[]){2, 2, 2}, (int[]){2, 2, 2}, nullptr), "heads.phasor.e1", 96);
+    h1 = nt_add(h1, wmean3(h1));
+    nt u0 = wblock(nt_concat(2, (nt[]){wup2(h1), h0}, 1), "heads.phasor.u0", 48);
+    nt kn = wspline(nt_muls(nt_tanh(wconv(u0, "heads.phasor.out_proj", 1, 1, 1, 1)), 0.55));
+    nt d96 = *dphi = nt_upsample_linear(kn, (int64_t[]){S / 2, S / 2, S / 2}, 0);
+    *phic = nt_add(u, wup2(d96));
 }

@@ -111,8 +111,8 @@ static void sig_range(int64_t lo, int64_t hi, void *p)
 
 /* the teacher's ink probability (x 255, u8, zstd) over a whole u8 array, or a box of it: for the validation harness */
 /* mega wsmref CKPT DIR: the WSM net (resenc.c) on DIR/ct.u8 (S^3) against tools/wsmfullref.py's PyTorch outputs there (the
-   villa model's forward): the standardised input, the normed patch tokens, the 192^3 decoder features and the band head's logits
-   (the checkpoint's own head, built for this check only); max |d| over max |ref| and the relative RMS of each */
+   villa model's forward): the standardised input, the normed patch tokens, the 192^3 decoder features, and WSM's heads
+   (mega_wsm_heads: band logits, Q, phi_96, the pooled phasor's delta_96, phi_192); max |d| over max |ref| and the relative RMS of each */
 static float *wr_read(const char *dir, const char *nm, int64_t n)
 {
     char p[1100];
@@ -157,18 +157,28 @@ static int cmd_wsmref(int argc, char **argv)
     nt_step_begin();
     nt h[RESENC_MAXH];
     resenc_forward(&RESENC_DINO_GUIDED, nt_input(NT_F32, 5, (int64_t[]){1, 1, S, S, S}, x), h);
-    const int64_t bs[5] = {1, 32, 1, 1, 1};
-    nt bw = nt_param("heads.band.weight", 5, bs), bb = nt_param("heads.band.bias", 1, (int64_t[]){1});
-    nt bd = nt_add(nt_conv(WSM_FEAT, bw, nullptr, nullptr, nullptr, 1), nt_reshape(bb, 5, (int64_t[]){1, 1, 1, 1, 1}));
+    float *fgv = malloc(sizeof *fgv * (size_t)N), *Qv = malloc(sizeof *Qv * (size_t)(5 * N)), *p96 = malloc(sizeof *p96 * (size_t)(N / 8));
+    float *d96 = malloc(sizeof *d96 * (size_t)(N / 8)), *phc = malloc(sizeof *phc * (size_t)N), csv[2];
+    for (int64_t i = 0; i < N; i++) fgv[i] = u[i] > 0;
+    nt bd, Q, ph96, dph, phic, cs;
+    mega_wsm_heads(nt_input(NT_F32, 5, (int64_t[]){1, 1, S, S, S}, fgv), &bd, &Q, &ph96, &dph, &phic, &cs);
     if (nt_load_pt(argv[2], "teacher", nullptr) < 0 || nt_load_pt(argv[2], "decoder", nullptr) < 0) return 1;
     nt_out(nt_transpose(nt_reshape(WSM_TOK, 3, (int64_t[]){1, 480, T}), 1, 2), tok), nt_out(WSM_FEAT, feat), nt_out(bd, band);
+    nt_out(Q, Qv), nt_out(ph96, p96), nt_out(dph, d96), nt_out(phic, phc), nt_out(cs, csv);
     nt_step_end();
+    const float c = (float)(atan2(csv[1], csv[0]) / (2 * M_PI));
+    for (int64_t i = 0; i < N; i++) phc[i] -= c;
     int bad = 0;
     float *r;
     if ((r = wr_read(argv[3], "x.f32", N))) bad |= wr_cmp("x (standardise)", x, r, N), free(r);
     if ((r = wr_read(argv[3], "x_norm_patchtokens.f32", T * 480))) bad |= wr_cmp("x_norm_patchtokens", tok, r, T * 480), free(r);
     if ((r = wr_read(argv[3], "dec_feat.f32", 32 * N))) bad |= wr_cmp("decoder feat 192^3", feat, r, 32 * N), free(r);
     if ((r = wr_read(argv[3], "band.f32", N))) bad |= wr_cmp("band logits", band, r, N), free(r);
+    if ((r = wr_read(argv[3], "Q.f32", 5 * N))) bad |= wr_cmp("Q", Qv, r, 5 * N), free(r);
+    if ((r = wr_read(argv[3], "phi_96.f32", N / 8))) bad |= wr_cmp("phi_96", p96, r, N / 8), free(r);
+    if ((r = wr_read(argv[3], "phasor_delta_96.f32", N / 8))) bad |= wr_cmp("phasor delta_96", d96, r, N / 8), free(r);
+    if ((r = wr_read(argv[3], "phi_192.f32", N))) bad |= wr_cmp("phi_192", phc, r, N), free(r);
+    printf("  align c %.6f\n", c);
     printf("mega wsmref: %s\n", bad ? "FAIL" : "ok");
     return bad;
 }

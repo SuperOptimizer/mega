@@ -42,6 +42,7 @@ extern nt WSM_FEAT, WSM_TOK;
 extern nt WSM_Y24, WSM_Y48, WSM_Y96;   /* mega_wsm_dec's levels: y_24 [B][256][S/8^3], y_48 [128][S/4^3], y_96 [64][S/2^3] (atlas_surface's names) */
 extern int MEGA_NO_INK;   /* wsmb: resenc_forward stops after the backbone (heads[0] null) */
 nt mega_wsm_dec(void);    /* WSM's CleanTrilinearDecoder on the last forward's backbone -> [B][32][S^3] */
+void mega_wsm_heads(nt fg, nt *band, nt *Q, nt *phi96, nt *dphi, nt *phic, nt *cs);   /* WSM's band, Q, phase and pooled-phasor heads (resenc.c) */
 const char *mega_base_name(void);              /* dg, wsm2 or wsmb */
 nt mega_uphr(nt feat, const int32_t *zyx);    /* the up-res head on a 64^3 window of the stride-1 features -> [B][1][256^3] */
 #endif
