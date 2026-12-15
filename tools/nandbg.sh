@@ -56,7 +56,7 @@ arm() {
     if [ -n "${FEEDLOG:-}" ] && grep -q '^mb ' "$d/log"; then   # each micro-batch's rec and its sample (megadv MEGADV_VERBOSE=2), named from boxes.log
         cp "$NDR/boxes.log" "$d/boxes.log" 2>/dev/null
         awk -v bf="$d/boxes.log" -v n="$n" 'BEGIN { while ((getline l < bf) > 0) { split(l, a, " "); if (a[1] == "sample") { s = a[2]; sub(/^sample [0-9]+ [0-9]+: /, "", l); src[s] = l } } }
-            /^mb / { f = $NF; sub(/^s0*/, "", f); sub(/\..*/, "", f); for (i = 1; i < NF; i++) if ($i == "rec") r = $(i + 1); else if ($i == "up") u = $(i + 1)
+            /^mb / { f = $NF; sub(/^s0*/, "", f); sub(/\..*/, "", f); if (f == "") f = "0"; for (i = 1; i < NF; i++) if ($i == "rec") r = $(i + 1); else if ($i == "up") u = $(i + 1)
                      printf "  %s mb %s rec %s up %s: s%s %s\n", n, $2, r, u, f, ((f in src) ? src[f] : "?") }' "$d/log"
     elif [ -n "${FEEDLOG:-}" ]; then   # each step's rec and the samples it read (G8: 8 files a step, taken in name order), named from boxes.log
         cp "$NDR/boxes.log" "$d/boxes.log" 2>/dev/null

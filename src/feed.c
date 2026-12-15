@@ -2,7 +2,7 @@
    instance; reads the open-data bucket directly (no desk upload).
 
      mega feed SOURCES.tsv OUTDIR [--b B] [--k K] [--queue Q] [--pool P] [--reuse R] [--threads W] [--fetch F] [--n N]
-               [--seed S] [--cache DIR] [--log BOXES.log] [--deg MODEL.json] [--up P_UP]
+               [--seed S] [--cache DIR] [--log BOXES.log] [--deg MODEL.json] [--up P_UP] [--maxzero F]
 
    SOURCES (tools/sslsources.py, data/sslsources.tsv): the volumes SSL may read, each with the pyramid level nearest 9.362 um, the
    level-0 z it may read (zmax: the Grand Prize volumes' reserved third excluded; zex0..zex1: the harness's held-out band), and for
@@ -18,7 +18,8 @@
    Bandwidth: the bucket's chunks are raw 2 MB (128^3 u8), so a block costs 27-64 chunks (54-128 MB) and its fine box as much again;
    with R 64 and P_UP 0.5 that is ~2.5 MB a sample (~23 GB/h at 9.4k samples/h): prefer hosts with cheap inbound bandwidth.
 
-   Samples (W worker threads, B a file): global 1, 192^3 at 9.362 um at a random place in a block; global 2 the same place moved by
+   Samples (W worker threads, B a file): global 1, 192^3 at 9.362 um at a random place in a block (redrawn when either global view
+   is more than --maxzero, 0.4, zero: mostly outside the scan); global 2 the same place moved by
    up to 32 voxels, flipped / transposed / gamma'd; 4 locals of 96^3 inside global 1 (also augmented); iBOT block masks over the
    24^3 patch tokens (30-50%); the stats (p1, p99, median, MAD of the u8 values); xres 0 (no cross-resolution pairs yet); the up-res
    window at (64, 64, 64) in global 1 for every sample (megadv takes one offset a micro-batch) with its target, the fine level
@@ -72,13 +73,14 @@ static double WSUM;
 static const char *OUT, *CACHE = "/tmp/mega-feed-cache", *LOG;
 static int B = 1, K = 1, Q = 8, P = 32, R = 64, W = 4, F = 2;
 static int64_t NFILES;
+static double ZEROMAX = 0.4;   /* (--maxzero: a sample whose global view is more than this fraction zero is redrawn) */
 static uint64_t SEED = 1;
 static double PUP = 0.5;
 static FILE *logf_;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER, logmu = PTHREAD_MUTEX_INITIALIZER;
 static blk_t **pool;
 static atomic_int filled, stop;
-static atomic_llong seqn, files_done, claimed, blocks_done, bytes_fetched, rejected, upskipped;
+static atomic_llong seqn, files_done, claimed, blocks_done, bytes_fetched, rejected, upskipped, zskipped;
 /* M1 degradation */
 static double sig_xy = 0.6, sig_z = 0.8, level_bin = 32;
 static double sd_lv[16];
@@ -664,6 +666,7 @@ static void *worker(void *arg)
         while (!stop && count_files() >= Q) usleep(100000);
         if (stop) break;
         memset(buf, 0, (size_t)ABYTES);
+        int ztries = 0;
         for (int b = 0; b < B && !stop; b++) {
             blk_t *k = take(&rng);
             if (!k) break;
@@ -682,6 +685,14 @@ static void *worker(void *arg)
             resample(k->v, BLK, s->lum, k->o_um, g2, VS, G, fv), to_u8(fv, G, deg, &rng, gl + (int64_t)G * G * G, tmpf);
             aug(gl + (int64_t)G * G * G, G, &rng, tmp8);
             float st[8];
+            {   /* a view mostly outside the scan (zero) is redrawn: its median and MAD are 0, the normalisation degenerates and megadv's
+                   rec loss jumps 10-30x (job 526: all 22 micro-batches with rec > 3 had zero 0.49-0.83, 21 of them MAD 0; the
+                   worst rec at zero <= 0.46 was 1.6, the median 0.85) */
+                const int64_t nv = (int64_t)G * G * G;
+                int64_t z1 = 0, z2 = 0;
+                for (int64_t i = 0; i < nv; i++) z1 += !gl[i], z2 += !gl[nv + i];
+                if (ZEROMAX < 1 && (z1 > ZEROMAX * (double)nv || z2 > ZEROMAX * (double)nv) && ztries++ < 64) { zskipped++, put(k), b--; continue; }
+            }
             stats(gl, (int64_t)G * G * G, st), stats(gl + (int64_t)G * G * G, (int64_t)G * G * G, st + 4);
             memcpy(buf + AOFF[1] + (int64_t)b * 32, st, 32);
             for (int l = 0; l < NLOC; l++) {
@@ -797,6 +808,7 @@ int cmd_feed(int argc, char **argv)
         else if (!strcmp(a, "--log")) LOG = v;
         else if (!strcmp(a, "--deg")) deg = v;
         else if (!strcmp(a, "--up")) PUP = atof(v);
+        else if (!strcmp(a, "--maxzero")) ZEROMAX = atof(v);
         else return fprintf(stderr, "mega feed: unknown option %s\n", a), 2;
     }
     if (B < 1 || K < 1 || Q < 1 || P < 1 || R < 1 || W < 1 || F < 1) return fprintf(stderr, "mega feed: bad sizes\n"), 2;
@@ -837,9 +849,9 @@ int cmd_feed(int argc, char **argv)
         usleep(200000);
         if (now() - tl >= 60) {
             const long long fd = files_done;
-            status_line("step", "\"step\": %lld, \"sps\": %.3f, \"blocks\": %lld, \"rejected\": %lld, \"fetched_gb\": %.3f, \"pool\": %d, \"waiting\": %lld, \"up_dropped\": %lld",
+            status_line("step", "\"step\": %lld, \"sps\": %.3f, \"blocks\": %lld, \"rejected\": %lld, \"fetched_gb\": %.3f, \"pool\": %d, \"waiting\": %lld, \"up_dropped\": %lld, \"zero_redrawn\": %lld",
                         fd, (double)(fd - fl) * B / (now() - tl), (long long)blocks_done, (long long)rejected, (double)bytes_fetched / 1e9, (int)filled,
-                        (long long)count_files(), (long long)upskipped);
+                        (long long)count_files(), (long long)upskipped, (long long)zskipped);
             fl = fd, tl = now();
         }
     }
