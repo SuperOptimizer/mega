@@ -21,14 +21,13 @@ G=${M3_G:-16} STEPS=${M3_STEPS:-$((${M3_SAMPLES:-1200000} / ${M3_G:-16}))} NAME=
 INIT=/root/init/teacher_step_640000.pt INITSZ=642926527
 INITURL=https://huggingface.co/scrollprize/dinovol_8um_ps192_102126/resolve/main/teacher_step_640000.pt
 log() { echo "m3 $(date '+%m-%d %H:%M:%S'): $*"; }
-mkdir -p "$CK" /root/init /root/feed /root/feedcache
-# (a reused instance keeps /root from its last job: an old feed's layout.json and batches, and checkpoints of another run - a worker
-#  of m3dc3 resumed 459's. The feed is remade; another run's checkpoints are put aside)
-for f in /root/feed/layout.json /root/feed/layout.json.tmp /root/feed/s*.bin.zst; do [ -f "$f" ] && rm -f "$f"; done
-if [ -f "$CK/.m3name" ] && [ "$(cat "$CK/.m3name")" != "$NAME" ]; then
-    mkdir -p "/root/ckpt-old/$(cat "$CK/.m3name")" && for f in "$CK"/ssl-*.nwc; do [ -f "$f" ] && mv "$f" "/root/ckpt-old/$(cat "$CK/.m3name")/"; done
-fi
-echo "$NAME" > "$CK/.m3name"
+# (a reused instance keeps /root from its last job: every file of this run lives under /root/runs/NAME and its checkpoints in
+#  $NWC_CKPT_DIR/NAME, so another run's feed, round-0 weights or checkpoints are never read; the feed is remade each job)
+RD=/root/runs/$NAME CK=$CK/$NAME
+export NWC_CKPT_DIR="$CK"
+mkdir -p "$CK" /root/init "$RD/feed" /root/feedcache
+for f in "$RD"/feed/layout.json "$RD"/feed/layout.json.tmp "$RD"/feed/s*.bin.zst; do [ -f "$f" ] && rm -f "$f"; done
+[ -d "$RD/g0" ] && for f in "$RD"/g0/ssl-*.nwc; do [ -f "$f" ] && rm -f "$f"; done
 export MCUDA_SASS_FALLBACKS=${MCUDA_SASS_FALLBACKS:-$CK/sass-fallbacks.log}   # (a950's audit; comes back with the checkpoints)
 # 1. build (the nwc checkout checked against the pin and logged, so a job's log says which nwc it ran)
 want=$(git rev-parse HEAD:third_party/nwc) have=$(git -C third_party/nwc rev-parse HEAD 2>/dev/null || echo none)
@@ -72,9 +71,9 @@ TH=${M3_FEED_THREADS:-$(($(nproc) - 4))}; [ "$TH" -ge 4 ] || TH=4
 FSEED=${M3_FEED_SEED:-$(date +%s)}
 [ -n "${M3_H:-}" ] && [ -n "${M3_FEED_SEED:-}" ] && FSEED=$((FSEED + $(echo "${M3_WID:-$(hostname)}" | cksum | cut -d' ' -f1) % 100000))
 ( while :; do
-    build/mega feed data/sslsources.tsv /root/feed --b "$ND" --k 1 --queue 32 --pool 48 --threads "$TH" --fetch 8 \
-        --deg data/degmodel-v1.json --cache /root/feedcache --log "$CK/boxes.log" --seed "$FSEED" >> /root/feed.log 2>&1
-    echo "m3: feed ended ($?), restarting" >> /root/feed.log; sleep 5
+    build/mega feed data/sslsources.tsv $RD/feed --b "$ND" --k 1 --queue 32 --pool 48 --threads "$TH" --fetch 8 \
+        --deg data/degmodel-v1.json --cache /root/feedcache --log "$CK/boxes.log" --seed "$FSEED" >> $RD/feed.log 2>&1
+    echo "m3: feed ended ($?), restarting" >> $RD/feed.log; sleep 5
   done ) &
 FP=$!
 # 5d. multi-instance (M3_H set: DiLoCo-style rounds; tools/m3merge.sh on forlindesk2 makes each round's global weights): this
@@ -93,33 +92,33 @@ if [ -n "${M3_H:-}" ]; then
     g=$(newest)
     if [ -z "$g" ]; then
         log "round 0: no global weights yet: making them"
-        env -u TRAIN_RESUME_URL NWC_CKPT_DIR=/root/g0 MEGA_RUN=$NAME $MD train "$INIT" --global "$G" --steps "$STEPS" --until 0 --save-start 1 ${M3_ARGS:-} > /root/g0.log 2>&1 &&
-            build/mega diloco init /root/g0/ssl-00000000.nwc /root/global.nwc && [ -z "$(newest)" ] &&
-            sh tools/hfput.sh "$R" "$NAME/global-000000.nwc" /root/global.nwc >> /root/m3-up.log 2>&1 || { log "round 0 failed (/root/g0.log)"; exit 1; }
+        env -u TRAIN_RESUME_URL NWC_CKPT_DIR=$RD/g0 MEGA_RUN=$NAME $MD train "$INIT" --global "$G" --steps "$STEPS" --until 0 --save-start 1 ${M3_ARGS:-} > $RD/g0.log 2>&1 &&
+            build/mega diloco init $RD/g0/ssl-00000000.nwc $RD/global.nwc && [ -z "$(newest)" ] &&
+            sh tools/hfput.sh "$R" "$NAME/global-000000.nwc" $RD/global.nwc >> $RD/up.log 2>&1 || { log "round 0 failed ($RD/g0.log)"; exit 1; }
     fi
     while :; do
         g=$(newest); [ -n "$g" ] || { sleep 30; continue; }
         [ $((g * H)) -lt "$STEPS" ] || { log "round $g: the run's $STEPS steps are done"; break; }
-        get "$NAME/global-$(printf %06d "$g").nwc" /root/global.nwc || { log "round $g: cannot fetch the global weights"; sleep 30; continue; }
+        get "$NAME/global-$(printf %06d "$g").nwc" $RD/global.nwc || { log "round $g: cannot fetch the global weights"; sleep 30; continue; }
         tgt=$CK/ssl-$(printf %08d $((g * H))).nwc loc=$(ls "$CK"/ssl-*.nwc 2>/dev/null | sort | tail -1)
-        if [ -n "$loc" ]; then build/mega diloco patch "$loc" /root/global.nwc "$tgt.new" > /dev/null && mv "$tgt.new" "$tgt" || exit 1
-        else cp /root/global.nwc "$tgt"; fi
+        if [ -n "$loc" ]; then build/mega diloco patch "$loc" $RD/global.nwc "$tgt.new" > /dev/null && mv "$tgt.new" "$tgt" || exit 1
+        else cp $RD/global.nwc "$tgt"; fi
         rmck "$tgt"
         end=$(((g + 1) * H)); [ "$end" -le "$STEPS" ] || end=$STEPS
         log "round $g: steps $((g * H)) -> $end"
         # (the train log's probes and errors to the job log while the round runs: a stuck worker shows why)
-        ( tail -n 0 -F /root/m3-train.log 2>/dev/null | grep --line-buffered -E '"probe"|rror|waiting|nan |out of memory' | sed -u "s/^/m3 round $g live: /" | cut -c1-200 ) &
+        ( tail -n 0 -F $RD/train.log 2>/dev/null | grep --line-buffered -E '"probe"|rror|waiting|nan |out of memory' | sed -u "s/^/m3 round $g live: /" | cut -c1-200 ) &
         TP=$!
         # shellcheck disable=SC2086
-        env -u TRAIN_RESUME_URL MEGA_RUN=$NAME $MD train "$INIT" --feed /root/feed --global "$G" --steps "$STEPS" --until "$end" --ckpt-min 100000 ${M3_ARGS:-} \
-            >> /root/m3-train.log 2>&1 || { log "round $g: megadv exit $?"; kill $TP 2>/dev/null; tail -n 6 /root/m3-train.log | cut -c1-200 | sed "s/^/m3 round $g: /"
-            { echo "NWC_DEVICES=${NWC_DEVICES:-} ND=$ND"; ls -la /root/feed | head -5; tr -d '\n' < /root/feed/layout.json | cut -c1-900; echo; } | sed "s/^/m3 round $g dbg: /"; exit 1; }
+        env -u TRAIN_RESUME_URL MEGA_RUN=$NAME $MD train "$INIT" --feed $RD/feed --global "$G" --steps "$STEPS" --until "$end" --ckpt-min 100000 ${M3_ARGS:-} \
+            >> $RD/train.log 2>&1 || { log "round $g: megadv exit $?"; kill $TP 2>/dev/null; tail -n 6 $RD/train.log | cut -c1-200 | sed "s/^/m3 round $g: /"
+            { echo "NWC_DEVICES=${NWC_DEVICES:-} ND=$ND"; ls -la $RD/feed | head -5; tr -d '\n' < $RD/feed/layout.json | cut -c1-900; echo; } | sed "s/^/m3 round $g dbg: /"; exit 1; }
         kill $TP 2>/dev/null
-        grep '^step ' /root/m3-train.log | tail -n $((end - g * H)) | sed "s/^/m3 round $g: /" | cut -c1-160   # (MEGADV_VERBOSE=1: the round's losses)
+        grep '^step ' $RD/train.log | tail -n $((end - g * H)) | sed "s/^/m3 round $g: /" | cut -c1-160   # (MEGADV_VERBOSE=1: the round's losses)
         f=$CK/ssl-$(printf %08d "$end").nwc
         [ -f "$f" ] || { log "round $g: no $f"; exit 1; }
-        build/mega diloco delta /root/global.nwc "$f" /root/delta.dz | sed "s/^/m3 round $g: /"
-        [ "$(newest)" = "$g" ] && sh tools/hfput.sh "$R" "$NAME/delta-$(printf %06d "$g")-$WID.dz" /root/delta.dz >> /root/m3-up.log 2>&1 ||
+        build/mega diloco delta $RD/global.nwc "$f" $RD/delta.dz | sed "s/^/m3 round $g: /"
+        [ "$(newest)" = "$g" ] && sh tools/hfput.sh "$R" "$NAME/delta-$(printf %06d "$g")-$WID.dz" $RD/delta.dz >> $RD/up.log 2>&1 ||
             log "round $g: delta not sent (the round moved on, or the upload failed)"
         while [ "$(newest)" = "$g" ]; do sleep 30; done
     done
@@ -132,8 +131,8 @@ if [ -n "$R" ] && [ -r "$HH" ]; then
         f=$(ls "$CK"/ssl-*.nwc 2>/dev/null | sort | tail -1); [ -n "$f" ] || continue
         [ "$NAME/${f##*/}" = "$prev" ] && continue
         s1=$(wc -c < "$f"); sleep 60; [ -f "$f" ] && [ "$(wc -c < "$f")" = "$s1" ] || continue
-        if sh tools/hfput.sh "$R" "$NAME/${f##*/}" "$f" >> /root/m3-up.log 2>&1; then
-            [ -n "$prev" ] && sh tools/hfput.sh rm "$R" "$prev" >> /root/m3-up.log 2>&1
+        if sh tools/hfput.sh "$R" "$NAME/${f##*/}" "$f" >> $RD/up.log 2>&1; then
+            [ -n "$prev" ] && sh tools/hfput.sh rm "$R" "$prev" >> $RD/up.log 2>&1
             prev=$NAME/${f##*/}
         fi
       done ) &
@@ -142,7 +141,7 @@ fi
 log "train: $ND GPUs, global batch $G, $STEPS steps, args: ${M3_ARGS:-none}"
 # shellcheck disable=SC2086
 # (TRAIN_RESUME_URL unset for megadv: it would read it as one checkpoint's URL; the resume is done above, into $CK)
-env -u TRAIN_RESUME_URL MEGA_RUN=$NAME third_party/nwc/build/examples/megadv train "$INIT" --feed /root/feed --global "$G" --steps "$STEPS" --ckpt-min 30 ${M3_ARGS:-}
+env -u TRAIN_RESUME_URL MEGA_RUN=$NAME third_party/nwc/build/examples/megadv train "$INIT" --feed $RD/feed --global "$G" --steps "$STEPS" --ckpt-min 30 ${M3_ARGS:-}
 rc=$?
 log "train ended, exit $rc"
 f=$(ls "$CK"/ssl-*.nwc 2>/dev/null | sort | tail -1)

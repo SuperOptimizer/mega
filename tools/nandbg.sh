@@ -8,14 +8,15 @@ cd "$(dirname "$0")/.." || exit 1
 log() { echo "nandbg $(date '+%H:%M:%S'): $*"; }
 INIT=/root/init/teacher_step_640000.pt INITSZ=642926527
 INITURL=https://huggingface.co/scrollprize/dinovol_8um_ps192_102126/resolve/main/teacher_step_640000.pt
-mkdir -p /root/init /root/feed /root/feedcache /root/nd
+NDR=/root/nd/$(date +%s)   # (this job's own: a reused instance keeps the last job's arms, whose checkpoints megadv would resume)
+mkdir -p /root/init "$NDR/feed" /root/feedcache
 want=$(git rev-parse HEAD:third_party/nwc)   # (the nwc checkout checked against the pin and logged)
 [ "$(git -C third_party/nwc rev-parse HEAD 2>/dev/null)" = "$want" ] || { log "nwc checkout was $(git -C third_party/nwc rev-parse HEAD 2>/dev/null), the pin $want"
     git submodule update --init third_party/nwc > /dev/null 2>&1 || { git -C third_party/nwc fetch -q origin "$want" && git -C third_party/nwc checkout -q "$want"; }; }
 [ "$(git -C third_party/nwc rev-parse HEAD 2>/dev/null)" = "$want" ] || { log "nwc is not the pin"; exit 1; }
 M=$(readlink -f "${NWC_MCC:-/root/mcc}")
-make -s -j"$(nproc)" MCC="$M" > /root/nd/build.log 2>&1 && make -s -C third_party/nwc -j"$(nproc)" MCC="$M" build/examples/megadv >> /root/nd/build.log 2>&1 ||
-    { log "build failed"; tail -20 /root/nd/build.log; exit 1; }
+make -s -j"$(nproc)" MCC="$M" > $NDR/build.log 2>&1 && make -s -C third_party/nwc -j"$(nproc)" MCC="$M" build/examples/megadv >> $NDR/build.log 2>&1 ||
+    { log "build failed"; tail -20 $NDR/build.log; exit 1; }
 for i in 1 2 3 4 5; do
     [ "$(wc -c < "$INIT" 2>/dev/null || echo 0)" = $INITSZ ] && break
     curl -sfL -C - --retry 3 -o "$INIT" "$INITURL" || true
@@ -23,8 +24,8 @@ done
 [ "$(wc -c < "$INIT")" = $INITSZ ] || { log "init incomplete"; exit 1; }
 TH=$(($(nproc) - 4)); [ "$TH" -ge 4 ] || TH=4
 ( while :; do
-    build/mega feed data/sslsources.tsv /root/feed --b 1 --k 1 --queue 32 --pool 48 --threads "$TH" --fetch 8 \
-        --deg data/degmodel-v1.json --cache /root/feedcache --log /root/nd/boxes.log --seed 1 >> /root/nd/feed.log 2>&1
+    build/mega feed data/sslsources.tsv $NDR/feed --b 1 --k 1 --queue 32 --pool 48 --threads "$TH" --fetch 8 \
+        --deg data/degmodel-v1.json --cache /root/feedcache --log $NDR/boxes.log --seed 1 >> $NDR/feed.log 2>&1
     sleep 5
   done ) &
 FP=$!
@@ -38,7 +39,7 @@ export NWC_VRAM=${NWC_VRAM:-15000M} MEGADV_VERBOSE=1 MCUDA_DRIVER=${MCUDA_DRIVER
 arm() {
     n=$1; shift
     e=""; while [ $# -gt 0 ] && [ "$1" != -- ]; do e="$e $1"; shift; done; [ $# -gt 0 ] && shift
-    d=/root/nd/$n; mkdir -p "$d"
+    d=$NDR/$n; mkdir -p "$d"
     if [ -n "${PRE:-}" ]; then cp "$PRE" "$d/ssl-00000000.nwc"; fi
     t0=$(date +%s)
     # shellcheck disable=SC2086
@@ -48,15 +49,15 @@ arm() {
     grep -E '^step |nancheck|rror|resumed' "$d/log" | head -n 16 | cut -c1-200 | sed "s/^/  $n: /"
     [ $rc = 0 ] || tail -n 4 "$d/log" | cut -c1-200 | sed "s/^/  $n: /"
 }
-FEED="--feed /root/feed"
+FEED="--feed $NDR/feed"
 for a in ${ARMS:-base syn g1 dil fp8 s128c s128n}; do
     case $a in
     base) arm base MEGADV_CROPS=2 -- $FEED ;;                                      # job 415: CROPS, G8, the feed, the init
     syn) arm syn MEGADV_CROPS=2 -- ;;                                              # synthetic views
     g1) arm g1 MEGADV_CROPS=2 -- $FEED --global 1 ;;                               # one micro-batch a step
-    dil) env -u TRAIN_RESUME_URL NWC_CKPT_DIR=/root/nd/g0 MEGADV_CROPS=2 $MD train "$INIT" --global 8 --steps 300 $XA --until 0 --save-start 1 > /root/nd/g0.log 2>&1 &&
-             build/mega diloco init /root/nd/g0/ssl-00000000.nwc /root/nd/global.nwc &&
-             PRE=/root/nd/global.nwc arm dil MEGADV_CROPS=2 -- $FEED ;;             # from round-0 global weights (DiLoCo)
+    dil) env -u TRAIN_RESUME_URL NWC_CKPT_DIR=$NDR/g0 MEGADV_CROPS=2 $MD train "$INIT" --global 8 --steps 300 $XA --until 0 --save-start 1 > $NDR/g0.log 2>&1 &&
+             build/mega diloco init $NDR/g0/ssl-00000000.nwc $NDR/global.nwc &&
+             PRE=$NDR/global.nwc arm dil MEGADV_CROPS=2 -- $FEED ;;             # from round-0 global weights (DiLoCo)
     fp8) arm fp8 MEGADV_CROPS=2 NWC_CONV_FP8=1 -- $FEED ;;
     once0) arm once0 MEGADV_CROPS=2 MEGADV_TEACHER_ONCE=0 -- $FEED ;;              # the teacher in both programs
     s128c) arm s128c MEGADV_CROPS=2 -- --gside 128 --lside 64 ;;                   # smaller views, CROPS ...
@@ -66,7 +67,7 @@ for a in ${ARMS:-base syn g1 dil fp8 s128c s128n}; do
     v14) arm v14 MEGADV_CROPS=2 NWC_VRAM=14000M -- --global 1 ;;                  # another memory plan
     v155) arm v155 MEGADV_CROPS=2 NWC_VRAM=15500M -- --global 1 ;;
     pchk) U=2 arm pchk MEGADV_CROPS=2 NWC_PLAN_CHECK=1 -- --global 1 ;;           # the plan's versions checked
-    sslb) d=/root/nd/sslb; mkdir -p $d; MEGADV_CROPS=2 $MD ssl "$INIT" --batch 1 > $d/log 2>&1   # ssl()'s bench, the same views
+    sslb) d=$NDR/sslb; mkdir -p $d; MEGADV_CROPS=2 $MD ssl "$INIT" --batch 1 > $d/log 2>&1   # ssl()'s bench, the same views
           log "arm sslb: rc $?"; grep -E '^step |^megadv ssl|rror' $d/log | head -n 10 | cut -c1-200 | sed "s/^/  sslb: /" ;;
     x:*) n=${a#x:}; n=${n%%:*}; ev=$(echo "${a#x:*:}" | tr , ' ')                # x:NAME:VAR=V,VAR=V : G1 at 192 with those set
          # shellcheck disable=SC2086
