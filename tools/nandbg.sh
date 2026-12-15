@@ -41,7 +41,7 @@ arm() {
     env -u TRAIN_RESUME_URL NWC_CKPT_DIR=$d $e $MD train "$INIT" --global 8 --steps 300 $XA --until "$U" --ckpt-min 100000 "$@" > "$d/log" 2>&1
     rc=$?
     log "arm $n [$e ] $*: rc $rc, $(($(date +%s) - t0)) s"
-    grep -E '^step |nancheck|rror|resumed' "$d/log" | head -n 12 | cut -c1-200 | sed "s/^/  $n: /"
+    grep -E '^step |nancheck|rror|resumed' "$d/log" | head -n 16 | cut -c1-200 | sed "s/^/  $n: /"
     [ $rc = 0 ] || tail -n 4 "$d/log" | cut -c1-200 | sed "s/^/  $n: /"
 }
 FEED="--feed /root/feed"
@@ -58,6 +58,7 @@ for a in ${ARMS:-base syn g1 dil fp8 s128c s128n}; do
     s128c) arm s128c MEGADV_CROPS=2 -- --gside 128 --lside 64 ;;                   # smaller views, CROPS ...
     s128n) arm s128n MEGADV_CROPS=0 -- --gside 128 --lside 64 ;;                   # ... and the plain step at the same size
     nan) U=2 arm nan MEGADV_CROPS=2 NWC_NANCHECK=1 NWC_GRAPH=0 -- --global 1 ;;   # the first kernel writing a non-finite f32
+    nanf) U=2 arm nanf MEGADV_CROPS=2 NWC_NANCHECK=1 NWC_GRAPH=0 -- $FEED --global 1 ;;   # the same on the feed (job 432's g1, which fit)
     v14) arm v14 MEGADV_CROPS=2 NWC_VRAM=14000M -- --global 1 ;;                  # another memory plan
     v155) arm v155 MEGADV_CROPS=2 NWC_VRAM=15500M -- --global 1 ;;
     pchk) U=2 arm pchk MEGADV_CROPS=2 NWC_PLAN_CHECK=1 -- --global 1 ;;           # the plan's versions checked
