@@ -2,21 +2,26 @@
 # m4ab.sh: M4's generalisation arms on the ink fine-tune, at equal steps against the A5 recipe (armA5's items, side 192, 3000 steps,
 # warmup 300, lr 3e-5 cosine to 1e-6, --aug-int 0.8, NWC_STORE_BF16=100; as tools/ftab.sh's crop192, which is ctl seed 7):
 #   ctl   the A5 recipe                 rc   + --aug-rc 0.5 (RandConv)       deg   + --aug-deg 0.5 (M1 degradation)
+#   a4deg deg on armA4's items (no dg pseudo-labels)    degct30  deg + MEGA_CTPRIOR=30 (the branch's output x30)
+#   w4deg a4deg on the WSM v2 base (tools/wsmextract.py's file: the full WSM net + a new ink head; backbone lr x0.1)
 #   degct deg + MEGA_CTPRIOR=1 (resenc's CT-prior branch: the CT and its 9^3 / 25^3 box means into the logits, in ft and infer)
 # each scored by val.sh (frag5 frag6 p4h ink9, k 2 AUC) at tile 256, plain and with test-time quantile matching (--qmatch to the
 # training items' distribution, /data/mega/ft/qref-armA5.txt from tools/qref.py): NAME-sSEED and NAME-sSEED-qm.
 # ARMS (default "ctl rc deg"), SEEDS (default "7 8"); NOQM=1: no quantile-matched scoring.
 cd "$(dirname "$0")/.." || exit 1
 export MCUDA_DRIVER=libcuda NWC_TUNE=cached NWC_SEARCH=cached NWC_MCC=${MCCP:-$HOME/.local/mcc-e65fb69/mcc} NWC_CACHE=/data/nwc-warm NWC_STORE_BF16=100
-C=/data/mega/hf/ink_3d_dino_guided/ckpt_78k_fullsup.pth I=/data/mega/ft/items-armA5.tsv Q=/data/mega/ft/qref-armA5.txt
+CDG=/data/mega/hf/ink_3d_dino_guided/ckpt_78k_fullsup.pth CW=/data/mega/wsm2/wsm2-enc.pt.zst I=/data/mega/ft/items-armA5.tsv Q=/data/mega/ft/qref-armA5.txt
 for sd in ${SEEDS:-7 8}; do for a in ${ARMS:-ctl rc deg}; do
   export MEGA_CTPRIOR=0
-  case $a in ctl) X= ;; rc) X="--aug-rc 0.5" ;; deg) X="--aug-deg 0.5" ;; degct) X="--aug-deg 0.5" MEGA_CTPRIOR=1 ;; *) echo "m4ab: unknown arm $a"; exit 2 ;; esac
-  N=m4$a-s$sd O=/data/mega/ft/m4$a-s$sd
+  case $a in ctl) X= ;; rc) X="--aug-rc 0.5" ;; deg) X="--aug-deg 0.5" ;; degct) X="--aug-deg 0.5" MEGA_CTPRIOR=1 ;; degct30) X="--aug-deg 0.5" MEGA_CTPRIOR=30 ;;
+    a4deg|w4deg) X="--aug-deg 0.5" ;; *) echo "m4ab: unknown arm $a"; exit 2 ;; esac
+  N=m4$a-s$sd O=/data/mega/ft/m4$a-s$sd I=/data/mega/ft/items-armA5.tsv
+  C=$CDG; [ $a = w4deg ] && C=$CW
+  [ $a = a4deg ] || [ $a = w4deg ] && I=/data/mega/ft/items-armA4.tsv
   [ $a.$sd = ctl.7 ] && [ -f /data/mega/ft/crop192/eval-3000.nwc ] && { mkdir -p $O; [ -f $O/eval-3000.nwc ] || cp /data/mega/ft/crop192/eval-3000.nwc $O/; }
   mkdir -p $O
   [ -f $O/eval-3000.nwc ] || { t0=$(date +%s)
-    sh third_party/nwc/scripts/gpurun.sh -g mega -e 25200 systemd-run --user --scope -q -p MemoryMax=48G build/mega ft $C $I $O --side 192 --steps 3000 \
+    sh third_party/nwc/scripts/gpurun.sh -g mega -e 25200 systemd-run --user --scope -q -p MemoryMax=48G ${MEGA:-build/mega} ft $C $I $O --side 192 --steps 3000 \
       --warmup 300 --lr 3e-5 --min-lr 1e-6 --aug-int 0.8 $X --ckpt-min 30 --seed $sd > $O.log 2>&1
     echo "$N: ft rc $? $(($(date +%s) - t0)) s; $(grep "^mega ft wall" $O.log | tail -1)"
     [ -f $O/ft-00003000.nwc ] && cp $O/ft-00003000.nwc $O/eval-3000.nwc; }

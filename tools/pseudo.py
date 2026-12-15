@@ -1,4 +1,4 @@
-"""pseudo.py OUT PAIRDIR [PAIRDIR ...]: M5's pseudo-labels (plan step 3, decision 6) from `mega pair` regions: the teacher's ink
+"""pseudo.py [--pred NAME] [--dens-guard Q] [--weight W] OUT PAIRDIR [PAIRDIR ...]: M5's pseudo-labels (plan step 3, decision 6) from `mega pair` regions: the teacher's ink
 (ink_3d_dino_guided on the 2.4 um scan, mapped to the 9 um grid: PAIRDIR/ink9.u8.zst) as ink targets on the real 9 um scan
 (PAIRDIR/vol9.zarr), for mega ft (enc irt: u8 0 unknown, 1 + 254 ink).
 Guards (the plan's):
@@ -14,11 +14,19 @@ import json, os, subprocess, sys
 import numpy as np
 import zarr
 from numcodecs import Blosc
-from scipy.ndimage import distance_transform_edt, gaussian_filter
+from scipy.ndimage import distance_transform_edt, gaussian_filter, uniform_filter
 
 F_LO, F_HI, W = 0.01, 0.15, 1.0
 EXCLUDE = {"PHerc0139", "PHerc0814", "PHerc1667"}
-OUT, DIRS = sys.argv[1], sys.argv[2:]
+A = sys.argv[1:]
+def opt(k, d=None):
+    global A
+    if k not in A: return d
+    i = A.index(k); v = A[i + 1]; A = A[:i] + A[i + 2:]; return v
+PRED = opt("--pred")                 # M5: the teacher is PAIRDIR/pred-NAME (`mega infer`'s ink.u8.zst), not the dg ink9.u8.zst
+DGUARD = float(opt("--dens-guard", "0"))   # M5: no positive below this quantile of the sheet's local (9^3) CT mean (0 off; 1/3)
+W = float(opt("--weight", "1"))
+OUT, DIRS = A[0], A[1:]
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.makedirs(OUT, exist_ok=True)
 
@@ -31,36 +39,41 @@ def otsu(v):
 
 regs = {}
 for d in DIRS:
-    d = d.rstrip("/"); name = os.path.basename(d); P = json.load(open(d + "/pair.json")); sc = P["scroll"]
+    d = d.rstrip("/"); name = os.path.basename(d)
+    sc = json.load(open(d + "/pair.json"))["scroll"] if os.path.exists(d + "/pair.json") else open(d + "/boxes.txt").read().split()[0]
     if sc in EXCLUDE:
         print(f"pseudo: {name}: {sc} is an ink9 harness scroll: left out", flush=True); continue
     r = subprocess.run([ROOT + "/build/reserved", "-r", "-l", OUT + "/reserved.log", d + "/boxes.txt"], capture_output=True, text=True)
     if r.returncode != 0 or " 0 reserved" not in r.stderr + r.stdout:
         print(f"pseudo: {name}: reserved check failed or hit: {(r.stderr + r.stdout).strip()}: left out", flush=True); continue
     ct = np.asarray(zarr.open(d + "/vol9.zarr", mode="r")[:])
-    p = np.frombuffer(subprocess.run(["zstd", "-dqc", d + "/ink9.u8.zst"], capture_output=True, check=True).stdout, np.uint8)
+    p = np.frombuffer(subprocess.run(["zstd", "-dqc", d + (f"/pred-{PRED}/ink.u8.zst" if PRED else "/ink9.u8.zst")], capture_output=True, check=True).stdout, np.uint8)
     if p.size != ct.size:
         print(f"pseudo: {name}: ink9 {p.size} voxels vs vol9 {ct.shape}: left out", flush=True); continue
-    p = p.reshape(ct.shape).astype(np.float32) / 255
+    p = p.reshape(ct.shape)   # (u8 until used: an M5 round holds ~100 regions)
     nz = ct[ct > 0]
     if nz.size < 1000:
         print(f"pseudo: {name}: empty CT: left out", flush=True); continue
     pap = gaussian_filter(ct.astype(np.float32), 1.0) > otsu(nz)
     sheet = pap | (distance_transform_edt(~pap) <= 1)
-    regs.setdefault(sc, []).append((name, d, p, sheet))
+    if DGUARD > 0:   # a positive needs local density: the CT's 9^3 mean at or above the sheet's DGUARD quantile (else not a positive)
+        lm = uniform_filter(ct.astype(np.float32), 9); dok = lm >= np.quantile(lm[sheet], DGUARD)
+    else: dok = None
+    regs.setdefault(sc, []).append((name, d, p, sheet, dok))
 
 items, summ = [], {}
 comp = Blosc(cname="zstd", clevel=5, shuffle=Blosc.BITSHUFFLE)
 for sc, rs in sorted(regs.items()):
-    ps = np.concatenate([p[s] for _, _, p, s in rs])
+    ps = np.concatenate([p[s] for _, _, p, s, _ in rs]).astype(np.float32) / 255
     f = float(np.clip((ps > 0.5).mean(), F_LO, F_HI))
     hi = max(float(np.quantile(ps, 1 - f)), 0.3)
     lo = min(float(np.quantile(ps, max(1 - 3 * f, 0.0))), 0.5)
     lo = min(lo, hi - 1e-3)
     s_ = {"f_teacher": round(float((ps > 0.5).mean()), 5), "f": round(f, 5), "hi": round(hi, 4), "lo": round(lo, 4), "regions": {}}
-    for name, d, p, sheet in rs:
+    for name, d, p, sheet, dok in rs:
+        p = p.astype(np.float32) / 255
         t = np.zeros(p.shape, np.uint8)
-        t[sheet & (p >= hi)] = 255
+        t[sheet & (p >= hi) & (dok if dok is not None else True)] = 255
         t[sheet & (p <= lo)] = 1
         zo = zarr.open(f"{OUT}/{name}/irtarget.zarr", mode="w", shape=t.shape, chunks=(128, 128, 128), dtype="u1", compressor=comp,
                        zarr_format=2)

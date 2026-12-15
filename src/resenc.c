@@ -118,8 +118,10 @@ const resenc_cfg RESENC_DINO_GUIDED = {
     .hout = {1},
 };
 
+static nt wsm_forward(nt x, nt *heads);
 nt resenc_forward(const resenc_cfg *c, nt x, nt *heads)
 {
+    if (mega_wsm()) return wsm_forward(x, heads);
     char nm[200];
     nt y = cnl(x, "shared_encoder.stem.convs.0", c->feat[0], 3, 1, 1, 1);
     nt sk[RESENC_MAXS];
@@ -145,7 +147,7 @@ nt resenc_forward(const resenc_cfg *c, nt x, nt *heads)
         snprintf(nm, sizeof nm, "task_heads.%s", c->head[h]);
         heads[h] = conv3(lr, nm, c->hout[h], 1, 1, 1);
     }
-    if (resenc_ctprior() && c->nheads) {   /* MEGA_CTPRIOR=1 (M4's CT-prior arm): the input and its 9^3 / 25^3 box means (separable, zero-padded) through
+    if (resenc_ctprior() && c->nheads) {   /* MEGA_CTPRIOR=S (M4's CT-prior arm; S scales its output, 1 plain): the input and its 9^3 / 25^3 box means (separable, zero-padded) through
                                  a per-voxel 3 -> 8 -> 1 MLP, added to the first head's logits; the last layer starts at zero (the net's
                                  output unchanged at step 0): a direct path for coarse density, which the net's texture features miss */
         static float box[25];   /* (box means as fixed separable convs: nt_avg_pool's 25-tap chains fused into one kernel past mcc's parameter limit) */
@@ -166,7 +168,9 @@ nt resenc_forward(const resenc_cfg *c, nt x, nt *heads)
         nt w1 = P(5, (int64_t[]){8, 3, 1, 1, 1}, sqrt(2.0 / 3), "task_heads.ctprior.0.weight");
         z = lrelu(nt_add(nt_conv(z, w1, nullptr, nullptr, nullptr, 1), chanv(P(1, (int64_t[]){8}, 0, "task_heads.ctprior.0.bias"), 5)));
         nt w2 = P(5, (int64_t[]){1, 8, 1, 1, 1}, 0, "task_heads.ctprior.1.weight");
-        heads[0] = nt_add(heads[0], nt_add(nt_conv(z, w2, nullptr, nullptr, nullptr, 1), chanv(P(1, (int64_t[]){1}, 0, "task_heads.ctprior.1.bias"), 5)));
+        const double sc = atof(getenv("MEGA_CTPRIOR"));   /* (the value scales the branch's output: under Adam, its effective LR) */
+        nt br = nt_add(nt_conv(z, w2, nullptr, nullptr, nullptr, 1), chanv(P(1, (int64_t[]){1}, 0, "task_heads.ctprior.1.bias"), 5));
+        heads[0] = nt_add(heads[0], sc == 1 ? br : nt_muls(br, sc));
     }
     return lr;
 }
@@ -200,4 +204,213 @@ void resenc_norm_pct(const uint8_t *src, int64_t n, float *dst, double lower, do
         const double v = src[i] < lo ? lo : src[i] > hi ? hi : src[i];
         dst[i] = (float)((v - lo) / s);
     }
+}
+
+/* ---- the winding surface model v2 as mega's ink net (MEGA_BASE=wsm2) ----
+   scrollprize/winding_surface_model_v2 (ScrollPrize/villa 78180bea4, vesuvius/src/vesuvius/neural_tracing/winding_models/
+   atlas_surface/model.py AtlasV9Model): its dinovol backbone (atlas_winding/atlas_mini_h.py BACKBONE: the 'deeper' conv stem 32,
+   stages 32 64 128 256 at strides 1 2 2 2, depths 1 2 2 1, zero padding, channel LN; 1^3 to 480; CLS + 4 registers; 10 EVA blocks
+   of 10 heads x 48 with qk_norm (RMSNorm, eps 1e-6) and Compass RoPE (as mix_frequencies: tools/wsmextract.py), layer scale,
+   SwiGLU 3456; final LN) and its CleanTrilinearDecoder (tokens -> 256 at 24^3, 2 Blocks; trilinear x2 up (align_corners false)
+   after 1^3 projections, concat with 1^3-projected stage skips, Blocks of GroupNorm(8) + SiLU at 48^3 (128), 96^3 (64), 192^3 (32,
+   the skip being stage 0 with the standardised CT)), then a new 1^3 ink head on the 192^3 features (heads.ink). Its input is
+   standardise(): (v - mean) / max(std, 1) per crop on the u8 scale (wsm_norm). Names as the checkpoint's: backbone.*, decoder.*,
+   heads.ink.*; tools/wsmextract.py's file holds the first two under "teacher" and "decoder". */
+static int BASE = -1;   /* 1: wsm2 */
+void mega_set_base(const char *ckpt)
+{
+    const char *e = getenv("MEGA_BASE");
+    if (e && *e) { BASE = !strcmp(e, "wsm2"); return; }
+    BASE = 0;
+    if (!ckpt) return;
+    char d[1024], b[32] = "";
+    snprintf(d, sizeof d, "%s", ckpt);
+    char *sl = strrchr(d, '/');
+    snprintf(sl ? sl + 1 : d, sizeof d - (size_t)(sl ? sl + 1 - d : 0), "base.txt");
+    FILE *f = fopen(d, "r");
+    if (f) {
+        if (fscanf(f, "%31s", b) == 1) BASE = !strcmp(b, "wsm2");
+        fclose(f);
+        return;
+    }
+    BASE = strstr(ckpt, "wsm") != nullptr;
+}
+int mega_wsm(void)
+{
+    if (BASE < 0) mega_set_base(nullptr);
+    return BASE;
+}
+void wsm_norm(const uint8_t *u, int64_t n, float *dst)
+{
+    double s1 = 0, s2 = 0;
+    for (int64_t i = 0; i < n; i++) s1 += u[i], s2 += (double)u[i] * u[i];
+    const double mu = s1 / (double)n, var = n > 1 ? (s2 - (double)n * mu * mu) / (double)(n - 1) : 0, sd = sqrt(var > 0 ? var : 0);
+    const double is = 1 / (sd > 1 ? sd : 1);
+    for (int64_t i = 0; i < n; i++) dst[i] = (float)((u[i] - mu) * is);
+}
+void net_norm(const uint8_t *u, int64_t n, float *dst)
+{
+    if (mega_wsm()) wsm_norm(u, n, dst);
+    else resenc_norm_pct(u, n, dst, 1.0, 99.0);
+}
+int wsm_is_backbone(int i) { return i >= 0 && i < NREG && !strncmp(REG[i].name, "backbone.", 9); }
+int wsm_load_torch(const char *ckpt)   /* tools/wsmextract.py's file: everything but heads.ink; 0, or -1 */
+{
+    const int a = nt_load_pt(ckpt, "teacher", nullptr), b = nt_load_pt(ckpt, "decoder", nullptr);
+    int want = 0;
+    for (int i = 0; i < NREG; i++) want += strncmp(REG[i].name, "heads.ink.", 10) != 0;
+    if (a < 0 || b < 0 || a + b != want) return fprintf(stderr, "mega: %s: %d + %d tensors loaded, the WSM net has %d besides its ink head\n", ckpt, a, b, want), -1;
+    return 0;
+}
+static char *wj(const char *a, const char *b)
+{
+    static char buf[16][256];
+    static int i;
+    char *o = buf[i++ & 15];
+    snprintf(o, 256, "%s%s", a, b);
+    return o;
+}
+static nt wsl(nt x, int axis, int64_t lo, int64_t hi)
+{
+    int64_t a[NT_MAXDIM] = {0}, b[NT_MAXDIM];
+    const int r = nt_rank(x);
+    if (axis < 0) axis += r;
+    for (int i = 0; i < r; i++) b[i] = nt_dim(x, i);
+    a[axis] = lo, b[axis] = hi;
+    return nt_slice(x, a, b);
+}
+static nt wch(nt v, int rank) { return chanv(v, rank); }
+static nt wconv(nt x, const char *pre, int64_t co, int k, int stride, int bias)   /* zero padding */
+{
+    const int64_t ci = nt_dim(x, 1);
+    nt w = P(5, (int64_t[]){co, ci, k, k, k}, sqrt(2.0 / (double)(ci * k * k * k)), "%s.weight", pre);
+    nt y = nt_conv(x, w, (int[]){stride, stride, stride}, (int[]){k / 2, k / 2, k / 2}, nullptr, 1);
+    return bias ? nt_add(y, wch(P(1, (int64_t[]){co}, 0, "%s.bias", pre), 5)) : y;
+}
+static nt wcln(nt x, const char *pre)   /* LayerNormNd over channels, eps 1e-5 */
+{
+    nt c = nt_sub(x, nt_mean(x, 2, 1));
+    nt y = nt_mul(c, nt_rsqrt(nt_adds(nt_mean(nt_square(c), 2, 1), 1e-5)));
+    const int64_t C = nt_dim(x, 1);
+    return nt_add(nt_mul(y, wch(P(1, (int64_t[]){C}, -1, "%s.weight", pre), 5)), wch(P(1, (int64_t[]){C}, 0, "%s.bias", pre), 5));
+}
+static nt wconv_norm(nt x, const char *pre, int64_t co, int k, int stride, int bias, int relu)
+{
+    nt y = wcln(wconv(x, wj(pre, ".conv"), co, k, stride, bias), wj(pre, ".norm"));
+    return relu ? nt_relu(y) : y;
+}
+static nt wbasic(nt x, const char *pre, int64_t co, int stride)   /* BasicBlockD */
+{
+    nt r = x;
+    if (stride > 1) r = nt_avg_pool(r, (int[]){2, 2, 2}, nullptr, nullptr);
+    if (nt_dim(x, 1) != co) r = wconv_norm(r, wj(pre, stride > 1 ? ".skip.1" : ".skip.0"), co, 1, 1, 0, 0);
+    nt y = wconv_norm(wconv_norm(x, wj(pre, ".conv1"), co, 3, stride, 0, 1), wj(pre, ".conv2"), co, 3, 1, 0, 0);
+    return nt_relu(nt_add(y, r));
+}
+enum { W_EMB = 480, W_NH = 10, W_HD = 48, W_MLP = 3456, W_DEPTH = 10, W_NPRE = 5 };
+static nt wlin(nt x, const char *pre, int64_t out, int bias)
+{
+    const int64_t in = nt_dim(x, -1);
+    nt w = P(2, (int64_t[]){out, in}, 1 / sqrt((double)in), "%s.weight", pre);
+    nt y = nt_matmul(x, nt_transpose(w, 0, 1));
+    return bias ? nt_add(y, P(1, (int64_t[]){out}, 0, "%s.bias", pre)) : y;
+}
+static nt wln(nt x, const char *pre)
+{
+    const int64_t C = nt_dim(x, -1);
+    return nt_layer_norm(x, P(1, (int64_t[]){C}, -1, "%s.weight", pre), P(1, (int64_t[]){C}, 0, "%s.bias", pre), 1e-5);
+}
+static nt wrms(nt q, const char *name)   /* RMSNorm over the last axis (48), eps 1e-6, weight */
+{
+    return nt_mul(nt_mul(q, nt_rsqrt(nt_adds(nt_mean(nt_mul(q, q), 1u << 3, 1), 1e-6))), P(1, (int64_t[]){W_HD}, -1, "%s", name));
+}
+static nt weva(nt x, int b, nt c)
+{
+    char pre[64];
+    snprintf(pre, sizeof pre, "backbone.blocks.%d", b);
+    const int64_t B = nt_dim(x, 0), N = nt_dim(x, 1);
+    nt qkv = nt_permute(nt_reshape(wlin(wln(x, wj(pre, ".norm1")), wj(pre, ".attn.qkv"), 3 * W_EMB, 0), 5, (int64_t[]){B, N, 3, W_NH, W_HD}),
+                        (int[]){2, 0, 3, 1, 4});
+    nt q = nt_reshape(wsl(qkv, 0, 0, 1), 4, (int64_t[]){B, W_NH, N, W_HD}), k = nt_reshape(wsl(qkv, 0, 1, 2), 4, (int64_t[]){B, W_NH, N, W_HD});
+    nt v = nt_reshape(wsl(qkv, 0, 2, 3), 4, (int64_t[]){B, W_NH, N, W_HD});
+    q = wrms(q, wj(pre, ".attn.q_norm.weight")), k = wrms(k, wj(pre, ".attn.k_norm.weight"));
+    nt mix = P(3, (int64_t[]){W_NH, W_HD / 2, 3}, 0.1, "%s.rope_embed.mix_frequencies", pre);
+    nt ph = nt_muls(nt_matmul(c, nt_transpose(mix, 1, 2)), 2 * M_PI);
+    ph = nt_concat(2, (nt[]){ph, ph}, 2);
+    nt sn = nt_sin(ph), cs = nt_cos(ph);
+    q = nt_rope_apply(q, sn, cs, W_NPRE), k = nt_rope_apply(k, sn, cs, W_NPRE);
+    nt a = nt_reshape(nt_transpose(nt_attention(q, k, v, nullptr), 1, 2), 3, (int64_t[]){B, N, W_EMB});
+    a = wlin(a, wj(pre, ".attn.proj"), W_EMB, 1);
+    x = nt_add(x, nt_mul(P(1, (int64_t[]){W_EMB}, -1e-5, "%s.gamma_1", pre), a));
+    nt m = wlin(wln(x, wj(pre, ".norm2")), wj(pre, ".mlp.fc1"), 2 * W_MLP, 1);
+    m = wlin(nt_mul(nt_silu(wsl(m, -1, 0, W_MLP)), wsl(m, -1, W_MLP, 2 * W_MLP)), wj(pre, ".mlp.fc2"), W_EMB, 1);
+    return nt_add(x, nt_mul(P(1, (int64_t[]){W_EMB}, -1e-5, "%s.gamma_2", pre), m));
+}
+static nt wgn(nt x, const char *pre, int silu)   /* GroupNorm(8), eps 1e-5 (+ SiLU) */
+{
+    const int64_t C = nt_dim(x, 1);
+    nt y = nt_group_norm(x, 8, P(1, (int64_t[]){C}, -1, "%s.weight", pre), P(1, (int64_t[]){C}, 0, "%s.bias", pre), 1e-5);
+    return silu ? nt_silu(y) : y;
+}
+static nt wproj(nt x, const char *pre, int64_t co)   /* ConvGNSiLU3d: 1^3 conv (no bias) .0, GroupNorm(8) .1, SiLU */
+{
+    return wgn(wconv(x, wj(pre, ".0"), co, 1, 1, 0), wj(pre, ".1"), 1);
+}
+static nt wblock(nt x, const char *pre, int64_t co)   /* atlas_mini_h Block */
+{
+    nt y = wgn(wconv(x, wj(pre, ".first"), co, 3, 1, 0), wj(pre, ".norm_first"), 1);
+    nt z = wgn(wconv(y, wj(pre, ".second"), co, 3, 1, 0), wj(pre, ".norm_second"), 0);
+    nt r = nt_dim(x, 1) != co ? wconv(x, wj(pre, ".skip"), co, 1, 1, 0) : x;
+    return nt_silu(nt_add(z, r));
+}
+static nt wup2(nt x)   /* trilinear x2 (align_corners false): per axis, even 0.75 x[i] + 0.25 x[i-1], odd 0.75 x[i] + 0.25 x[i+1], edges replicated */
+{
+    for (int a = 2; a < 5; a++) {
+        const int64_t n = nt_dim(x, a);
+        nt pv = nt_concat(2, (nt[]){wsl(x, a, 0, 1), wsl(x, a, 0, n - 1)}, a), nx = nt_concat(2, (nt[]){wsl(x, a, 1, n), wsl(x, a, n - 1, n)}, a);
+        nt e = nt_add(nt_muls(x, 0.75), nt_muls(pv, 0.25)), o = nt_add(nt_muls(x, 0.75), nt_muls(nx, 0.25));
+        int64_t s1[NT_MAXDIM], s2[NT_MAXDIM];
+        int r = 0;
+        for (int i = 0; i < 5; i++) {
+            s1[r++] = nt_dim(x, i);
+            if (i == a) s1[r++] = 1;
+        }
+        for (int i = 0; i < 5; i++) s2[i] = nt_dim(x, i) * (i == a ? 2 : 1);
+        x = nt_reshape(nt_concat(2, (nt[]){nt_reshape(e, 6, s1), nt_reshape(o, 6, s1)}, a + 1), 5, s2);
+    }
+    return x;
+}
+nt WSM_FEAT, WSM_TOK;   /* the last forward's 192^3 decoder features and normed patch tokens (the check) */
+static nt wsm_forward(nt x, nt *heads)
+{
+    const int64_t B = nt_dim(x, 0);
+    static const int CH[4] = {32, 64, 128, 256}, ST[4] = {1, 2, 2, 2}, DEP[4] = {1, 2, 2, 1};
+    nt h = wconv_norm(x, "backbone.down_projection.stem.convs.0", 32, 3, 1, 1, 1), sk[4];
+    for (int s = 0; s < 4; s++) {
+        for (int b = 0; b < DEP[s]; b++) {
+            char pre[128];
+            snprintf(pre, sizeof pre, "backbone.down_projection.stages.%d.blocks.%d", s, b);
+            h = wbasic(h, pre, CH[s], b == 0 ? ST[s] : 1);
+        }
+        sk[s] = h;
+    }
+    h = wconv(h, "backbone.down_projection.final_proj", W_EMB, 1, 1, 1);
+    const int64_t g = nt_dim(h, 2), T = g * g * g;
+    nt t = nt_transpose(nt_reshape(h, 3, (int64_t[]){B, W_EMB, T}), 1, 2);
+    nt pre = nt_concat(2, (nt[]){P(3, (int64_t[]){1, 1, W_EMB}, 1e-6, "backbone.cls_token"), P(3, (int64_t[]){1, 4, W_EMB}, 1e-6, "backbone.reg_token")}, 1);
+    t = nt_concat(2, (nt[]){nt_expand(pre, 3, (int64_t[]){B, W_NPRE, W_EMB}), t}, 1);
+    float *co = malloc(sizeof(float) * 3 * (size_t)T);
+    nt_rope_grid_coords(co, g, g, g);
+    nt c = nt_input(NT_F32, 2, (int64_t[]){T, 3}, co);
+    free(co);
+    for (int b = 0; b < W_DEPTH; b++) t = weva(t, b, c);
+    t = wln(t, "backbone.norm");
+    nt tok = WSM_TOK = nt_reshape(nt_transpose(wsl(t, 1, W_NPRE, W_NPRE + T), 1, 2), 5, (int64_t[]){B, W_EMB, g, g, g});
+    nt y24 = wblock(wblock(wproj(tok, "decoder.tokens_proj", 256), "decoder.bottom1", 256), "decoder.bottom2", 256);
+    nt y48 = wblock(nt_concat(2, (nt[]){wup2(wproj(y24, "decoder.proj_24", 128)), wproj(sk[2], "decoder.skip2_proj", 128)}, 1), "decoder.block_48", 128);
+    nt y96 = wblock(nt_concat(2, (nt[]){wup2(wproj(y48, "decoder.proj_48", 64)), wproj(sk[1], "decoder.skip1_proj", 64)}, 1), "decoder.block_96", 64);
+    nt s0 = wproj(nt_concat(2, (nt[]){sk[0], x}, 1), "decoder.skip0_proj", 32);
+    nt feat = WSM_FEAT = wblock(nt_concat(2, (nt[]){wup2(wproj(y96, "decoder.proj_96", 32)), s0}, 1), "decoder.block_192", 32);
+    heads[0] = wconv(feat, "heads.ink", 1, 1, 1, 1);
+    return feat;
 }

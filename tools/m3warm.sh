@@ -17,8 +17,10 @@ if [ ! -x "$W/build/examples/megadv" ] || [ "$(cat "$W/.mcc" 2>/dev/null)" != "$
     rm -rf "$W" && git clone -q https://github.com/SuperOptimizer/nwc "$W" && git -C "$W" checkout -q "$PIN"
     nice make -s -C "$W" -j8 MCC="$HOME/.local/mcc-$MCC/mcc" build/examples/megadv && echo "$MCC" > "$W/.mcc"
 fi
-INIT=/data/mega/hf/dinovol_8um_ps192_102126/teacher_step_640000.pt
-K=$MCC-$PIN-$GPU-n$NG-g$G-$V M=/data/mega/m3warm/$K.tar.zst C=/data/mega/m3warm/cache-$K
+INIT=/data/mega/wsm2/wsm2-enc.pt.zst   # (M3_BASE as tools/m3.sh: wsm2 default, its megadv options on; dg8 the dinovol_8um teacher)
+if [ "${M3_BASE:-wsm2}" = dg8 ]; then INIT=/data/mega/hf/dinovol_8um_ps192_102126/teacher_step_640000.pt
+else export MEGADV_QKNORM=1 MEGADV_ZEROPAD=1 MEGADV_NORM=zscore MEGADV_NEW_OK=${MEGADV_NEW_OK:+$MEGADV_NEW_OK,}dino_head,ibot_head; fi
+K=$MCC-$PIN-$GPU-n$NG-g$G-$V-${M3_BASE:-wsm2} M=/data/mega/m3warm/$K.tar.zst C=/data/mega/m3warm/cache-$K
 # (NWC_ACT bf16 as megadv train sets it; random batches - the same graph as the feed's; 2 steps: the first step's and the steady
 # step's programs, the optimiser's and the EMA's included; checkpoints off)
 cd "$W"

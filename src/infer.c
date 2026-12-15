@@ -28,6 +28,11 @@ void teacher_run(const char *ckpt, const float *x, int64_t T, float *out)
         fprintf(stderr, "mega: %s (mega ft), %.1fM parameters\n", ckpt, (double)resenc_count() / 1e6);
         loaded = 1;
     }
+    if (!loaded && mega_wsm()) {
+        if (wsm_load_torch(ckpt)) exit(1);
+        fprintf(stderr, "mega: %s (WSM v2, the ink head untrained), %.1fM parameters\n", ckpt, (double)resenc_count() / 1e6);
+        loaded = 1;
+    }
     if (!loaded) {
         const int n = nt_load_pt(ckpt, "ema_model", nullptr);
         if (n < 0) { fprintf(stderr, "mega: %s: not a torch checkpoint\n", ckpt); exit(1); }
@@ -111,7 +116,7 @@ static void read_window(reader *r, int64_t w, wbuf *b)
     for (int64_t i = 0; i < T3; i++) nz += b->u[i] != 0;
     if (nz < T3 / 200) { b->skip = 1; return; }   /* outside the scan's mask (zeros): no papyrus to read */
     if (INFER_LUT) for (int64_t i = 0; i < T3; i++) b->u[i] = INFER_LUT[b->u[i]];
-    resenc_norm_pct(b->u, T3, b->x, 1.0, 99.0);
+    net_norm(b->u, T3, b->x);
 }
 static void *reader_main(void *p)
 {

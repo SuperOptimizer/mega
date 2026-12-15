@@ -141,6 +141,24 @@ predictions, and the provenance of each with respect to the reserved regions.
 - The rules' DINOVOL exception ("in any way") covers them, even though their pretraining saw the reserved thirds.
 - The provenance notes above stay on record for the write-up.
 
+### Winding surface model v2 (mega's base from 2026-12-15, coordinator / user)
+
+- **Weights:** huggingface scrollprize/winding_surface_model_v2, wsm_v2_ckpt_025000.pt (forlindesk2 /data/mega/wsm2/). Its ema_model:
+  the dinovol 'deeper' 480-wide backbone (as dinovol_8um above, 68.61M) with qk_norm and Compass RoPE, fine-tuned from
+  g256_compassrope_qknorm_step_781000; CleanTrilinearDecoder + heads, 9.86M.
+- **Source pinned:** ScrollPrize/villa **78180bea4f664f1013445639daded9939ec523f7** ("Srf wind model updates", #3017),
+  vesuvius/src/vesuvius/neural_tracing/winding_models/atlas_surface/ (model.py AtlasV9Model, configs/atlas_joint_192_v14_pseudo.json)
+  and atlas_winding/atlas_mini_h.py (BACKBONE, standardise), with dinovol_2 at that commit. Read as data; staged on forlindesk2 at
+  /data/mega/wsm2/src78180bea (only those files; no install or setup run).
+- **Input:** standardise(): (v - mean) / max(std, 1) per crop over all voxels, on the u8 scale (training's; infer_volume.py feeds u8 / 255,
+  which training never saw). The backbone pads its convs with zeros.
+- **mega's copy:** tools/wsmextract.py -> /data/mega/wsm2/wsm2-enc.pt.zst ("teacher": backbone, Compass RoPE converted exactly to
+  mix_frequencies; "decoder": decoder + heads; "meta"). Checked against the real forward on a 192^3 crop on CPU (tools/wsmfullref.py):
+  megadv's encoder (MEGADV_QKNORM=1 MEGADV_ZEROPAD=1 MEGADV_NORM=zscore) to the patch tokens, rel rms 8.8e-6; mega's WSM net
+  (resenc.c, `mega wsmref`) to the 192^3 decoder features 4.3e-6 and the band logits 4.3e-6.
+- **Use:** `mega ft` on that file (base wsm2): the full WSM net with a new 1^3 ink head on the 192^3 features, backbone lr x0.1
+  (--lr-backbone). The dino_guided ResEnc (base dg) stays selectable: its checkpoint, or MEGA_BASE=dg.
+
 ### Upstream 3D ink models
 
 | model | arch | input | trained on | reserved? | role |

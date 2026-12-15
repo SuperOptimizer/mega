@@ -109,6 +109,68 @@ static void sig_range(int64_t lo, int64_t hi, void *p)
 }
 
 /* the teacher's ink probability (x 255, u8, zstd) over a whole u8 array, or a box of it: for the validation harness */
+/* mega wsmref CKPT DIR: the WSM net (resenc.c) on DIR/ct.u8 (S^3) against tools/wsmfullref.py's PyTorch outputs there (the
+   villa model's forward): the standardised input, the normed patch tokens, the 192^3 decoder features and the band head's logits
+   (the checkpoint's own head, built for this check only); max |d| over max |ref| and the relative RMS of each */
+static float *wr_read(const char *dir, const char *nm, int64_t n)
+{
+    char p[1100];
+    snprintf(p, sizeof p, "%s/%s", dir, nm);
+    FILE *f = fopen(p, "rb");
+    if (!f) return nullptr;
+    float *v = malloc(sizeof *v * (size_t)n);
+    const size_t r = fread(v, sizeof *v, (size_t)n, f);
+    fclose(f);
+    if (r != (size_t)n) { free(v); return nullptr; }
+    return v;
+}
+static int wr_cmp(const char *what, const float *a, const float *r, int64_t n)
+{
+    double md = 0, mr = 0, sd = 0, sr = 0;
+    for (int64_t i = 0; i < n; i++) {
+        const double d = fabs((double)a[i] - r[i]);
+        md = d > md ? d : md, mr = fabs(r[i]) > mr ? fabs(r[i]) : mr, sd += d * d, sr += (double)r[i] * r[i];
+    }
+    const double rel = sqrt(sd / (sr > 0 ? sr : 1));
+    printf("  %-20s max |d| %.3e (max |ref| %.3e, max rel %.3e)  rel rms %.3e %s\n", what, md, mr, md / (mr > 0 ? mr : 1), rel, rel < 1e-3 ? "ok" : "FAIL");
+    return rel < 1e-3 ? 0 : 1;
+}
+static int cmd_wsmref(int argc, char **argv)
+{
+    if (argc < 4) return fprintf(stderr, "usage: mega wsmref CKPT DIR\n"), 2;
+    char p[1100];
+    snprintf(p, sizeof p, "%s/ct.u8", argv[3]);
+    FILE *f = fopen(p, "rb");
+    if (!f) return fprintf(stderr, "mega wsmref: no %s\n", p), 1;
+    fseek(f, 0, SEEK_END);
+    const int64_t N = ftell(f), S = (int64_t)llround(cbrt((double)N)), g = S / 8, T = g * g * g;
+    rewind(f);
+    uint8_t *u = malloc((size_t)N);
+    if (fread(u, 1, (size_t)N, f) != (size_t)N) return 1;
+    fclose(f);
+    setenv("MEGA_BASE", "wsm2", 1);
+    mega_set_base(argv[2]);
+    float *x = malloc(sizeof *x * (size_t)N), *tok = malloc(sizeof *tok * (size_t)(T * 480)), *feat = malloc(sizeof *feat * (size_t)(32 * N));
+    float *band = malloc(sizeof *band * (size_t)N);
+    wsm_norm(u, N, x);
+    nt_step_begin();
+    nt h[RESENC_MAXH];
+    resenc_forward(&RESENC_DINO_GUIDED, nt_input(NT_F32, 5, (int64_t[]){1, 1, S, S, S}, x), h);
+    const int64_t bs[5] = {1, 32, 1, 1, 1};
+    nt bw = nt_param("heads.band.weight", 5, bs), bb = nt_param("heads.band.bias", 1, (int64_t[]){1});
+    nt bd = nt_add(nt_conv(WSM_FEAT, bw, nullptr, nullptr, nullptr, 1), nt_reshape(bb, 5, (int64_t[]){1, 1, 1, 1, 1}));
+    if (nt_load_pt(argv[2], "teacher", nullptr) < 0 || nt_load_pt(argv[2], "decoder", nullptr) < 0) return 1;
+    nt_out(nt_transpose(nt_reshape(WSM_TOK, 3, (int64_t[]){1, 480, T}), 1, 2), tok), nt_out(WSM_FEAT, feat), nt_out(bd, band);
+    nt_step_end();
+    int bad = 0;
+    float *r;
+    if ((r = wr_read(argv[3], "x.f32", N))) bad |= wr_cmp("x (standardise)", x, r, N), free(r);
+    if ((r = wr_read(argv[3], "x_norm_patchtokens.f32", T * 480))) bad |= wr_cmp("x_norm_patchtokens", tok, r, T * 480), free(r);
+    if ((r = wr_read(argv[3], "dec_feat.f32", 32 * N))) bad |= wr_cmp("decoder feat 192^3", feat, r, 32 * N), free(r);
+    if ((r = wr_read(argv[3], "band.f32", N))) bad |= wr_cmp("band logits", band, r, N), free(r);
+    printf("mega wsmref: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
 static int cmd_infer(int argc, char **argv)
 {
     if (argc < 5) return fprintf(stderr, "usage: mega infer CKPT ZARR OUTDIR [--box Z Y X DZ DY DX] [--tile T] [--step F] [--qmatch REF]\n"), 2;
@@ -125,6 +187,7 @@ static int cmd_infer(int argc, char **argv)
         else if (!strcmp(argv[i], "--qmatch") && i + 1 < argc) qm = argv[++i];
         else return fprintf(stderr, "mega infer: unknown %s\n", argv[i]), 2;
     }
+    mega_set_base(argv[2]);
     static uint8_t lut[256];
     if (qm) {
         if (qmatch_lut(a, o, n, qm, lut)) return 1;
@@ -282,9 +345,12 @@ static int cmd_bench(int argc, char **argv)
 }
 
 /* ---- mega ft: M4's ink-head fine-tune of the dino_guided net on soft 3D targets ----
-   mega ft CKPT ITEMS.tsv OUTDIR [--side S] [--batch B] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--ckpt-min M] [--seed S] [--until N] [--aug-int P] [--aug-rc P] [--aug-deg P]
+   mega ft CKPT ITEMS.tsv OUTDIR [--side S] [--batch B] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--ckpt-min M] [--seed S] [--until N] [--aug-int P] [--aug-rc P] [--aug-deg P] [--lr-backbone F]
    (--aug-int P: with probability P a crop's normalised CT gets a random contrast (x0.75..1.25), brightness (+-0.1), curvature
    (+-0.15 v^2) and gaussian noise (sd 0..0.08): the fragments' DLS, the M1-degraded ESRF boxes and real 9 um scans differ in these)
+   (CKPT: dino_guided's torch checkpoint (base dg), tools/wsmextract.py's WSM v2 file (base wsm2: resenc.c's WSM net, a new ink
+   head on its 192^3 decoder features; --lr-backbone F, default 0.1: its backbone's lr is F x the lr (WSM's own fine-tune
+   config: backbone 2e-6, heads 3e-5), by a second AdamW whose moments a checkpoint does not keep: a resume restarts them) or a mega ft .nwc; MEGA_BASE overrides; OUTDIR/base.txt records it)
    (--until N: stop, with a checkpoint, at global step N; the schedules still span --steps: a long run in slices)
    ITEMS.tsv (tab-separated, # comments): name, vol9 zarr (u8 CT at ~9.4 um), target zarr (u8), confidence zarr or -, weight, encoding:
      irt   tools/irtarget.py's: 0 = no target (not trained on), 1..255 = ink (v - 1) / 254
@@ -464,7 +530,7 @@ static int ft_fill(ftfill *F, float *x, float *t, float *m)
         }
         const int64_t cr[6] = {q[0], q[1], q[2], S, S, S};
         if (nt_arr_read(I->ct, cr, NT_D_U8, F->u)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), -1;
-        resenc_norm_pct(F->u, n, x + b * n, 1.0, 99.0);
+        net_norm(F->u, n, x + b * n);
         if (F->augi > 0 && (double)(rng(seed) % 1000000) / 1e6 < F->augi) {   /* intensity: contrast, brightness, curvature, noise */
             const double ca = 0.75 + 0.5 * (double)(rng(seed) % 1000000) / 1e6, cb = 0.2 * ((double)(rng(seed) % 1000000) / 1e6 - 0.5);
             const double gk = 0.3 * ((double)(rng(seed) % 1000000) / 1e6 - 0.5), sd = 0.08 * (double)(rng(seed) % 1000000) / 1e6;
@@ -519,7 +585,7 @@ static int cmd_ft(int argc, char **argv)
     const char *ckpt = argv[2], *out = argv[4];
     int64_t S = 192, steps = 20000, warm = 500, until = -1;
     int B = 1;
-    double lr0 = 1e-4, lr1 = 1e-6, ckmin = 30, augi = 0, augrc = 0, augdeg = 0;
+    double lr0 = 1e-4, lr1 = 1e-6, ckmin = 30, augi = 0, augrc = 0, augdeg = 0, bbm = 0.1;
     uint64_t seed = 0x9E3779B97F4A7C15ull;
     for (int i = 5; i + 1 < argc; i += 2) {
         const char *a = argv[i], *v = argv[i + 1];
@@ -534,6 +600,7 @@ static int cmd_ft(int argc, char **argv)
         else if (!strcmp(a, "--aug-int")) augi = atof(v);
         else if (!strcmp(a, "--aug-rc")) augrc = atof(v);
         else if (!strcmp(a, "--aug-deg")) augdeg = atof(v);
+        else if (!strcmp(a, "--lr-backbone")) bbm = atof(v);
         else if (!strcmp(a, "--seed")) seed ^= (uint64_t)atoll(v) * 0x2545F4914F6CDD1Dull;
         else return fprintf(stderr, "mega ft: unknown %s\n", a), 2;
     }
@@ -563,6 +630,15 @@ static int cmd_ft(int argc, char **argv)
     fclose(f);
     if (!ni) return fprintf(stderr, "mega ft: no items\n"), 1;
     mkdir(out, 0777);
+    mega_set_base(ckpt);
+    {   /* (OUTDIR/base.txt: the net its checkpoints hold, for mega infer and later rounds) */
+        char bp[1100];
+        snprintf(bp, sizeof bp, "%s/base.txt", out);
+        FILE *bf = fopen(bp, "w");
+        if (bf) fprintf(bf, "%s\n", mega_wsm() ? "wsm2" : "dg"), fclose(bf);
+        fprintf(stderr, "mega ft: base %s%s\n", mega_wsm() ? "wsm2 (winding surface model v2 + ink head)" : "dg (dino_guided ResEnc)",
+                mega_wsm() ? (bbm != 1 ? ", backbone lr x the --lr-backbone factor" : "") : "");
+    }
     const int64_t n = S * S * S, nb = (int64_t)B * n;
     ftfill F = {.it = it, .ni = ni, .B = B, .wsum = wsum, .augi = augi, .augrc = augrc, .augdeg = augdeg, .S = S, .tmp = malloc(sizeof(float) * (size_t)n),
                 .nz = malloc(sizeof(float) * (size_t)n), .u = malloc((size_t)n),
@@ -571,7 +647,7 @@ static int cmd_ft(int argc, char **argv)
         F.x[s2] = malloc(sizeof(float) * (size_t)nb), F.t[s2] = malloc(sizeof(float) * (size_t)nb), F.m[s2] = malloc(sizeof(float) * (size_t)nb);
     pthread_mutex_init(&F.mu, nullptr), pthread_cond_init(&F.cv, nullptr);
     const resenc_cfg *c = &RESENC_DINO_GUIDED;
-    nt_opt opt = {0};
+    nt_opt opt = {0}, optb = {0};   /* (optb: the WSM backbone's, at --lr-backbone x the lr; its moments are not checkpointed) */
     char rp[1024];
     int64_t step0 = ft_newest(out, rp, sizeof rp);
     int loaded = 0;
@@ -606,22 +682,43 @@ static int cmd_ft(int argc, char **argv)
         const int np = resenc_params(nullptr, nullptr);
         nt *p = malloc(sizeof *p * (size_t)np), *g = malloc(sizeof *g * (size_t)np);
         resenc_params(p, nullptr);
-        if (!opt.n) nt_opt_init(&opt, NT_ADAMW, np, p), opt.lr = lr0, opt.wd = 1e-4;
+        nt *pr = malloc(sizeof *pr * (size_t)np), *pb = malloc(sizeof *pb * (size_t)np), *gr = malloc(sizeof *gr * (size_t)np), *gb = malloc(sizeof *gb * (size_t)np);
+        int nr = 0, nbb = 0;
+        for (int i = 0; i < np; i++) {
+            if (mega_wsm() && bbm != 1 && wsm_is_backbone(i)) pb[nbb++] = p[i];
+            else pr[nr++] = p[i];
+        }
+        if (!opt.n) {
+            nt_opt_init(&opt, NT_ADAMW, nr, pr), opt.lr = lr0, opt.wd = 1e-4;
+            if (nbb) nt_opt_init(&optb, NT_ADAMW, nbb, pb), optb.lr = lr0 * bbm, optb.wd = 1e-4;
+        }
         if (!loaded) {
             if (step0 > 0) {
                 if (nt_load_opt(rp, &opt)) return fprintf(stderr, "mega ft: cannot resume from %s\n", rp), 1;
                 fprintf(stderr, "mega ft: resumed from %s (step %lld)\n", rp, (long long)step0);
                 snprintf(last, sizeof last, "%s", rp);
+            } else if (strlen(ckpt) > 4 && !strcmp(ckpt + strlen(ckpt) - 4, ".nwc")) {   /* a mega ft checkpoint (M5's rounds): its weights, a fresh optimiser */
+                if (nt_load(ckpt)) return fprintf(stderr, "mega ft: %s: cannot load\n", ckpt), 1;
+                fprintf(stderr, "mega ft: started from %s (weights; the optimiser fresh)\n", ckpt);
+            } else if (mega_wsm()) {
+                if (wsm_load_torch(ckpt)) return 1;
             } else if (nt_load_pt(ckpt, "ema_model", nullptr) != np - resenc_ctprior()) return fprintf(stderr, "mega ft: %s: not every parameter loaded\n", ckpt), 1;
             loaded = 1;
         }
-        opt.lr = lr;
+        opt.lr = lr, optb.lr = lr * bbm;
         float loss = 0;
         nt l = nt_soft_bce_dice(h[0], nt_input(NT_F32, 5, (int64_t[]){B, 1, S, S, S}, t), nt_input(NT_F32, 4, (int64_t[]){B, S, S, S}, m), 1.0, 1.0);   /* (mask [N][spatial]) */
         nt_out(l, &loss);
         nt_grad(l, np, p, g);
-        nt_opt_step(&opt, g);
-        free(p), free(g);
+        if (nbb) {
+            int jr = 0, jb = 0;
+            for (int i = 0; i < np; i++) {
+                if (wsm_is_backbone(i)) gb[jb++] = g[i];
+                else gr[jr++] = g[i];
+            }
+            nt_opt_step(&opt, gr), nt_opt_step(&optb, gb);
+        } else nt_opt_step(&opt, g);
+        free(p), free(g), free(pr), free(pb), free(gr), free(gb);
         nt_step_end();
         if (!k) tfirst = now() - tw0;
         else tsteps += now() - ts0;
@@ -679,6 +776,7 @@ static void net_key(char *want, size_t wn)
     for (size_t i = 0; i < sizeof v / sizeof *v; i++) h = (h ^ (uint64_t)(uint32_t)v[i]) * 1099511628211ull;
     for (int i = 0; i < RESENC_MAXS; i++) h = (((((h ^ (uint64_t)(uint32_t)c->feat[i]) * 1099511628211ull) ^ (uint64_t)(uint32_t)c->blocks[i]) * 1099511628211ull) ^ (uint64_t)(uint32_t)c->stride[i]) * 1099511628211ull;
     for (int i = 0; i < RESENC_MAXH; i++) h = (h ^ (uint64_t)(uint32_t)c->hout[i]) * 1099511628211ull;
+    if (mega_wsm()) h = (h ^ 0x77736d32u) * 1099511628211ull;   /* (the WSM net: another graph, so dg's sites never apply to it) */
     snprintf(want, wn, "# key nwc=%s net=%016llx", NWC_SHA, (unsigned long long)h);
 }
 static void infer_prec(void)
@@ -716,6 +814,7 @@ int main(int argc, char **argv)
         net_key(k, sizeof k);
         return puts(k), 0;
     }
+    if (argc >= 3 && !strcmp(argv[1], "infer")) mega_set_base(argv[2]);   /* (before infer_prec: the key names the base) */
     if (argc >= 2 && (!strcmp(argv[1], "box") || !strcmp(argv[1], "infer"))) infer_prec();
     if (argc >= 2 && !strcmp(argv[1], "cmp")) return cmd_cmp(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "box")) return cmd_box(argc, argv);
@@ -723,6 +822,7 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "pair")) return cmd_pair(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "feed")) return cmd_feed(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "infer")) return cmd_infer(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "wsmref")) return cmd_wsmref(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "ft")) return cmd_ft(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "diloco")) return cmd_diloco(argc, argv);
     fprintf(stderr, "usage: mega cmp|box|bench|pair ... (see src/mega.c)\n");

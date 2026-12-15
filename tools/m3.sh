@@ -5,7 +5,7 @@
 #   TRAIN_RESUME_URL=verditelabs/mega-ckpt TRAIN_JOB=... setsid nohup sh train.sh m3 'sh tools/m3.sh' > m3.log 2>&1 &
 # Steps (each safe to repeat):
 #   1. build/mega and third_party/nwc's megadv with NWC_MCC;
-#   2. the init, scrollprize/dinovol_8um_ps192_102126 teacher_step_640000.pt (public), its size checked (a truncated download
+#   2. the init (M3_BASE: WSM v2's backbone, or scrollprize/dinovol_8um_ps192_102126 teacher_step_640000.pt), its size checked (a truncated download
 #      loads only part of it);
 #   3. resume: megadv resumes from the newest $NWC_CKPT_DIR/ssl-*.nwc; on a fresh instance with TRAIN_RESUME_URL, the newest
 #      checkpoint there (M3_NAME/ssl-*.nwc) comes down first;
@@ -18,8 +18,16 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 G=${M3_G:-16} STEPS=${M3_STEPS:-$((${M3_SAMPLES:-1200000} / ${M3_G:-16}))} NAME=${M3_NAME:-m3} CK=${NWC_CKPT_DIR:-/root/ckpt} R=${TRAIN_RESUME_URL:-}
-INIT=/root/init/teacher_step_640000.pt INITSZ=642926527
-INITURL=https://huggingface.co/scrollprize/dinovol_8um_ps192_102126/resolve/main/teacher_step_640000.pt
+# the init (M3_BASE): wsm2 (default) the winding surface model v2's backbone (tools/wsmextract.py's file, private in verditelabs/mega-ckpt
+# init/: the token needed; its dino / ibot heads start fresh; megadv's QK-norm, zero padding and standardise() input on), or dg8 the
+# dinovol_8um teacher (public)
+case ${M3_BASE:-wsm2} in
+wsm2) INIT=/root/init/wsm2-enc.pt.zst INITSZ=279894541 INITURL=https://huggingface.co/verditelabs/mega-ckpt/resolve/main/init/wsm2-enc.pt.zst
+      export MEGADV_QKNORM=1 MEGADV_ZEROPAD=1 MEGADV_NORM=zscore MEGADV_NEW_OK=${MEGADV_NEW_OK:+$MEGADV_NEW_OK,}dino_head,ibot_head ;;
+dg8)  INIT=/root/init/teacher_step_640000.pt INITSZ=642926527
+      INITURL=https://huggingface.co/scrollprize/dinovol_8um_ps192_102126/resolve/main/teacher_step_640000.pt ;;
+*)    echo "m3: M3_BASE ${M3_BASE} is not wsm2 or dg8"; exit 2 ;;
+esac
 log() { echo "m3 $(date '+%m-%d %H:%M:%S'): $*"; }
 # (a reused instance keeps /root from its last job: every file of this run lives under /root/runs/NAME and its checkpoints in
 #  $NWC_CKPT_DIR/NAME, so another run's feed, round-0 weights or checkpoints are never read; the feed is remade each job)
@@ -43,10 +51,17 @@ M=$(readlink -f "${NWC_MCC:-/root/mcc}")
 make -s -j"$(nproc)" MCC="$M" > /root/m3-build.log 2>&1 && make -s -C third_party/nwc -j"$(nproc)" MCC="$M" build/examples/megadv >> /root/m3-build.log 2>&1 ||
     { log "build failed (/root/m3-build.log)"; tail -20 /root/m3-build.log; exit 1; }
 # 2. the init, resumed until whole
+IH=
+case $INITURL in *verditelabs*)   # (the private init: a header file from the token, gone after the download)
+    IH=/root/.hf_hdr_init
+    (umask 077; read -r t < "${HF_TOKEN_FILE:-/root/.hf_token}"; set -- $t; eval "tok=\${$#}"; printf 'Authorization: Bearer %s\n' "$tok" > $IH) ||
+        { log "init: $INITURL needs the token file"; exit 1; } ;;
+esac
 for i in 1 2 3 4 5; do
     [ "$(wc -c < "$INIT" 2>/dev/null || echo 0)" = $INITSZ ] && break
-    curl -sfL -C - --retry 3 -o "$INIT" "$INITURL" || true
+    curl -sfL -C - --retry 3 ${IH:+-H @$IH} -o "$INIT" "$INITURL" || true
 done
+[ -n "$IH" ] && rm -f "$IH"
 [ "$(wc -c < "$INIT")" = $INITSZ ] || { log "init: $(wc -c < "$INIT") of $INITSZ bytes"; exit 1; }
 # 3. the token header (from the token file; never in the environment or on a command line) and a fresh instance's resume
 HH=/root/.hf_hdr
