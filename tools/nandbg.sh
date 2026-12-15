@@ -53,7 +53,12 @@ arm() {
     env -u TRAIN_RESUME_URL NWC_CKPT_DIR=$d $e $MD train "$INIT" --global 8 --steps 300 $XA --until "$U" --ckpt-min 100000 "$@" >> "$d/log" 2>&1
     rc=$?; sleep 1; kill $TP $FL 2>/dev/null
     [ -n "${MEMREP:-}" ] && { awk '/^nwc mem \((un)?planned\)/{p=1} p && /^nwc mem/' "$d/log" | grep -E '^nwc mem \(|bf16|e4m3|rec|stashed by format' | sort -u | head -n 80 | cut -c1-220 | sed "s/^/  $n mem: /"; }
-    if [ -n "${FEEDLOG:-}" ]; then   # each step's rec and the samples it read (G8: 8 files a step, taken in name order), named from boxes.log
+    if [ -n "${FEEDLOG:-}" ] && grep -q '^mb ' "$d/log"; then   # each micro-batch's rec and its sample (megadv MEGADV_VERBOSE=2), named from boxes.log
+        cp "$NDR/boxes.log" "$d/boxes.log" 2>/dev/null
+        awk -v bf="$d/boxes.log" -v n="$n" 'BEGIN { while ((getline l < bf) > 0) { split(l, a, " "); if (a[1] == "sample") { s = a[2]; sub(/^sample [0-9]+ [0-9]+: /, "", l); src[s] = l } } }
+            /^mb / { f = $NF; sub(/^s0*/, "", f); sub(/\..*/, "", f); for (i = 1; i < NF; i++) if ($i == "rec") r = $(i + 1); else if ($i == "up") u = $(i + 1)
+                     printf "  %s mb %s rec %s up %s: s%s %s\n", n, $2, r, u, f, ((f in src) ? src[f] : "?") }' "$d/log"
+    elif [ -n "${FEEDLOG:-}" ]; then   # each step's rec and the samples it read (G8: 8 files a step, taken in name order), named from boxes.log
         cp "$NDR/boxes.log" "$d/boxes.log" 2>/dev/null
         grep -E '^step ' "$d/log" | awk '{for (i = 1; i < NF; i++) if ($i == "rec") print $2, $(i + 1)}' > "$d/rec"
         sed 's/^s0*\([0-9][0-9]*\)\..*/\1/' "$d/took" | awk -v rf="$d/rec" -v bf="$d/boxes.log" -v n="$n" '
@@ -70,7 +75,7 @@ FEED="--feed $NDR/feed"
 for a in ${ARMS:-base syn g1 dil fp8 s128c s128n}; do
     case $a in
     base) arm base MEGADV_CROPS=2 -- $FEED ;;                                      # job 415: CROPS, G8, the feed, the init
-    rec) FEEDLOG=1 MEMREP=1 arm rec MEGADV_CROPS=2 NWC_MEM_REPORT=2 -- $FEED ;;   # base with the batches taken and the plan's formats (501's rec jump)
+    rec) FEEDLOG=1 MEMREP=1 arm rec MEGADV_CROPS=2 NWC_MEM_REPORT=2 MEGADV_VERBOSE=2 -- $FEED ;;   # base with the batches taken and the plan's formats (501's rec jump)
     syn) arm syn MEGADV_CROPS=2 -- ;;                                              # synthetic views
     g1) arm g1 MEGADV_CROPS=2 -- $FEED --global 1 ;;                               # one micro-batch a step
     dil) env -u TRAIN_RESUME_URL NWC_CKPT_DIR=$NDR/g0 MEGADV_CROPS=2 $MD train "$INIT" --global 8 --steps 300 $XA --until 0 --save-start 1 > $NDR/g0.log 2>&1 &&

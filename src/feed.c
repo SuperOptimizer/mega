@@ -659,7 +659,7 @@ static void *worker(void *arg)
     uint8_t *z = malloc(cap);
     ZSTD_CCtx *cc = ZSTD_createCCtx();
     ZSTD_CCtx_setParameter(cc, ZSTD_c_compressionLevel, 1);
-    struct { const src_t *s; long long v[3]; float upw; } *sl = calloc((size_t)B, sizeof *sl);   /* (each sample's source, for the log) */
+    struct { const src_t *s; long long v[3]; float upw, st[4], fr[3]; } *sl = calloc((size_t)B, sizeof *sl);   /* (each sample's source, for the log) */
     while (!stop && (!NFILES || claimed++ < NFILES)) {
         while (!stop && count_files() >= Q) usleep(100000);
         if (stop) break;
@@ -708,7 +708,14 @@ static void *worker(void *arg)
                 logbox(s, w, FS * VS);
             }
             memcpy(buf + AOFF[7] + (int64_t)b * 4, &upw, 4);
-            sl[b].s = s, sl[b].upw = upw;
+            sl[b].s = s, sl[b].upw = upw, memcpy(sl[b].st, st, 16);
+            {   /* (global 1's content, for the log: zero (outside the scan), saturated, and dark - below p1 + 15% of p1..p99 - fractions) */
+                const int64_t nv = (int64_t)G * G * G;
+                const float dk = st[0] + 0.15f * (st[1] - st[0]);
+                int64_t z0 = 0, sat = 0, dark = 0;
+                for (int64_t i = 0; i < nv; i++) z0 += !gl[i], sat += gl[i] == 255, dark += gl[i] < dk;
+                sl[b].fr[0] = (float)z0 / (float)nv, sl[b].fr[1] = (float)sat / (float)nv, sl[b].fr[2] = (float)dark / (float)nv;
+            }
             for (int i = 0; i < 3; i++) sl[b].v[i] = (long long)floor(g1[i] / s->um);
             logbox(s, g1, gext), logbox(s, g2, gext);
             put(k);
@@ -726,7 +733,9 @@ static void *worker(void *arg)
         if (logf_) {   /* "sample N b: scroll scan z y x upw" (global 1's corner in the scan's voxels): a loss spike traced to its sample */
             pthread_mutex_lock(&logmu);
             for (int b = 0; b < B; b++)
-                if (sl[b].s) fprintf(logf_, "sample %lld %d: %s %s %lld %lld %lld %.0f\n", sq, b, sl[b].s->scroll, sl[b].s->scan, sl[b].v[0], sl[b].v[1], sl[b].v[2], sl[b].upw);
+                if (sl[b].s) fprintf(logf_, "sample %lld %d: %s %s %lld %lld %lld %.0f p1 %.0f p99 %.0f med %.0f mad %.0f zero %.3f sat %.3f dark %.3f\n", sq, b,
+                                        sl[b].s->scroll, sl[b].s->scan, sl[b].v[0], sl[b].v[1], sl[b].v[2], sl[b].upw, sl[b].st[0], sl[b].st[1], sl[b].st[2],
+                                        sl[b].st[3], sl[b].fr[0], sl[b].fr[1], sl[b].fr[2]);
             fflush(logf_);
             pthread_mutex_unlock(&logmu);
         }
