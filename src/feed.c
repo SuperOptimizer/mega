@@ -659,6 +659,7 @@ static void *worker(void *arg)
     uint8_t *z = malloc(cap);
     ZSTD_CCtx *cc = ZSTD_createCCtx();
     ZSTD_CCtx_setParameter(cc, ZSTD_c_compressionLevel, 1);
+    struct { const src_t *s; long long v[3]; float upw; } *sl = calloc((size_t)B, sizeof *sl);   /* (each sample's source, for the log) */
     while (!stop && (!NFILES || claimed++ < NFILES)) {
         while (!stop && count_files() >= Q) usleep(100000);
         if (stop) break;
@@ -707,6 +708,8 @@ static void *worker(void *arg)
                 logbox(s, w, FS * VS);
             }
             memcpy(buf + AOFF[7] + (int64_t)b * 4, &upw, 4);
+            sl[b].s = s, sl[b].upw = upw;
+            for (int i = 0; i < 3; i++) sl[b].v[i] = (long long)floor(g1[i] / s->um);
             logbox(s, g1, gext), logbox(s, g2, gext);
             put(k);
         }
@@ -720,9 +723,17 @@ static void *worker(void *arg)
         if (!f || fwrite(z, 1, zn, f) != zn || fclose(f)) { fprintf(stderr, "mega feed: %s: write failed\n", tp); stop = 1; break; }
         rename(tp, fp);
         files_done++;
+        if (logf_) {   /* "sample N b: scroll scan z y x upw" (global 1's corner in the scan's voxels): a loss spike traced to its sample */
+            pthread_mutex_lock(&logmu);
+            for (int b = 0; b < B; b++)
+                if (sl[b].s) fprintf(logf_, "sample %lld %d: %s %s %lld %lld %lld %.0f\n", sq, b, sl[b].s->scroll, sl[b].s->scan, sl[b].v[0], sl[b].v[1], sl[b].v[2], sl[b].upw);
+            fflush(logf_);
+            pthread_mutex_unlock(&logmu);
+        }
+        memset(sl, 0, sizeof *sl * (size_t)B);
     }
     ZSTD_freeCCtx(cc);
-    free(buf), free(tmp8), free(fv), free(tmpf), free(z);
+    free(buf), free(tmp8), free(fv), free(tmpf), free(z), free(sl);
     return nullptr;
 }
 

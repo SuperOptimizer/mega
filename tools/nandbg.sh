@@ -49,13 +49,21 @@ arm() {
         while IFS= read -r l; do echo "  $n live $(date +%H:%M:%S): $l"; done ) & TP=$!
     FL=""; if [ -n "${FEEDLOG:-}" ]; then   # (each feed batch megadv takes - it deletes them - with the time, for rec per sample)
         ( prev=""; while :; do cur=$(ls "$NDR/feed" 2>/dev/null | grep '\.bin\.zst$' | sort)
-            for f in $prev; do echo "$cur" | grep -qx "$f" || echo "  $n took $(date +%H:%M:%S): $f"; done; prev=$cur; sleep 0.5; done ) & FL=$!; fi
+            for f in $prev; do echo "$cur" | grep -qx "$f" || echo "$f"; done; prev=$cur; sleep 0.5; done > "$d/took" ) & FL=$!; fi
     env -u TRAIN_RESUME_URL NWC_CKPT_DIR=$d $e $MD train "$INIT" --global 8 --steps 300 $XA --until "$U" --ckpt-min 100000 "$@" >> "$d/log" 2>&1
     rc=$?; sleep 1; kill $TP $FL 2>/dev/null
     [ -n "${MEMREP:-}" ] && { awk '/^nwc mem \((un)?planned\)/{p=1} p && /^nwc mem/' "$d/log" | grep -E '^nwc mem \(|bf16|e4m3|rec|stashed by format' | sort -u | head -n 80 | cut -c1-220 | sed "s/^/  $n mem: /"; }
-    [ -n "${FEEDLOG:-}" ] && [ -s "$NDR/boxes.log" ] && { echo "  $n boxes.log (head):"; head -n 3 "$NDR/boxes.log" | cut -c1-200; }
+    if [ -n "${FEEDLOG:-}" ]; then   # each step's rec and the samples it read (G8: 8 files a step, taken in name order), named from boxes.log
+        cp "$NDR/boxes.log" "$d/boxes.log" 2>/dev/null
+        grep -E '^step ' "$d/log" | awk '{for (i = 1; i < NF; i++) if ($i == "rec") print $2, $(i + 1)}' > "$d/rec"
+        sed 's/^s0*\([0-9][0-9]*\)\..*/\1/' "$d/took" | awk -v rf="$d/rec" -v bf="$d/boxes.log" -v n="$n" '
+            BEGIN { while ((getline l < bf) > 0) { split(l, a, " "); if (a[1] == "sample") { sub(/^sample [0-9]+ [0-9]+: /, "", l); src[a[2]] = l } }
+                    while ((getline l < rf) > 0) { split(l, a, " "); rec[a[1]] = a[2] } }
+            { st = int((NR - 1) / 8) + 1; ids[st] = ids[st] " s" $1 "(" (($1 in src) ? src[$1] : "?") ")" }
+            END { for (st = 1; st in ids; st++) printf "  %s step %d rec %s:%s\n", n, st, rec[st], ids[st] }' | cut -c1-900
+    fi
     log "arm $n [$e ] $*: rc $rc, $(($(date +%s) - t0)) s"
-    grep -E '^step |nancheck|rror|resumed' "$d/log" | head -n 16 | cut -c1-200 | sed "s/^/  $n: /"
+    grep -E '^step |nancheck|rror|resumed' "$d/log" | head -n "${HEADN:-16}" | cut -c1-200 | sed "s/^/  $n: /"
     [ $rc = 0 ] || tail -n 4 "$d/log" | cut -c1-200 | sed "s/^/  $n: /"
 }
 FEED="--feed $NDR/feed"
