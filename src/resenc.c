@@ -400,22 +400,11 @@ static nt wblock(nt x, const char *pre, int64_t co)   /* atlas_mini_h Block */
     nt r = nt_dim(x, 1) != co ? wconv(x, wj(pre, ".skip"), co, 1, 1, 0) : x;
     return nt_silu(nt_add(z, r));
 }
-static nt wup2(nt x)   /* trilinear x2 (align_corners false): per axis, even 0.75 x[i] + 0.25 x[i-1], odd 0.75 x[i] + 0.25 x[i+1], edges replicated */
+static nt wup2(nt x)   /* trilinear x2, align_corners false (torch's F.interpolate in CleanTrilinearDecoder): nwc's up2, two reads of x
+                         an axis (8 in 3D) fused into the consumer; the earlier shift-and-interleave form read x 3 times an axis (27 in 3D),
+                         recomputing an fp8-stored GN+SiLU source 27 times an element (a1c5's profile: ~640 of 955 ms an unwrap window) */
 {
-    for (int a = 2; a < 5; a++) {
-        const int64_t n = nt_dim(x, a);
-        nt pv = nt_concat(2, (nt[]){wsl(x, a, 0, 1), wsl(x, a, 0, n - 1)}, a), nx = nt_concat(2, (nt[]){wsl(x, a, 1, n), wsl(x, a, n - 1, n)}, a);
-        nt e = nt_add(nt_muls(x, 0.75), nt_muls(pv, 0.25)), o = nt_add(nt_muls(x, 0.75), nt_muls(nx, 0.25));
-        int64_t s1[NT_MAXDIM], s2[NT_MAXDIM];
-        int r = 0;
-        for (int i = 0; i < 5; i++) {
-            s1[r++] = nt_dim(x, i);
-            if (i == a) s1[r++] = 1;
-        }
-        for (int i = 0; i < 5; i++) s2[i] = nt_dim(x, i) * (i == a ? 2 : 1);
-        x = nt_reshape(nt_concat(2, (nt[]){nt_reshape(e, 6, s1), nt_reshape(o, 6, s1)}, a + 1), 5, s2);
-    }
-    return x;
+    return nt_upsample_linear(x, (int64_t[]){2 * nt_dim(x, 2), 2 * nt_dim(x, 3), 2 * nt_dim(x, 4)}, 0);
 }
 static nt bconv(nt x, const char *pre, int64_t co, int k)   /* megadv's conv: zero padding, bias, init 1/sqrt(fan in) */
 {
