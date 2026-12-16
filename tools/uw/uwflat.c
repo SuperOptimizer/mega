@@ -1720,10 +1720,17 @@ static uint8_t *RX_out2;
 static double (*RX_umb)[3];   /* uw ink --umb: lines z y x; the normal turned outward (away from the curve) */
 static int RX_numb;
 static _Atomic long RX_flip, RX_nflip;
+static void umb_orient(const double p[3], double n[3]);
 static int gpx(const strip *S, double gc, double gr, double p[3], double n[3])
 {
     const int r = grid_point(S, gc, gr, p, n);
-    if (RX_numb && !r) {
+    if (!r) umb_orient(p, n);
+    for (int d = 0; d < 3; d++) p[d] = (p[d] + 0.5) * RX_f - 0.5 - RX_org[d];
+    return r;
+}
+static void umb_orient(const double p[3], double n[3])   /* (level-2 p) n turned away from the umbilicus curve */
+{
+    if (RX_numb) {
         int k = 0;
         while (k + 1 < RX_numb && RX_umb[k + 1][0] < p[2]) k++;
         double uy = RX_umb[k][1], ux = RX_umb[k][2];
@@ -1734,8 +1741,6 @@ static int gpx(const strip *S, double gc, double gr, double p[3], double n[3])
         if (n[0] * (p[0] - ux) + n[1] * (p[1] - uy) < 0) n[0] = -n[0], n[1] = -n[1], n[2] = -n[2], RX_flip++;
         RX_nflip++;
     }
-    for (int d = 0; d < 3; d++) p[d] = (p[d] + 0.5) * RX_f - 0.5 - RX_org[d];
-    return r;
 }
 typedef struct { const strip *S; const float *gc, *gr; const uint32_t *idx; long a, b; int depth; const uint8_t *slab; int64_t za, zb, ylo, ny, xlo, nx; uint8_t *out; } rendjob;
 /* mega infer --wins output: 128^3 u8 chunks of the CT level-2 grid, sorted keys; a voxel outside them reads -1 (no prediction) */
@@ -2437,6 +2442,36 @@ static uint8_t *label_proj(const strip *S, const float *gc, const float *gr, lon
     }
     printf("uw ink: label: %ld px within 4 voxels of the segment (mean distance %.2f), crop px x %ld..%ld y %ld..%ld (map x %ld..%ld)\n", nm,
            nm ? dsum / nm : 0.0, x0m, x1m, y0m, y1m, x0m + x0, x1m + x0);
+    if (getenv("UW_LABEL_OFFSETS")) {   /* where the segment lies along our normal: the nearest node within 12 voxels, its signed offset */
+        long hb[25] = {0}, nh = 0;
+        double lat = 0;
+        for (size_t i = 0; i < N; i += 7) {
+            double pp[3], nn[3];
+            if (!isfinite(gc[i]) || grid_point(S, gc[i], gr[i], pp, nn)) continue;
+            umb_orient(pp, nn);
+            const int64_t cx = (int64_t)floor((pp[0] - lo[0]) / CS), cy = (int64_t)floor((pp[1] - lo[1]) / CS), cz = (int64_t)floor((pp[2] - lo[2]) / CS);
+            double best = 144, bo = 0, bl = 0;
+            for (int64_t dz = -2; dz <= 2; dz++)
+                for (int64_t dy = -2; dy <= 2; dy++)
+                    for (int64_t dx = -2; dx <= 2; dx++) {
+                        const int64_t X = cx + dx, Y = cy + dy, Z = cz + dz;
+                        if (X < 0 || Y < 0 || Z < 0 || X >= gx || Y >= gy || Z >= gz) continue;
+                        const int64_t c = (Z * gy + Y) * gx + X;
+                        for (int64_t k = hs[c]; k < hs[c + 1]; k++) {
+                            const uint32_t j = hn[k];
+                            const double v[3] = {MX[j] - pp[0], MY[j] - pp[1], MZ[j] - pp[2]}, d2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                            if (d2 < best) best = d2, bo = v[0] * nn[0] + v[1] * nn[1] + v[2] * nn[2], bl = sqrt(fmax(0, d2 - bo * bo));
+                        }
+                    }
+            if (best >= 144) continue;
+            const int b = (int)lround(bo) + 12;
+            hb[b < 0 ? 0 : b > 24 ? 24 : b]++, nh++, lat += bl;
+        }
+        printf("uw ink: label: the segment's nearest node within 12 voxels at %ld px (1 in 7): signed offset along our normal%s (level-2 voxels), mean in-plane %.2f\n", nh,
+               RX_numb ? " (+ outward)" : "", nh ? lat / nh : 0.0);
+        for (int b = 0; b < 25; b++)
+            if (hb[b]) printf("   %+3d: %5.1f%%\n", b - 12, 100.0 * hb[b] / nh);
+    }
     free(MX), free(MY), free(MZ), free(hs), free(hn), free(L10), free(S10);
     return labimg;
 }
@@ -2847,6 +2882,28 @@ int cmd_ink(int argc, char **argv)
         RX_f = 1, RX_org[0] = (double)org[2], RX_org[1] = (double)org[1], RX_org[2] = (double)org[0], RX_mode = 1, RX_out2 = mean;
         rendjob J = {&S, gc, gr, idx, 0, n, depth, vol, 0, sh[0], 0, sh[1], 0, sh[2], mx};
         parfor_g(n, NTH, 1024, k_render, &J);
+        int la0 = 0, la1 = -1;
+        if (sscanf(fopt(argc, argv, "--layers", ""), "%d:%d", &la0, &la1) == 2 && la1 >= la0) {   /* one sample at each offset, in the box */
+            uint8_t *li = malloc(N);
+            printf("uw ink: layers (offset along the normal%s): mean ink in the box, and on the label: ink px / no-ink px\n", RX_numb ? ", + outward" : "");
+            for (int d = la0; d <= la1; d++) {
+                memset(li, 0, N);
+                RX_mode = 2, RX_off = d;
+                rendjob JL = {&S, gc, gr, idx, 0, n, abs(la0) > abs(la1) ? abs(la0) : abs(la1), vol, 0, sh[0], 0, sh[1], 0, sh[2], li};
+                parfor_g(n, NTH, 1024, k_render, &JL);
+                double a3[3] = {0}, c3[3] = {0};
+                for (size_t i = 0; i < N; i++) {
+                    if (!li[i]) continue;
+                    a3[0] += li[i], c3[0]++;
+                    if (labimg && labimg[i] == 255) a3[1] += li[i], c3[1]++;
+                    if (labimg && labimg[i] == 110) a3[2] += li[i], c3[2]++;
+                }
+                printf("uw ink: layer %+3d: ink %6.1f (%ld px)   label ink %6.1f (%ld) / no ink %6.1f (%ld)   diff %+6.1f\n", d, a3[0] / fmax(1, c3[0]), (long)c3[0], a3[1] / fmax(1, c3[1]),
+                       (long)c3[1], a3[2] / fmax(1, c3[2]), (long)c3[2], a3[1] / fmax(1, c3[1]) - a3[2] / fmax(1, c3[2]));
+            }
+            RX_mode = 1;
+            free(li);
+        }
         RX_f = 1, RX_org[0] = RX_org[1] = RX_org[2] = 0, RX_mode = 0, RX_out2 = nullptr;
         long hit = 0;
         for (size_t i = 0; i < N; i++) hit += mx[i] > 0;
