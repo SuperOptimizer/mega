@@ -31,6 +31,7 @@
 #include <dirent.h>
 #include <math.h>
 #include <pthread.h>
+#include <unistd.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2305,7 +2306,7 @@ int cmd_flat(int argc, char **argv)
    --ink DIR[,DIR...] also reads that sparse output (DIR/ink/index.txt; several runs: z bands with disjoint chunks), loaded lazily.
    --label DIR: a labelled segment (segitems CASE-src: mesh/{x,y,z}.tif on the 2.4 um scan, CASE_inklabels.zarr and
    CASE_supervision_mask.zarr, channel 10) projected onto the map: each px takes the label of the nearest mesh node within 4 voxels
-   (label.png: 255 ink, 110 supervised no ink, 50 unsupervised, 0 no node); with --ink and --ct, ct_ink_label.png.
+   (label.png: 255 ink, 110 supervised no ink, 50 unsupervised, 30 validation mask, 0 no node); with --ink and --ct, ct_ink_label.png.
    --umb FILE: the umbilicus (lines z y x, level 2): normals turned outward, the share turned printed.
    --layers A:B: one ink and one CT sample at each offset A..B along the normal (layers_ink.png, layers_ct.png, stacked), with the
    mean ink on labelled ink and no-ink px per offset. */
@@ -2371,20 +2372,25 @@ static uint8_t *label_proj(const strip *S, const float *gc, const float *gr, lon
     float *MZ = tiff_read_f32(q, &w3, &h3);
     if (!MX || !MY || !MZ || w2 != MW || w3 != MW || h2 != MH || h3 != MH) return fprintf(stderr, "uw ink: %s/mesh: cannot read\n", labd), nullptr;
     DIR *dd = opendir(labd);
-    char ln[1400] = "", sm[1400] = "";
+    char ln[1400] = "", sm[1400] = "", vm[1400] = "";
     for (struct dirent *de; dd && (de = readdir(dd));) {
         const size_t L = strlen(de->d_name);
         if (L > 15 && !strcmp(de->d_name + L - 15, "_inklabels.zarr")) snprintf(ln, sizeof ln, "%s/%s/0", labd, de->d_name);
         if (L > 23 && !strcmp(de->d_name + L - 23, "_supervision_mask.zarr")) snprintf(sm, sizeof sm, "%s/%s/0", labd, de->d_name);
+        if (L > 22 && !strcmp(de->d_name + L - 22, "_validation_mask.zarr")) snprintf(vm, sizeof vm, "%s/%s/0", labd, de->d_name);
     }
     if (dd) closedir(dd);
-    nt_arr *la = *ln ? nt_arr_open(ln) : nullptr, *sa = *sm ? nt_arr_open(sm) : nullptr;
+    char vz[1500];
+    snprintf(vz, sizeof vz, "%s/.zarray", vm);
+    nt_arr *la = *ln ? nt_arr_open(ln) : nullptr, *sa = *sm ? nt_arr_open(sm) : nullptr, *va = *vm && access(vz, R_OK) == 0 ? nt_arr_open(vm) : nullptr;
     if (!la) return fprintf(stderr, "uw ink: %s: no _inklabels.zarr\n", labd), nullptr;
     int64_t ls[3];
     nt_arr_shape(la, ls);
-    uint8_t *L10 = malloc((size_t)(ls[1] * ls[2])), *S10 = sa ? malloc((size_t)(ls[1] * ls[2])) : nullptr;
+    uint8_t *L10 = malloc((size_t)(ls[1] * ls[2])), *S10 = sa ? malloc((size_t)(ls[1] * ls[2])) : nullptr, *V10 = va ? malloc((size_t)(ls[1] * ls[2])) : nullptr;
     const int64_t cr[6] = {10, 0, 0, 1, ls[1], ls[2]};   /* channel 10: the surface */
-    if (nt_arr_read(la, cr, NT_D_U8, L10) || (sa && nt_arr_read(sa, cr, NT_D_U8, S10))) return fprintf(stderr, "uw ink: label read failed\n"), nullptr;
+    if (nt_arr_read(la, cr, NT_D_U8, L10) || (sa && nt_arr_read(sa, cr, NT_D_U8, S10)) || (va && nt_arr_read(va, cr, NT_D_U8, V10)))
+        return fprintf(stderr, "uw ink: label read failed\n"), nullptr;
+    if (va) nt_arr_close(va), printf("uw ink: label: a validation mask: its px marked 30 (keep them out)\n");
     nt_arr_close(la);
     if (sa) nt_arr_close(sa);
     /* the mesh's nodes in level-2 voxels, hashed in cells of 8 */
@@ -2435,7 +2441,7 @@ static uint8_t *label_proj(const strip *S, const float *gc, const float *gr, lon
         const int64_t r = bi / MW, c = bi % MW, lr = 5 * r, lc = 5 * c;
         if (lr >= ls[1] || lc >= ls[2]) continue;
         const uint8_t lv = L10[lr * ls[2] + lc], sv = S10 ? S10[lr * ls[2] + lc] : 255;
-        labimg[i] = lv ? 255 : sv ? 110 : 50;   /* ink / supervised no ink / matched, unsupervised */
+        labimg[i] = V10 && V10[lr * ls[2] + lc] ? 30 : lv ? 255 : sv ? 110 : 50;   /* validation / ink / supervised no ink / matched, unsupervised */
         nm++, dsum += sqrt(best);
         const long x = (long)(i % (size_t)W), y = (long)(i / (size_t)W);
         x0m = x < x0m ? x : x0m, x1m = x > x1m ? x : x1m, y0m = y < y0m ? y : y0m, y1m = y > y1m ? y : y1m;
@@ -2472,7 +2478,7 @@ static uint8_t *label_proj(const strip *S, const float *gc, const float *gr, lon
         for (int b = 0; b < 25; b++)
             if (hb[b]) printf("   %+3d: %5.1f%%\n", b - 12, 100.0 * hb[b] / nh);
     }
-    free(MX), free(MY), free(MZ), free(hs), free(hn), free(L10), free(S10);
+    free(MX), free(MY), free(MZ), free(hs), free(hn), free(L10), free(S10), free(V10);
     return labimg;
 }
 /* ---- uw layers FLATDIR OUTDIR --px X0:X1:Y0:Y1 (--plan | --ct0 DIR) [--umb FILE] [--label DIR] [--sub 16] [--n 62] [--c 31]
@@ -2482,7 +2488,7 @@ static uint8_t *label_proj(const strip *S, const float *gc, const float *gr, lon
    --plan: OUTDIR/chunks.txt (the level-0 128^3 chunks the samples need: cz cy cx) and l0box.txt (z0 y0 x0 z1 y1 x1, level 0), for
    fetching and the reserved check. --ct0 DIR: those chunks, fetched (DIR/ink/index.txt, DIR/ink/CZ.CY.CX.u8.zst; the sparse layout
    of mega infer --wins). Writes layers.npy.zst (u8 [n][H][W]; 0: no surface or no CT), layers.json, mid.png (layer c), and with
-   --label the segment's label on the same grid (label.png: 255 ink, 110 supervised no ink, 50 unsupervised, 0 no node). */
+   --label the segment's label on the same grid (label.png: 255 ink, 110 supervised no ink, 50 unsupervised, 30 validation mask, 0 no node). */
 typedef struct { const strip *S; const float *fc, *fr; size_t FN; int nl, c; uint8_t *out; _Atomic long nin, nmiss; } layjob;
 static void k_layers(void *cx, long lo, long hi, int tid)
 {
@@ -2589,6 +2595,39 @@ static int ink_layers(int argc, char **argv, const strip *S, const float *gc, co
                 fc[o] = gc[(size_t)ny * W + nx], fr[o] = gr[(size_t)ny * W + nx];
             }
         }
+    {   /* geo.npy.zst: f32 [6][ceil(FH/g)][ceil(FW/g)] at px (g i, g j): level-0 z, y, x of offset 0 (layer c), the unit normal (z, y, x) */
+        const int G = atoi(fopt(argc, argv, "--geo-step", "4"));
+        const long GH = (FH + G - 1) / G, GW = (FW + G - 1) / G;
+        const size_t GN = (size_t)GH * (size_t)GW;
+        char hd[256];
+        int hn = snprintf(hd, sizeof hd, "{'descr': '<f4', 'fortran_order': False, 'shape': (6, %ld, %ld), }", GH, GW);
+        while ((10 + hn + 1) % 64) hd[hn++] = ' ';
+        hd[hn++] = '\n';
+        const size_t rn = 10 + (size_t)hn + 6 * GN * 4;
+        uint8_t *raw = malloc(rn);
+        memcpy(raw, "\x93NUMPY\x01\x00", 8), raw[8] = (uint8_t)(hn & 255), raw[9] = (uint8_t)(hn >> 8), memcpy(raw + 10, hd, (size_t)hn);
+        float *g = (float *)(raw + 10 + hn);
+        long ng = 0;
+        for (long i = 0; i < GH; i++)
+            for (long j = 0; j < GW; j++) {
+                const size_t o = (size_t)(i * G) * (size_t)FW + (size_t)(j * G), q = (size_t)i * (size_t)GW + (size_t)j;
+                double pp[3], n[3];
+                const int ok = isfinite(fc[o]) && !gpx(S, fc[o], fr[o], pp, n) && (n[0] != 0 || n[1] != 0 || n[2] != 0);
+                const double v[6] = {pp[2], pp[1], pp[0], n[2], n[1], n[0]};
+                for (int k = 0; k < 6; k++) g[(size_t)k * GN + q] = ok ? (float)v[k] : NAN;
+                ng += ok;
+            }
+        const size_t zc = ZSTD_compressBound(rn);
+        void *z = malloc(zc);
+        const size_t zn = ZSTD_compress(z, zc, raw, rn, 3);
+        free(raw);
+        snprintf(p, sizeof p, "%s/geo.npy.zst", out);
+        FILE *f = ZSTD_isError(zn) ? nullptr : fopen(p, "wb");
+        if (!f || fwrite(z, 1, zn, f) != zn) return fprintf(stderr, "uw layers: cannot write %s\n", p), 1;
+        fclose(f), free(z);
+        printf("uw layers: geo.npy.zst: (6, %ld, %ld) every %d px, %ld with a surface\n", GH, GW, G, ng);
+        if (fhas(argc, argv, "--geo-only")) return free(fc), free(fr), 0;
+    }
     const size_t tot = FN * (size_t)NL;
     uint8_t *L = calloc(tot, 1);
     if (!L) return fprintf(stderr, "uw layers: %.1f GB: out of memory\n", (double)tot / 1e9), 1;
@@ -2625,9 +2664,9 @@ static int ink_layers(int argc, char **argv, const strip *S, const float *gc, co
         fprintf(f, "{\"array\": \"layers.npy.zst\", \"dtype\": \"u8\", \"shape\": [%d, %ld, %ld], \"layer_offset_l0_voxels\": \"layer l at (l - %d) level-0 voxels along the normal\",\n"
                    " \"normal\": \"%s\", \"zero\": \"no surface (or no CT) at this pixel\",\n"
                    " \"map_crop_px\": [%ld, %ld, %ld, %ld], \"sub\": %d, \"pixel\": \"(fy, fx) samples the flat map at x %ld + (fx + 0.5) / %d - 0.5, y %ld + (fy + 0.5) / %d - 0.5\",\n"
-                   " \"ct\": \"level-0 CT, the strip's level-2 frame x 4\"%s}\n",
+                   " \"ct\": \"level-0 CT, the strip's level-2 frame x 4\", \"geo\": \"geo.npy.zst f32 (6, H/g, W/g): px (g i, g j): level-0 z, y, x of offset 0 (layer c), then the unit normal (z, y, x) in the layers' + direction; NaN: no surface\"%s}\n",
                 NL, FH, FW, C, RX_numb ? "outward: away from the umbilicus (layer 0 the innermost, toward it)" : "the strip's own normal (unoriented)", x0, x0 + W, y0, y0 + H, F, x0, F, y0, F,
-                fopt(argc, argv, "--label", nullptr) ? ", \"label\": \"label.png on the same grid: 255 ink, 110 supervised no ink, 50 unsupervised, 0 no mesh node within 4 level-2 voxels\"" : "");
+                fopt(argc, argv, "--label", nullptr) ? ", \"label\": \"label.png on the same grid: 255 ink, 110 supervised no ink, 50 unsupervised, 30 validation mask (keep out), 0 no mesh node within 4 level-2 voxels\"" : "");
         fclose(f);
     }
     const char *labd = fopt(argc, argv, "--label", nullptr);
