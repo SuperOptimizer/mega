@@ -2,7 +2,10 @@
 # the skip outputs. A2 eval-15000, AUC k 0 vs bf16: p4h 0.6782 vs 0.6778, frag6 0.6236 vs 0.6232; frag5 windows 169.5 s vs 195.1 (-13%).
 # Sites by index (#i): tied to the inference graph (signature 8bb57e592f5edf6c, 233 sites) of this nwc and net, hence the key below
 # (nwc's sha and the net's shape; mega checks it and falls back to data/prec-infer-any.set, all fp8, on a mismatch).
-# key nwc=29b9022681ad net=17c07510b9482b3d
+# Re-keyed 2026-12-15 for nwc eea2fcc: the graph's signature unchanged (8bb57e592f5edf6c, 233 sites, sites 641cc36a64e0827a); this
+# nwc wants the site dump's "index N <hex>" line above "#i" lines (NWC_PREC_SITES), checked on p4h b0: 115 site formats set.
+# key nwc=eea2fcc36b60 net=17c07510b9482b3d
+index 233 0414c1e3aa775ec8
 * .....
 #94 88888
 #95 88888

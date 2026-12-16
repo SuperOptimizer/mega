@@ -1310,7 +1310,7 @@ static int cmd_ft(int argc, char **argv)
 /* inference's precision: data/prec-infer.set (a7da's S2: fp8 on the decoder and the deep encoder stages, bf16 on the stem, the
    high-res stages and the skips; within the user's 0.003 AUC rule, frag5's windows -13% vs bf16). Its sites go by index, so it holds
    a key ("# key nwc=SHA net=HASH": nwc's sha, the net's shape and MEGA_INFER_GRAPH, bumped when teacher_run's graph changes): on a mismatch (another nwc or net) data/prec-infer-any.set (every activation e4m3, -8%, also
-   accepted) instead. NWC_PREC_SET set already wins; MEGA_INFER_PREC=bf16 keeps nwc's default. */
+   accepted) instead. NWC_PREC_SET set already wins; MEGA_INFER_PREC=bf16 keeps nwc's default (and attention's). */
 static void net_key(char *want, size_t wn)
 {
     const resenc_cfg *c = &RESENC_DINO_GUIDED;   /* (the net's shape: FNV-1a over its stages, widths, blocks, strides and heads) */
@@ -1325,7 +1325,10 @@ static void net_key(char *want, size_t wn)
 static void infer_prec(void)
 {
     const char *e = getenv("MEGA_INFER_PREC");
-    if (getenv("NWC_PREC_SET") || (e && !strcmp(e, "bf16"))) return;
+    if (e && !strcmp(e, "bf16")) return;
+    setenv("NWC_ATTN_FP8", "1", 0);   /* (attention in fp8 too: a7da, 2026-12-15, w4deg-s7 and b4up s7 within 0.003 of bf16 on frag6 / p4h /
+                                         frag5 with the ViT GEMMs bf16; 0.297 vs 0.383 s a window bf16. NWC_ATTN_FP8=0 turns it off) */
+    if (getenv("NWC_PREC_SET")) return;
     char x[1024], want[128], ln[256];
     const ssize_t k = readlink("/proc/self/exe", x, sizeof x - 64);
     if (k <= 0) return;
