@@ -1336,6 +1336,8 @@ static void infer_prec(int argc, char **argv)
     char *sl = strrchr(x, '/');
     if (!sl) return;
     strcpy(sl, "/../data/prec-infer.set");   /* (build/mega -> data/) */
+    if (access(x, R_OK) && !access("data/prec-infer.set", R_OK) && getcwd(x, sizeof x - 64))
+        strcat(x, "/data/prec-infer.set");   /* (a binary copied out of the tree, run from a mega checkout) */
     net_key(want, sizeof want);
     long long tile = 256;   /* (the set's "index" line is this graph's at the default tile: another tile's graph has other site sizes, so
                                nwc refuses its "#i" lines; such a run takes prec-infer-any.set) */
@@ -1351,7 +1353,11 @@ static void infer_prec(int argc, char **argv)
     if (!f || (keyed && !ok)) {
         fprintf(stderr, "mega: %s %s (want \"%s\"): data/prec-infer-any.set instead\n", x, tile != 256 ? "holds tile 256's sites" : f ? "is keyed to another graph" : "missing", want);
         strcpy(strrchr(x, '/'), "/prec-infer-any.set");
-        if (access(x, R_OK)) return (void)fprintf(stderr, "mega: %s missing: nwc's default precision\n", x);
+        if (access(x, R_OK)) {   /* (nwc's default here is bf16: a copied binary ran bf16 silently, a7da's jobs 668 / 671) */
+            fprintf(stderr, "mega: %s missing (neither beside the binary nor under ./data): no fp8 precision set; run from a mega checkout, "
+                            "set NWC_PREC_SET, or MEGA_INFER_PREC=bf16 to run bf16\n", x);
+            exit(2);
+        }
     }
     setenv("NWC_PREC_SET", x, 1);
 }
