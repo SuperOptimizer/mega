@@ -72,6 +72,8 @@ A source whose provenance can't be shown to meet these is excluded until it can 
 | Qualzz20/afv_fiber_9um(_v2), scrollprize/fiber_hz_vt | not used (user, 2026-12-15) | afv_v2 trained on 12 of the 13 GP scrolls, with no z restriction stated |
 | scrollprize S3 fibre predictions | excluded until shown clean | the model behind them isn't documented |
 | WSM v2 (scrollprize/winding_surface_model_v2) | **allowed** (ruled by the user, 2026-12-15) | see below |
+| scrollprize/PHerc.1667-iteration-1..5 (2.5D ink, MIT) | **allowed** (as teacher) | trained on PHerc1667 segment l_2 only (model cards and config.json `train_segment: l_2`); PHerc1667 is not a Grand-Prize volume, so it has no reserved region; encoder initialised from Kinetics-700 video weights |
+| scrollprize/PHerc.1667-iteration-0 | pending | cross-segment baseline on 500p2a + 658 + 20250910185200 + 20250919125754* (the last is PHerc0009B, non-GP); the cards don't name the scrolls of 658 and 20250910185200: not used until they're known |
 
 ### qual's AutomatedFiberVolumes
 

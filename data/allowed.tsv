@@ -54,6 +54,9 @@ labels:afv-qual-cut	allowed	qual's AFV traces, spatially filtered (tools/afvcut:
 labels:afv-qual-raw	excluded	qual's AFV traces before the cut
 labels:atlas15k-allowed	allowed	ATLAS-15k rev fabd0c5 patches with 3DINK_PRIZE_ALLOWED = true
 labels:atlas15k-reserved	excluded	ATLAS-15k patches with 3DINK_PRIZE_ALLOWED = false
+labels:teach1667	allowed	scrollprize/PHerc.1667-iteration-1..5 predictions on PHerc1667 surfaces, lifted to 3D (tools/teach25d.py)
 labels:s3-fibre	pending	scrollprize's published fibre predictions: the model is not documented; ask before relying on them
 model:atlas-mini-h	excluded	trained on unfiltered ATLAS-15k
 model:afv-fiber-9um	excluded	trained on 12 GP scrolls, z unrestricted (not used: user, 2026-12-15)
+model:pherc1667-it1-5	allowed	scrollprize/PHerc.1667-iteration-1..5 (MIT): trained on PHerc1667 segment l_2 only (non-GP); encoder init Kinetics-700 video
+model:pherc1667-it0	pending	scrollprize/PHerc.1667-iteration-0: segments 500p2a, 658, 20250910185200, 20250919125754* (0009B); the scrolls of 658 and 20250910185200 are not stated
