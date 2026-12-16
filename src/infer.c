@@ -18,11 +18,13 @@
 #include "mega.h"
 
 /* one step of the net on x [1][1][T][T][T] (host floats): the ink logits into out; the checkpoint loaded on the first */
-void teacher_run(const char *ckpt, const float *x, int64_t T, float *out)
+/* (async: x is read in place (nt_input_ref: unchanged until the step's end) and the step only launched, nt_step_end_async: its
+   logits land in out at the next step's end or nt_sync(), while the host traces the next window - teacher_core's pipeline) */
+static void teacher_step(const char *ckpt, const float *x, int64_t T, float *out, int async)
 {
     static int loaded;
     nt_step_begin();
-    nt in = nt_input(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, x);
+    nt in = async ? nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, x) : nt_input(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, x);
     nt h[RESENC_MAXH];
     resenc_forward(&RESENC_DINO_GUIDED, in, h);
     if (!loaded && strlen(ckpt) > 4 && !strcmp(ckpt + strlen(ckpt) - 4, ".nwc")) {   /* mega ft's checkpoint */
@@ -46,8 +48,10 @@ void teacher_run(const char *ckpt, const float *x, int64_t T, float *out)
         loaded = 1;
     }
     nt_out(h[0], out);
-    nt_step_end();
+    if (async) nt_step_end_async();
+    else nt_step_end();
 }
+void teacher_run(const char *ckpt, const float *x, int64_t T, float *out) { teacher_step(ckpt, x, T, out, 0); }
 
 const uint8_t *INFER_LUT;
 /* the item's nonzero CT distribution (64-deep slabs every 192 z, whole y x) matched to REF's quantiles (a text file: 1001 values, the
@@ -289,7 +293,10 @@ static int64_t teacher_core(const char *ckpt, nt_arr *a, const int64_t o[3], con
         for (int64_t i = 0; i < ns[k]; i++) pos[k][i] = ns[k] > 1 ? (int64_t)llround((double)i * (double)(n[k] - T) / (double)(ns[k] - 1)) : 0;
     }
     const int64_t T3 = T * T * T, N3 = wl ? 0 : n[0] * n[1] * n[2], NW = wl ? nwl : ns[0] * ns[1] * ns[2];
-    float *g = malloc(sizeof *g * (size_t)T3), *yb[2] = {malloc(sizeof(float) * (size_t)T3), malloc(sizeof(float) * (size_t)T3)};
+    const char *ae = getenv("MEGA_INFER_ASYNC");   /* (the pipeline: window w's step runs while w + 1 is traced; MEGA_INFER_ASYNC=0: one at a time) */
+    const int async = !(ae && !strcmp(ae, "0")) && !(getenv("MEGA_INFER_SERIAL") && strcmp(getenv("MEGA_INFER_SERIAL"), "0"));
+    float *g = malloc(sizeof *g * (size_t)T3), *yb[3];   /* (three logit slots: one blending, one in flight, one landing; page-locked) */
+    for (int k = 0; k < 3; k++) yb[k] = nt_host_alloc(sizeof(float) * (size_t)T3);
     float *wsum = wl ? nullptr : calloc((size_t)N3, sizeof *wsum);
     {   /* gaussian importance (sigma T / 8, max 1, zeros raised to the smallest positive) */
         const double sg = (double)T / 8, c = (double)(T - 1) / 2;
@@ -309,7 +316,7 @@ static int64_t teacher_core(const char *ckpt, nt_arr *a, const int64_t o[3], con
     long nc = sysconf(_SC_NPROCESSORS_ONLN);
     const int nth = serial ? 1 : (int)(nc < 1 ? 1 : nc > 16 ? 16 : nc);
     reader r = {.a = a, .o = o, .ns = ns, .pos = (const int64_t(*)[256])pos, .wl = wl, .T = T, .nw = NW};
-    for (int s = 0; s < 2; s++) r.b[s] = (wbuf){-1, 0, 0, malloc((size_t)T3), malloc(sizeof(float) * (size_t)T3)};
+    for (int s = 0; s < 2; s++) r.b[s] = (wbuf){-1, 0, 0, malloc((size_t)T3), nt_host_alloc(sizeof(float) * (size_t)T3)};
     pthread_mutex_init(&r.mu, nullptr), pthread_cond_init(&r.cv, nullptr);
     pthread_t rt;
     const int threaded = !serial && !pthread_create(&rt, nullptr, reader_main, &r);
@@ -318,6 +325,14 @@ static int64_t teacher_core(const char *ckpt, nt_arr *a, const int64_t o[3], con
     pthread_t bt;
     int bon = 0;   /* a blend running on bt (the previous window's, from yb[the other]) */
     double tw = 0, tg = 0, tb = 0, tfirst = 0, tq = now();   /* wall time: waiting on reads, the net (GPU, synchronous), the blend; the first window */
+    struct { int on, s, k; int64_t z, y, x; } pend = {0};   /* (the window whose step is in flight: its read buffer, logit slot, origin) */
+    #define GIVE_BACK(S) do { if (threaded) { pthread_mutex_lock(&r.mu); r.full[S] = 0; pthread_cond_broadcast(&r.cv); pthread_mutex_unlock(&r.mu); } } while (0)
+    #define BLEND(K, Z, Y, X) do { \
+            if (bon) pthread_join(bt, nullptr), bon = 0;   /* (the blend before must finish: same output) */ \
+            ab = (ablend){nth, wl ? nullptr : out, wsum, g, yb[K], T, wl ? 0 : n[1], wl ? 0 : n[2], Z, Y, X}; \
+            if (serial || pthread_create(&bt, nullptr, ablend_main, &ab)) ablend_main(&ab); \
+            else bon = 1; \
+        } while (0)
     for (int64_t w = 0; w < NW && !bad; w++) {
         const int s = (int)(w & 1);
         wbuf *b = &r.b[s];
@@ -328,31 +343,37 @@ static int64_t teacher_core(const char *ckpt, nt_arr *a, const int64_t o[3], con
         } else read_window(&r, w, b);
         const double t1 = now();
         tw += t1 - tq;
-        if (b->err) bad = 1;
-        else if (b->skip) skipped++;
-        else {
-            teacher_run(ckpt, b->x, T, yb[nw & 1]);
-            if (!nw) tfirst = now() - t1;
-            else tg += now() - t1;
-            nw++;
-        }
-        const double t2 = now();
-        const int64_t iz = w / (ns[1] * ns[2]), iy = w / ns[2] % ns[1], ix = w % ns[2], run_it = !b->err && !b->skip;
+        const int64_t iz = w / (ns[1] * ns[2]), iy = w / ns[2] % ns[1], ix = w % ns[2];
         const int64_t wz = wl ? wl[w][0] : pos[0][iz], wy = wl ? wl[w][1] : pos[1][iy], wx = wl ? wl[w][2] : pos[2][ix];
-        if (threaded) {   /* (the buffer back to the reader: y holds this window's logits) */
-            pthread_mutex_lock(&r.mu);
-            r.full[s] = 0;
-            pthread_cond_broadcast(&r.cv);
-            pthread_mutex_unlock(&r.mu);
-        }
-        if (bon) pthread_join(bt, nullptr), bon = 0;   /* (the blend before must finish: same output, and its buffer is next) */
-        if (run_it) {
-            ab = (ablend){nth, wl ? nullptr : out, wsum, g, yb[(nw - 1) & 1], T, wl ? 0 : n[1], wl ? 0 : n[2], wz, wy, wx};
-            if (serial || pthread_create(&bt, nullptr, ablend_main, &ab)) ablend_main(&ab);
-            else bon = 1;
+        double t2 = t1;
+        if (b->err || b->skip) {
+            if (b->err) bad = 1;
+            else skipped++;
+            if (pend.on) {   /* (no step to deliver the one in flight: wait for it) */
+                nt_sync();
+                t2 = now(), tg += t2 - t1;
+                GIVE_BACK(pend.s); BLEND(pend.k, pend.z, pend.y, pend.x); pend.on = 0;
+            }
+            GIVE_BACK(s);
+        } else {
+            const int k = (int)(nw % 3);
+            teacher_step(ckpt, b->x, T, yb[k], async);   /* (async: returns once launched; the step before has landed) */
+            t2 = now();
+            if (!nw) tfirst = t2 - t1;
+            else tg += t2 - t1;
+            nw++;
+            if (pend.on) { GIVE_BACK(pend.s); BLEND(pend.k, pend.z, pend.y, pend.x); pend.on = 0; }
+            if (async) pend.on = 1, pend.s = s, pend.k = k, pend.z = wz, pend.y = wy, pend.x = wx;
+            else { GIVE_BACK(s); BLEND(k, wz, wy, wx); }
         }
         tq = now(), tb += tq - t2;
     }
+    if (pend.on) {
+        nt_sync();
+        GIVE_BACK(pend.s); BLEND(pend.k, pend.z, pend.y, pend.x); pend.on = 0;
+    }
+    #undef GIVE_BACK
+    #undef BLEND
     if (bon) pthread_join(bt, nullptr);
     if (threaded) {
         pthread_mutex_lock(&r.mu);
@@ -362,16 +383,16 @@ static int64_t teacher_core(const char *ckpt, nt_arr *a, const int64_t o[3], con
         pthread_join(rt, nullptr);
     }
     pthread_mutex_destroy(&r.mu), pthread_cond_destroy(&r.cv);
-    for (int s = 0; s < 2; s++) free(r.b[s].u), free(r.b[s].x);
+    for (int s = 0; s < 2; s++) free(r.b[s].u), nt_host_free(r.b[s].x);
     if (bad) {
-        free(g), free(yb[0]), free(yb[1]), free(wsum);
+        free(g), nt_host_free(yb[0]), nt_host_free(yb[1]), nt_host_free(yb[2]), free(wsum);
         return -1;
     }
     if (!wl) par_for(N3, norm_range, &(normjob){out, wsum});
     if (skipped) fprintf(stderr, "mega: teacher: %lld of %lld windows outside the mask, skipped\n", (long long)skipped, (long long)(nw + skipped));
     fprintf(stderr, "mega: teacher wall: first window %.1f s (load + compile), net %.1f s (%.3f s a window), read wait %.1f s, blend wait %.1f s\n", tfirst, tg,
             nw > 1 ? tg / (double)(nw - 1) : 0.0, tw, tb);
-    free(g), free(yb[0]), free(yb[1]), free(wsum);
+    free(g), nt_host_free(yb[0]), nt_host_free(yb[1]), nt_host_free(yb[2]), free(wsum);
     return nw;
 }
 
