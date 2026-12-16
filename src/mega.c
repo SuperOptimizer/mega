@@ -1322,7 +1322,7 @@ static void net_key(char *want, size_t wn)
     if (mega_wsm()) h = (h ^ 0x77736d32u) * 1099511628211ull;   /* (the WSM net: another graph, so dg's sites never apply to it) */
     snprintf(want, wn, "# key nwc=%s net=%016llx", NWC_SHA, (unsigned long long)h);
 }
-static void infer_prec(void)
+static void infer_prec(int argc, char **argv)
 {
     const char *e = getenv("MEGA_INFER_PREC");
     if (e && !strcmp(e, "bf16")) return;
@@ -1337,7 +1337,11 @@ static void infer_prec(void)
     if (!sl) return;
     strcpy(sl, "/../data/prec-infer.set");   /* (build/mega -> data/) */
     net_key(want, sizeof want);
-    FILE *f = fopen(x, "r");
+    long long tile = 256;   /* (the set's "index" line is this graph's at the default tile: another tile's graph has other site sizes, so
+                               nwc refuses its "#i" lines; such a run takes prec-infer-any.set) */
+    for (int i = 2; i + 1 < argc; i++)
+        if (!strcmp(argv[i], "--tile")) tile = atoll(argv[i + 1]);
+    FILE *f = tile == 256 ? fopen(x, "r") : nullptr;
     int ok = 0, keyed = 0;
     while (f && fgets(ln, sizeof ln, f)) {
         if (strncmp(ln, "# key ", 6)) continue;
@@ -1345,7 +1349,7 @@ static void infer_prec(void)
     }
     if (f) fclose(f);
     if (!f || (keyed && !ok)) {
-        fprintf(stderr, "mega: %s %s (want \"%s\"): data/prec-infer-any.set instead\n", x, f ? "is keyed to another graph" : "missing", want);
+        fprintf(stderr, "mega: %s %s (want \"%s\"): data/prec-infer-any.set instead\n", x, tile != 256 ? "holds tile 256's sites" : f ? "is keyed to another graph" : "missing", want);
         strcpy(strrchr(x, '/'), "/prec-infer-any.set");
         if (access(x, R_OK)) return (void)fprintf(stderr, "mega: %s missing: nwc's default precision\n", x);
     }
@@ -1361,7 +1365,7 @@ int main(int argc, char **argv)
         return puts(k), 0;
     }
     if (argc >= 3 && !strcmp(argv[1], "infer")) mega_set_base(argv[2]);   /* (before infer_prec: the key names the base) */
-    if (argc >= 2 && (!strcmp(argv[1], "box") || !strcmp(argv[1], "infer"))) infer_prec();
+    if (argc >= 2 && (!strcmp(argv[1], "box") || !strcmp(argv[1], "infer"))) infer_prec(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "cmp")) return cmd_cmp(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "box")) return cmd_box(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "bench")) return cmd_bench(argc, argv);
