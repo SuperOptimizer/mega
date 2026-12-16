@@ -13,6 +13,8 @@ void par_for(int64_t n, void (*fn)(int64_t lo, int64_t hi, void *arg), void *arg
 /* infer.c: the dino_guided teacher's ink logits over o + [0, n) (level-0 z y x) of a u8 zarr, villa's sliding window (T^3, `step` of a tile
    apart, per-window percentile_minmax, gaussian blend); out n[0] n[1] n[2] floats; the windows run, or -1 */
 int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const int64_t n[3], int64_t T, double step, float *out);
+int64_t teacher_wins(const char *ckpt, nt_arr *a, const int64_t (*wl)[3], int64_t nwl, int64_t T, const int64_t *keep, int64_t nkeep, const char *dir,
+                     int64_t *nchunk, int64_t *nblock);
 /* --qmatch REF (M4's test-time quantile matching): a 256-entry map of the item's u8 CT onto the reference's distribution (the
    training items' nonzero voxels, tools/qref.py), applied to every window before its own p1/p99 normalisation; null: off */
 extern const uint8_t *INFER_LUT;

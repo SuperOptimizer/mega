@@ -332,13 +332,65 @@ static int cmd_wsm(int argc, char **argv)
     free(crop), free(u), free(b96), free(f96), free(x), free(fg), free(bp), free(p96), free(d96), free(q96);
     return 0;
 }
+/* mega infer ... --wins FILE [--keep FILE]: the windows listed (one "Z Y X" origin a line, the array's voxels), blended as --box
+   blends; the output sparse (teacher_wins): OUTDIR/ink/CZ.CY.CX.u8.zst, 128^3 chunks of the array's grid, listed in OUTDIR/ink/index.txt;
+   0 = no prediction. --keep FILE: only the 32^3 blocks listed ("BZ BY BX" block indices a line) are kept (a sheet's neighbourhood). */
+static int64_t (*read_triples(const char *path, int64_t *n))[3]
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return nullptr;
+    int64_t cap = 1024, m = 0;
+    int64_t (*v)[3] = malloc(sizeof *v * (size_t)cap);
+    long long a, b, c;
+    while (fscanf(f, "%lld %lld %lld", &a, &b, &c) == 3) {
+        if (m == cap) cap *= 2, v = realloc(v, sizeof *v * (size_t)cap);
+        v[m][0] = a, v[m][1] = b, v[m][2] = c, m++;
+    }
+    fclose(f);
+    *n = m;
+    return v;
+}
+static int cmp_i64(const void *a, const void *b) { const int64_t x = *(const int64_t *)a, y = *(const int64_t *)b; return (x > y) - (x < y); }
+static int infer_wins(char **argv, nt_arr *a, int64_t T, const char *wf, const char *kf)
+{
+    int64_t nwl = 0, nk = 0, *keep = nullptr;
+    int64_t (*wl)[3] = read_triples(wf, &nwl);
+    if (!wl || !nwl) return fprintf(stderr, "mega infer: --wins %s: no windows\n", wf), 1;
+    if (kf) {
+        int64_t (*kv)[3] = read_triples(kf, &nk);
+        if (!kv) return fprintf(stderr, "mega infer: --keep %s: cannot read\n", kf), 1;
+        keep = malloc(sizeof *keep * (size_t)(nk ? nk : 1));
+        for (int64_t i = 0; i < nk; i++) keep[i] = (kv[i][0] << 40) | (kv[i][1] << 20) | kv[i][2];
+        qsort(keep, (size_t)nk, sizeof *keep, cmp_i64);
+        free(kv);
+    }
+    status_open("infer", nullptr);
+    status_line("start", "\"cfg\": {\"ckpt\": \"%s\", \"zarr\": \"%s\", \"wins\": \"%s\", \"windows\": %lld}", argv[2], argv[3], wf, (long long)nwl);
+    const double t0 = now();
+    int64_t nc = 0, nb = 0;
+    const int64_t nw = teacher_wins(argv[2], a, (const int64_t(*)[3])wl, nwl, T, keep, nk, argv[4], &nc, &nb);
+    if (nw < 0) return status_line("error", "\"msg\": \"teacher_wins failed\""), 1;
+    const double ti = now() - t0;
+    int64_t sh[3];
+    nt_arr_shape(a, sh);
+    char b[2048];
+    const int m = snprintf(b, sizeof b, "{\"ckpt\": \"%s\", \"zarr\": \"%s\", \"format\": \"sparse\", \"chunk\": 128, \"origin\": [0, 0, 0], \"shape\": [%lld, %lld, %lld], \"tile\": %lld, \"wins\": \"%s\", \"keep\": \"%s\", \"windows\": %lld, \"listed\": %lld, \"chunks\": %lld, \"blocks\": %lld, \"s\": %.1f}\n",
+                           argv[2], argv[3], (long long)sh[0], (long long)sh[1], (long long)sh[2], (long long)T, wf, kf ? kf : "", (long long)nw, (long long)nwl,
+                           (long long)nc, (long long)nb, ti);
+    if (wfile(argv[4], "infer.json", b, (size_t)m)) return 1;
+    status_line("end", "\"gpu_s\": %.1f, \"msg\": \"%lld windows, %lld chunks, out %s\"", ti, (long long)nw, (long long)nc, argv[4]);
+    printf("mega infer: %lld of %lld listed windows run, %lld chunks of 128^3 written (%lld blocks of 32^3), %.1f s (%.2f s a window)\n", (long long)nw,
+           (long long)nwl, (long long)nc, (long long)nb, ti, nw ? ti / (double)nw : 0.0);
+    free(wl), free(keep), nt_arr_close(a);
+    return 0;
+}
 static int cmd_infer(int argc, char **argv)
 {
-    if (argc < 5) return fprintf(stderr, "usage: mega infer CKPT ZARR OUTDIR [--box Z Y X DZ DY DX] [--tile T] [--step F] [--qmatch REF]\n"), 2;
+    if (argc < 5) return fprintf(stderr, "usage: mega infer CKPT ZARR OUTDIR [--box Z Y X DZ DY DX] [--tile T] [--step F] [--qmatch REF] [--wins FILE [--keep FILE]]\n"), 2;
     nt_arr *a = nt_arr_open(argv[3]);
     if (!a) return fprintf(stderr, "mega: %s: %s\n", argv[3], nt_data_error()), 1;
     int64_t o[3] = {0, 0, 0}, n[3], T = 256;
-    const char *qm = nullptr;
+    const char *qm = nullptr, *wf = nullptr, *kf = nullptr;
     double step = 0.75;   /* (0.5 vs 0.75 on the harness: same AUC within noise, ~3x fewer windows; mega 2026-12-14) */
     nt_arr_shape(a, n);
     for (int i = 5; i < argc; i++) {
@@ -346,6 +398,8 @@ static int cmd_infer(int argc, char **argv)
         else if (!strcmp(argv[i], "--tile") && i + 1 < argc) T = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--step") && i + 1 < argc) step = atof(argv[++i]);
         else if (!strcmp(argv[i], "--qmatch") && i + 1 < argc) qm = argv[++i];
+        else if (!strcmp(argv[i], "--wins") && i + 1 < argc) wf = argv[++i];
+        else if (!strcmp(argv[i], "--keep") && i + 1 < argc) kf = argv[++i];
         else return fprintf(stderr, "mega infer: unknown %s\n", argv[i]), 2;
     }
     mega_set_base(argv[2]);
@@ -354,6 +408,7 @@ static int cmd_infer(int argc, char **argv)
         if (qmatch_lut(a, o, n, qm, lut)) return 1;
         INFER_LUT = lut;
     }
+    if (wf) return infer_wins(argv, a, T, wf, kf);
     const int64_t N = n[0] * n[1] * n[2];
     float *y = malloc(sizeof *y * (size_t)N);
     uint8_t *u = malloc((size_t)N);

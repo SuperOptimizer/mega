@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "nt.h"
 #include "nt_data.h"
@@ -95,6 +96,7 @@ typedef struct {
 typedef struct {
     nt_arr *a;
     const int64_t *o, *ns, (*pos)[256];
+    const int64_t (*wl)[3];   /* --wins: the windows' origins (array voxels, z y x); else the region's grid */
     int64_t T, nw;  /* tile, windows in all */
     wbuf b[2];
     int64_t next;   /* the window the reader reads next */
@@ -104,8 +106,13 @@ typedef struct {
 } reader;
 static void read_window(reader *r, int64_t w, wbuf *b)
 {
-    const int64_t ny = r->ns[1], nx = r->ns[2], iz = w / (ny * nx), iy = w / nx % ny, ix = w % nx, T3 = r->T * r->T * r->T;
-    const int64_t crop[6] = {r->o[0] + r->pos[0][iz], r->o[1] + r->pos[1][iy], r->o[2] + r->pos[2][ix], r->T, r->T, r->T};
+    const int64_t T3 = r->T * r->T * r->T;
+    int64_t crop[6] = {0, 0, 0, r->T, r->T, r->T};
+    if (r->wl) crop[0] = r->wl[w][0], crop[1] = r->wl[w][1], crop[2] = r->wl[w][2];
+    else {
+        const int64_t ny = r->ns[1], nx = r->ns[2], iz = w / (ny * nx), iy = w / nx % ny, ix = w % nx;
+        crop[0] = r->o[0] + r->pos[0][iz], crop[1] = r->o[1] + r->pos[1][iy], crop[2] = r->o[2] + r->pos[2][ix];
+    }
     b->w = w, b->skip = 0, b->err = 0;
     if (nt_arr_read(r->a, crop, NT_D_U8, b->u)) {
         fprintf(stderr, "mega: read: %s\n", nt_data_error());
@@ -171,6 +178,64 @@ static void blend_window(int nth, float *out, float *wsum, const float *g, const
         if (th[t]) pthread_join(th[t], nullptr);
 }
 
+/* ---- --wins: the output kept sparse, in 32^3 blocks of the array's grid (logit sum, weight sum), made before the windows run ---- */
+static int64_t *SPK;   /* the blocks' keys (sorted), and their sums: block i at SPS + i * 2 * 32^3 (logit sums, then weights) */
+static float *SPS;
+static int64_t SPN;
+static inline int64_t sp_key(int64_t bz, int64_t by, int64_t bx) { return (bz << 40) | (by << 20) | bx; }
+static int64_t sp_find(int64_t k)
+{
+    int64_t lo = 0, hi = SPN;
+    while (lo < hi) {
+        const int64_t m = (lo + hi) / 2;
+        if (SPK[m] < k) lo = m + 1;
+        else hi = m;
+    }
+    return lo < SPN && SPK[lo] == k ? lo : -1;
+}
+typedef struct { const float *g, *y; int64_t T, wz, wy, wx; const int64_t *bl; int64_t b0, b1; } sblend;
+static void *sblend_rows(void *p)   /* the window's blocks [b0, b1): each voxel of a block is this thread's alone */
+{
+    const sblend *b = p;
+    const int64_t T = b->T, B = 32;
+    for (int64_t q = b->b0; q < b->b1; q++) {
+        const int64_t i = b->bl[q], k = SPK[i], bz = k >> 40, by = (k >> 20) & 0xfffff, bx = k & 0xfffff;
+        float *s = SPS + (size_t)i * 2 * B * B * B, *ws = s + B * B * B;
+        const int64_t z0 = bz * B > b->wz ? bz * B : b->wz, z1 = (bz + 1) * B < b->wz + T ? (bz + 1) * B : b->wz + T;
+        const int64_t y0 = by * B > b->wy ? by * B : b->wy, y1 = (by + 1) * B < b->wy + T ? (by + 1) * B : b->wy + T;
+        const int64_t x0 = bx * B > b->wx ? bx * B : b->wx, x1 = (bx + 1) * B < b->wx + T ? (bx + 1) * B : b->wx + T;
+        for (int64_t z = z0; z < z1; z++)
+            for (int64_t yy = y0; yy < y1; yy++) {
+                const int64_t d = ((z - bz * B) * B + (yy - by * B)) * B - bx * B, sw = ((z - b->wz) * T + (yy - b->wy)) * T - b->wx;
+                for (int64_t xx = x0; xx < x1; xx++) s[d + xx] += b->g[sw + xx] * b->y[sw + xx], ws[d + xx] += b->g[sw + xx];
+            }
+    }
+    return nullptr;
+}
+static void blend_sparse(int nth, const float *g, const float *y, int64_t T, int64_t wz, int64_t wy, int64_t wx)
+{
+    enum { MAXT = 32 };
+    const int64_t B = 32, nb = (T + B - 1) / B + 1;
+    int64_t *bl = malloc(sizeof *bl * (size_t)(nb * nb * nb)), n = 0;
+    for (int64_t bz = wz / B; bz * B < wz + T; bz++)
+        for (int64_t by = wy / B; by * B < wy + T; by++)
+            for (int64_t bx = wx / B; bx * B < wx + T; bx++) {
+                const int64_t i = sp_find(sp_key(bz, by, bx));
+                if (i >= 0) bl[n++] = i;
+            }
+    sblend b[MAXT];
+    pthread_t th[MAXT];
+    if (nth > MAXT) nth = MAXT;
+    if (nth > n) nth = n > 0 ? (int)n : 1;
+    for (int t = 0; t < nth; t++) b[t] = (sblend){g, y, T, wz, wy, wx, bl, n * t / nth, n * (t + 1) / nth};
+    for (int t = 1; t < nth; t++)
+        if (pthread_create(&th[t], nullptr, sblend_rows, &b[t])) sblend_rows(&b[t]), th[t] = 0;
+    sblend_rows(&b[0]);
+    for (int t = 1; t < nth; t++)
+        if (th[t]) pthread_join(th[t], nullptr);
+    free(bl);
+}
+
 /* fn(lo, hi, arg) over [0, n) split across the cores (at most 32 threads) */
 typedef struct { void (*fn)(int64_t, int64_t, void *); void *arg; int64_t lo, hi; } pfjob;
 static void *pf_main(void *p) { const pfjob *j = p; j->fn(j->lo, j->hi, j->arg); return nullptr; }
@@ -199,29 +264,32 @@ static void norm_range(int64_t lo, int64_t hi, void *p)
 /* a window's blend on its own thread, overlapping the next window's net */
 typedef struct {
     int nth;
-    float *out, *wsum;
+    float *out, *wsum;   /* (nullptr: --wins, the sparse blocks; pz, py, px the window's origin in the array) */
     const float *g, *y;
     int64_t T, n1, n2, pz, py, px;
 } ablend;
 static void *ablend_main(void *p)
 {
     const ablend *a = p;
-    blend_window(a->nth, a->out, a->wsum, a->g, a->y, a->T, a->n1, a->n2, a->pz, a->py, a->px);
+    if (!a->out) blend_sparse(a->nth, a->g, a->y, a->T, a->pz, a->py, a->px);
+    else blend_window(a->nth, a->out, a->wsum, a->g, a->y, a->T, a->n1, a->n2, a->pz, a->py, a->px);
     return nullptr;
 }
 
-int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const int64_t n[3], int64_t T, double step, float *out)
+/* the windows' loop: a region's grid (o, n, step: blended into out, dense) or, with wl, a list of NWL windows (into the sparse blocks) */
+static int64_t teacher_core(const char *ckpt, nt_arr *a, const int64_t o[3], const int64_t n[3], int64_t T, double step, float *out, const int64_t (*wl)[3],
+                            int64_t nwl)
 {
-    int64_t ns[3], pos[3][256];
-    for (int k = 0; k < 3; k++) {
+    int64_t ns[3] = {1, 1, 1}, pos[3][256] = {{0}};
+    for (int k = 0; k < 3 && !wl; k++) {
         if (n[k] < T) return fprintf(stderr, "mega: region %lld under the tile %lld\n", (long long)n[k], (long long)T), -1;
         ns[k] = (int64_t)ceil((double)(n[k] - T) / ((double)T * step)) + 1;
         if (ns[k] > 256) return fprintf(stderr, "mega: region too large\n"), -1;
         for (int64_t i = 0; i < ns[k]; i++) pos[k][i] = ns[k] > 1 ? (int64_t)llround((double)i * (double)(n[k] - T) / (double)(ns[k] - 1)) : 0;
     }
-    const int64_t T3 = T * T * T, N3 = n[0] * n[1] * n[2], NW = ns[0] * ns[1] * ns[2];
+    const int64_t T3 = T * T * T, N3 = wl ? 0 : n[0] * n[1] * n[2], NW = wl ? nwl : ns[0] * ns[1] * ns[2];
     float *g = malloc(sizeof *g * (size_t)T3), *yb[2] = {malloc(sizeof(float) * (size_t)T3), malloc(sizeof(float) * (size_t)T3)};
-    float *wsum = calloc((size_t)N3, sizeof *wsum);
+    float *wsum = wl ? nullptr : calloc((size_t)N3, sizeof *wsum);
     {   /* gaussian importance (sigma T / 8, max 1, zeros raised to the smallest positive) */
         const double sg = (double)T / 8, c = (double)(T - 1) / 2;
         double mn = 1;
@@ -234,12 +302,12 @@ int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const in
                 }
         for (int64_t i = 0; i < T3; i++) g[i] = g[i] > 0 ? g[i] : (float)mn;
     }
-    memset(out, 0, sizeof *out * (size_t)N3);
+    if (!wl) memset(out, 0, sizeof *out * (size_t)N3);
     const char *se = getenv("MEGA_INFER_SERIAL");
     const int serial = se && strcmp(se, "0");
     long nc = sysconf(_SC_NPROCESSORS_ONLN);
     const int nth = serial ? 1 : (int)(nc < 1 ? 1 : nc > 16 ? 16 : nc);
-    reader r = {.a = a, .o = o, .ns = ns, .pos = (const int64_t(*)[256])pos, .T = T, .nw = NW};
+    reader r = {.a = a, .o = o, .ns = ns, .pos = (const int64_t(*)[256])pos, .wl = wl, .T = T, .nw = NW};
     for (int s = 0; s < 2; s++) r.b[s] = (wbuf){-1, 0, 0, malloc((size_t)T3), malloc(sizeof(float) * (size_t)T3)};
     pthread_mutex_init(&r.mu, nullptr), pthread_cond_init(&r.cv, nullptr);
     pthread_t rt;
@@ -269,6 +337,7 @@ int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const in
         }
         const double t2 = now();
         const int64_t iz = w / (ns[1] * ns[2]), iy = w / ns[2] % ns[1], ix = w % ns[2], run_it = !b->err && !b->skip;
+        const int64_t wz = wl ? wl[w][0] : pos[0][iz], wy = wl ? wl[w][1] : pos[1][iy], wx = wl ? wl[w][2] : pos[2][ix];
         if (threaded) {   /* (the buffer back to the reader: y holds this window's logits) */
             pthread_mutex_lock(&r.mu);
             r.full[s] = 0;
@@ -277,7 +346,7 @@ int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const in
         }
         if (bon) pthread_join(bt, nullptr), bon = 0;   /* (the blend before must finish: same output, and its buffer is next) */
         if (run_it) {
-            ab = (ablend){nth, out, wsum, g, yb[(nw - 1) & 1], T, n[1], n[2], pos[0][iz], pos[1][iy], pos[2][ix]};
+            ab = (ablend){nth, wl ? nullptr : out, wsum, g, yb[(nw - 1) & 1], T, wl ? 0 : n[1], wl ? 0 : n[2], wz, wy, wx};
             if (serial || pthread_create(&bt, nullptr, ablend_main, &ab)) ablend_main(&ab);
             else bon = 1;
         }
@@ -297,10 +366,93 @@ int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const in
         free(g), free(yb[0]), free(yb[1]), free(wsum);
         return -1;
     }
-    par_for(N3, norm_range, &(normjob){out, wsum});
+    if (!wl) par_for(N3, norm_range, &(normjob){out, wsum});
     if (skipped) fprintf(stderr, "mega: teacher: %lld of %lld windows outside the mask, skipped\n", (long long)skipped, (long long)(nw + skipped));
     fprintf(stderr, "mega: teacher wall: first window %.1f s (load + compile), net %.1f s (%.3f s a window), read wait %.1f s, blend wait %.1f s\n", tfirst, tg,
             nw > 1 ? tg / (double)(nw - 1) : 0.0, tw, tb);
     free(g), free(yb[0]), free(yb[1]), free(wsum);
     return nw;
+}
+
+int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const int64_t n[3], int64_t T, double step, float *out)
+{
+    return teacher_core(ckpt, a, o, n, T, step, out, nullptr, 0);
+}
+
+/* --wins: the windows at the origins wl[0 .. nwl) (array voxels, z y x), blended as teacher_region blends; the output kept only in the
+   32^3 blocks of the array's grid that a window covers and that keep (sorted block keys, nkeep; nullptr: all) holds. Then each 128^3
+   chunk of the array's grid holding a kept block is written to dir/ink/CZ.CY.CX.u8.zst (128^3 u8, z y x: round(255 sigmoid), 0 where no
+   window reached; the logit sum over the weight sum, as teacher_region normalises), listed in dir/ink/index.txt. Returns the windows
+   run, -1 on failure; *nchunk the chunks written, *nblock the blocks kept. */
+static int cmp64(const void *a, const void *b) { const int64_t x = *(const int64_t *)a, y = *(const int64_t *)b; return (x > y) - (x < y); }
+int64_t teacher_wins(const char *ckpt, nt_arr *a, const int64_t (*wl)[3], int64_t nwl, int64_t T, const int64_t *keep, int64_t nkeep, const char *dir,
+                     int64_t *nchunk, int64_t *nblock)
+{
+    const int64_t B = 32, B3 = B * B * B, per = (T + B - 1) / B + 1;
+    int64_t cap = nwl * per * per * per, n = 0;
+    SPK = malloc(sizeof *SPK * (size_t)(cap ? cap : 1));
+    for (int64_t w = 0; w < nwl; w++)
+        for (int64_t bz = wl[w][0] / B; bz * B < wl[w][0] + T; bz++)
+            for (int64_t by = wl[w][1] / B; by * B < wl[w][1] + T; by++)
+                for (int64_t bx = wl[w][2] / B; bx * B < wl[w][2] + T; bx++) {
+                    const int64_t k = sp_key(bz, by, bx);
+                    if (keep && !bsearch(&k, keep, (size_t)nkeep, sizeof *keep, cmp64)) continue;
+                    SPK[n++] = k;
+                }
+    qsort(SPK, (size_t)n, sizeof *SPK, cmp64);
+    int64_t m = 0;
+    for (int64_t i = 0; i < n; i++)
+        if (!m || SPK[i] != SPK[m - 1]) SPK[m++] = SPK[i];
+    SPN = m;
+    SPS = calloc((size_t)m * 2 * (size_t)B3, sizeof *SPS);
+    if (!SPS) return fprintf(stderr, "mega: --wins: %lld blocks (%.1f GB) do not fit\n", (long long)m, (double)m * 2 * B3 * 4 / 1e9), -1;
+    fprintf(stderr, "mega: --wins: %lld windows, %lld blocks of 32^3 kept (%.1f GB of sums)\n", (long long)nwl, (long long)m, (double)m * 2 * B3 * 4 / 1e9);
+    const int64_t nw = teacher_core(ckpt, a, nullptr, nullptr, T, 0, nullptr, wl, nwl);
+    if (nw < 0) return free(SPK), free(SPS), SPK = nullptr, SPS = nullptr, -1;
+    /* the 128^3 chunks: the blocks in key order are grouped by chunk */
+    const int64_t C = 128, R = C / B;
+    int64_t *ck = malloc(sizeof *ck * (size_t)(m ? m : 1)), nc = 0;
+    for (int64_t i = 0; i < m; i++) {
+        const int64_t k = SPK[i], c = sp_key((k >> 40) / R, ((k >> 20) & 0xfffff) / R, (k & 0xfffff) / R);
+        ck[nc++] = c;
+    }
+    qsort(ck, (size_t)nc, sizeof *ck, cmp64);
+    int64_t u = 0;
+    for (int64_t i = 0; i < nc; i++)
+        if (!u || ck[i] != ck[u - 1]) ck[u++] = ck[i];
+    nc = u;
+    char sub[1100], ip[1200], name[96];
+    snprintf(sub, sizeof sub, "%s/ink", dir);
+    mkdir(dir, 0777), mkdir(sub, 0777);
+    snprintf(ip, sizeof ip, "%s/index.txt", sub);
+    FILE *ix = fopen(ip, "w");
+    if (!ix) return fprintf(stderr, "mega: cannot write %s\n", ip), -1;
+    uint8_t *cu = malloc((size_t)(C * C * C));
+    int bad = 0;
+    for (int64_t j = 0; j < nc && !bad; j++) {
+        const int64_t cz = ck[j] >> 40, cy = (ck[j] >> 20) & 0xfffff, cx = ck[j] & 0xfffff;
+        memset(cu, 0, (size_t)(C * C * C));
+        for (int64_t bz = 0; bz < R; bz++)
+            for (int64_t by = 0; by < R; by++)
+                for (int64_t bx = 0; bx < R; bx++) {
+                    const int64_t i = sp_find(sp_key(cz * R + bz, cy * R + by, cx * R + bx));
+                    if (i < 0) continue;
+                    const float *s = SPS + (size_t)i * 2 * (size_t)B3, *ws = s + B3;
+                    for (int64_t z = 0; z < B; z++)
+                        for (int64_t yy = 0; yy < B; yy++)
+                            for (int64_t xx = 0; xx < B; xx++) {
+                                const int64_t q = (z * B + yy) * B + xx;
+                                if (!(ws[q] > 0)) continue;
+                                const float lg = s[q] / ws[q];
+                                cu[((bz * B + z) * C + by * B + yy) * C + bx * B + xx] = (uint8_t)lround(255 * (1 / (1 + exp(-(double)lg))));
+                            }
+                }
+        snprintf(name, sizeof name, "ink/%lld.%lld.%lld.u8.zst", (long long)cz, (long long)cy, (long long)cx);
+        bad = wfile(dir, name, cu, (size_t)(C * C * C));
+        fprintf(ix, "%lld %lld %lld\n", (long long)cz, (long long)cy, (long long)cx);
+    }
+    fclose(ix);
+    free(cu), free(ck), free(SPK), free(SPS), SPK = nullptr, SPS = nullptr, SPN = 0;
+    *nchunk = nc, *nblock = m;
+    return bad ? -1 : nw;
 }
