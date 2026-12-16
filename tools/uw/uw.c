@@ -347,6 +347,7 @@ int cmd_flat(int argc, char **argv);   /* uwflat.c */
 int cmd_ink(int argc, char **argv);    /* uwflat.c */
 int cmd_judge(int argc, char **argv);  /* uwjudge.c */
 int cmd_trace(int argc, char **argv);  /* uwtrace.c */
+int cmd_tdown(int argc, char **argv);  /* uwtdown.c */
 int main(int argc, char **argv)
 {
     if (argc >= 2 && !strcmp(argv[1], "sync")) return cmd_sync(argc, argv);
@@ -356,8 +357,9 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "ink")) return cmd_ink(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "judge")) return cmd_judge(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "trace")) return cmd_trace(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "tdown")) return cmd_tdown(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "box")) return cmd_box(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "score")) return cmd_score(argc, argv);
-    fprintf(stderr, "usage: uw box|score|sync|wraps|wrapdist|flat|ink|judge|trace ... (see uw.c, uwsync.c, uwwraps.c, uwdist.c, uwflat.c, uwjudge.c, uwtrace.c)\n");
+    fprintf(stderr, "usage: uw box|score|sync|wraps|wrapdist|flat|ink|judge|trace|tdown ... (see uw.c, uwsync.c, uwwraps.c, uwdist.c, uwflat.c, uwjudge.c, uwtrace.c, uwtdown.c)\n");
     return 2;
 }

@@ -35,7 +35,7 @@ $(B)/mega: src/mega.c $(SRC) src/*.h $(NWCLIB) Makefile
 	  -DNWC_SHA='"$(shell git -C $(NWC) rev-parse --short=12 HEAD 2>/dev/null)"' -o $@ src/mega.c $(SRC) $(NWCLIB) $(LIBS)
 
 # uw: the unwrap after `mega wsm` (stage 2 sync, wraps, render, scores); tools/uw/uw.c says how
-UWSRC = tools/uw/uw.c tools/uw/uwsync.c tools/uw/uwgraph.c tools/uw/uwwraps.c tools/uw/uwdist.c tools/uw/uwflat.c tools/uw/uwjudge.c tools/uw/uwtrace.c
+UWSRC = tools/uw/uw.c tools/uw/uwsync.c tools/uw/uwgraph.c tools/uw/uwwraps.c tools/uw/uwdist.c tools/uw/uwflat.c tools/uw/uwjudge.c tools/uw/uwtrace.c tools/uw/uwtdown.c
 $(B)/uw: $(UWSRC) tools/uw/*.h tools/uw/*.inc $(NWCLIB) Makefile
 	@mkdir -p $(B)
 	$(MCC) $(filter-out -Wconversion -ffast-math -Isrc,$(CFLAGS)) -o $@ $(UWSRC) $(NWCLIB) $(LIBS)

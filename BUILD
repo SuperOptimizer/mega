@@ -19,7 +19,7 @@ c_binary(name = "mega", cc = MCC, onestep = True, srcs = ["src/mega.c", "src/res
          inputs = glob(["src/*.h"]) + [NWCLIB],
          copts = CFLAGS + ["-DMEGA_SHA=\"" + env("MEGA_SHA", "") + "\"", "-DNWC_SHA=\"" + env("NWC_SHA", "") + "\""],
          linkopts = [NWCLIB] + LIBS)
-UWSRC = ["tools/uw/uw.c", "tools/uw/uwsync.c", "tools/uw/uwgraph.c", "tools/uw/uwwraps.c", "tools/uw/uwdist.c", "tools/uw/uwflat.c", "tools/uw/uwjudge.c", "tools/uw/uwtrace.c"]
+UWSRC = ["tools/uw/uw.c", "tools/uw/uwsync.c", "tools/uw/uwgraph.c", "tools/uw/uwwraps.c", "tools/uw/uwdist.c", "tools/uw/uwflat.c", "tools/uw/uwjudge.c", "tools/uw/uwtrace.c", "tools/uw/uwtdown.c"]
 c_binary(name = "uw", cc = MCC, onestep = True, srcs = UWSRC,
          inputs = glob(["tools/uw/*.h", "tools/uw/*.inc"]) + [NWCLIB],
          copts = ["-static", "-std=c23", "-Wall", "-Wextra", "-Werror", "-O2", "-march=native", "-g", "-pthread", "-D_GNU_SOURCE", "-MMD",
