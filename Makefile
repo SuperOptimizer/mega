@@ -44,7 +44,7 @@ endif
 
 # nwc's library: its own Makefile (the same mcc) decides what is stale, every build
 $(NWCLIB): FORCE
-	$(MAKE) -C $(NWC) MCC=$(MCC) build/libnwc.a
+	$(MAKE) -C $(NWC) MCC=$(MCC) B=build build/libnwc.a
 FORCE:
 
 test: $(B)/reserved

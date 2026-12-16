@@ -4,7 +4,9 @@
 # (nwc's sha and the net's shape; mega checks it and falls back to data/prec-infer-any.set, all fp8, on a mismatch).
 # Re-keyed 2026-12-15 for nwc eea2fcc: the graph's signature unchanged (8bb57e592f5edf6c, 233 sites, sites 641cc36a64e0827a); this
 # nwc wants the site dump's "index N <hex>" line above "#i" lines (NWC_PREC_SITES), checked on p4h b0: 115 site formats set.
-# key nwc=eea2fcc36b60 net=17c07510b9482b3d
+# Re-keyed 2026-12-16 for nwc 871cb1f6 (a1c5's fp8 GEMM fix): graph, sites and index line unchanged (8bb57e592f5edf6c, 233 sites,
+# index 233 0414c1e3aa775ec8, from the site dump on p4h b0).
+# key nwc=871cb1f6fd67 net=17c07510b9482b3d
 index 233 0414c1e3aa775ec8
 * .....
 #94 88888
