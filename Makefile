@@ -12,14 +12,14 @@ LIBS = -L$(CUDA)/lib64 -L$(EXT)/lib -lcudart -lblosc -lzstd -llz4 -lz -lm -lpthr
 NWCLIB = $(NWC)/build/libnwc.a
 SRC = src/resenc.c src/pair.c src/status.c src/feed.c src/infer.c src/diloco.c src/allow.c
 
-all: $(B)/reserved $(B)/mega
+all: $(B)/reserved $(B)/mega $(B)/uw
 
 # With microbuild on PATH or in ~/.local/bin (github.com/SuperOptimizer/microbuild; or MB=path) and B=build, the two
 # programs come from BUILD (the same commands and bytes, cached by content); MB= or not installed: the rules below.
 # nwc's library is made by nwc's own make first either way (FORCE).
 MB ?= $(firstword $(shell command -v microbuild 2>/dev/null) $(wildcard $(HOME)/.local/bin/microbuild))
 ifneq ($(and $(strip $(MB)),$(filter build,$(B))),)
-$(B)/reserved $(B)/mega: mb ;
+$(B)/reserved $(B)/mega $(B)/uw: mb ;
 mb: $(NWCLIB)
 	@MCC='$(MCC)' NWC='$(NWC)' CUDA='$(CUDA)' EXT='$(EXT)' MEGA_SHA='$(shell git rev-parse --short=12 HEAD 2>/dev/null)$(shell git diff --quiet HEAD 2>/dev/null || echo +)' \
 	  NWC_SHA='$(shell git -C $(NWC) rev-parse --short=12 HEAD 2>/dev/null)' $(MB) $(if $(findstring s,$(firstword -$(MAKEFLAGS))),-s) $(patsubst -j,,$(filter -j%,$(MAKEFLAGS))) :default
@@ -33,6 +33,12 @@ $(B)/mega: src/mega.c $(SRC) src/*.h $(NWCLIB) Makefile
 	@mkdir -p $(B)
 	$(MCC) $(CFLAGS) -DMEGA_SHA='"$(shell git rev-parse --short=12 HEAD 2>/dev/null)$(shell git diff --quiet HEAD 2>/dev/null || echo +)"' \
 	  -DNWC_SHA='"$(shell git -C $(NWC) rev-parse --short=12 HEAD 2>/dev/null)"' -o $@ src/mega.c $(SRC) $(NWCLIB) $(LIBS)
+
+# uw: the unwrap after `mega wsm` (stage 2 sync, wraps, render, scores); tools/uw/uw.c says how
+UWSRC = tools/uw/uw.c tools/uw/uwsync.c tools/uw/uwgraph.c tools/uw/uwwraps.c tools/uw/uwdist.c tools/uw/uwflat.c tools/uw/uwjudge.c tools/uw/uwtrace.c
+$(B)/uw: $(UWSRC) tools/uw/*.h tools/uw/*.inc $(NWCLIB) Makefile
+	@mkdir -p $(B)
+	$(MCC) $(filter-out -Wconversion -ffast-math -Isrc,$(CFLAGS)) -o $@ $(UWSRC) $(NWCLIB) $(LIBS)
 
 endif
 
