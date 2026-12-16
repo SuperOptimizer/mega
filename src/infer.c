@@ -91,7 +91,9 @@ int qmatch_lut(nt_arr *a, const int64_t o[3], const int64_t n[3], const char *re
     return 0;
 }
 
-/* ---- the windows' reads, on a thread ahead of the GPU ---- */
+/* ---- the windows' reads, on RT threads ahead of the GPU: window w by thread w % RT into buffer w % RB (a7da, job 648: with the
+   steps pipelined, one reader's read + normalisation was ~50 ms a window the GPU waited for) ---- */
+enum { RB = 4, RT = 2 };
 typedef struct {
     int64_t w;      /* the window (in z, y, x order) this buffer holds; -1 none */
     int skip, err;  /* outside the scan's mask; the read failed */
@@ -103,9 +105,9 @@ typedef struct {
     const int64_t *o, *ns, (*pos)[256];
     const int64_t (*wl)[3];   /* --wins: the windows' origins (array voxels, z y x); else the region's grid */
     int64_t T, nw;  /* tile, windows in all */
-    wbuf b[2];
+    wbuf b[RB];
     int64_t next;   /* the window the reader reads next */
-    int full[2], quit;
+    int full[RB], quit;
     pthread_mutex_t mu;
     pthread_cond_t cv;
 } reader;
@@ -130,11 +132,12 @@ static void read_window(reader *r, int64_t w, wbuf *b)
     if (INFER_LUT) for (int64_t i = 0; i < T3; i++) b->u[i] = INFER_LUT[b->u[i]];
     net_norm(b->u, T3, b->x);
 }
+typedef struct { reader *r; int t; } rjob;
 static void *reader_main(void *p)
 {
-    reader *r = p;
-    for (int64_t w = 0; w < r->nw; w++) {
-        const int s = (int)(w & 1);
+    reader *r = ((rjob *)p)->r;
+    for (int64_t w = ((rjob *)p)->t; w < r->nw; w += RT) {
+        const int s = (int)(w % RB);
         pthread_mutex_lock(&r->mu);
         while (r->full[s] && !r->quit) pthread_cond_wait(&r->cv, &r->mu);
         const int q = r->quit;
@@ -316,10 +319,23 @@ static int64_t teacher_core(const char *ckpt, nt_arr *a, const int64_t o[3], con
     long nc = sysconf(_SC_NPROCESSORS_ONLN);
     const int nth = serial ? 1 : (int)(nc < 1 ? 1 : nc > 16 ? 16 : nc);
     reader r = {.a = a, .o = o, .ns = ns, .pos = (const int64_t(*)[256])pos, .wl = wl, .T = T, .nw = NW};
-    for (int s = 0; s < 2; s++) r.b[s] = (wbuf){-1, 0, 0, malloc((size_t)T3), nt_host_alloc(sizeof(float) * (size_t)T3)};
+    for (int s = 0; s < RB; s++) r.b[s] = (wbuf){-1, 0, 0, malloc((size_t)T3), nt_host_alloc(sizeof(float) * (size_t)T3)};
     pthread_mutex_init(&r.mu, nullptr), pthread_cond_init(&r.cv, nullptr);
-    pthread_t rt;
-    const int threaded = !serial && !pthread_create(&rt, nullptr, reader_main, &r);
+    pthread_t rt[RT];
+    rjob rj[RT];
+    int nrt = 0;
+    for (int t = 0; t < RT && !serial; t++) {
+        rj[t] = (rjob){&r, t};
+        if (pthread_create(&rt[t], nullptr, reader_main, &rj[t])) break;
+        nrt++;
+    }
+    if (nrt && nrt < RT) {   /* (a reader thread short: its windows would never come; stop the others and read in line) */
+        pthread_mutex_lock(&r.mu), r.quit = 1, pthread_cond_broadcast(&r.cv), pthread_mutex_unlock(&r.mu);
+        for (int t = 0; t < nrt; t++) pthread_join(rt[t], nullptr);
+        nrt = 0, r.quit = 0;
+        for (int s = 0; s < RB; s++) r.full[s] = 0;
+    }
+    const int threaded = nrt == RT;
     int64_t nw = 0, skipped = 0, bad = 0;
     ablend ab;
     pthread_t bt;
@@ -334,7 +350,7 @@ static int64_t teacher_core(const char *ckpt, nt_arr *a, const int64_t o[3], con
             else bon = 1; \
         } while (0)
     for (int64_t w = 0; w < NW && !bad; w++) {
-        const int s = (int)(w & 1);
+        const int s = (int)(w % RB);
         wbuf *b = &r.b[s];
         if (threaded) {
             pthread_mutex_lock(&r.mu);
@@ -380,10 +396,10 @@ static int64_t teacher_core(const char *ckpt, nt_arr *a, const int64_t o[3], con
         r.quit = 1;
         pthread_cond_broadcast(&r.cv);
         pthread_mutex_unlock(&r.mu);
-        pthread_join(rt, nullptr);
+        for (int t = 0; t < RT; t++) pthread_join(rt[t], nullptr);
     }
     pthread_mutex_destroy(&r.mu), pthread_cond_destroy(&r.cv);
-    for (int s = 0; s < 2; s++) free(r.b[s].u), nt_host_free(r.b[s].x);
+    for (int s = 0; s < RB; s++) free(r.b[s].u), nt_host_free(r.b[s].x);
     if (bad) {
         free(g), nt_host_free(yb[0]), nt_host_free(yb[1]), nt_host_free(yb[2]), free(wsum);
         return -1;
