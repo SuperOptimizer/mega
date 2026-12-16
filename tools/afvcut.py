@@ -34,6 +34,9 @@ frame = json.loads(meta["frame"]); root = json.loads(meta["root"])
 scroll, scan = frame["vc_open_data_coordinate_space"].split("/")
 assert root.get("coordinate_order", "XYZ") == "XYZ" and frame.get("vc_open_data_source_coordinate_level", 0) == 0, (root, frame)
 vmm = float(root["voxel_size_mm"]); minmm = float(meta.get("minimum_length_mm", "0"))
+if "minimum_length_mm" not in meta:   # (the 1 mm sets carry it only in their name: NAME_1mm_v2.afv)
+    import re
+    m = re.search(r"_(\d+(?:\.\d+)?)mm", os.path.basename(IN)); minmm = float(m.group(1)) if m else 0.0
 
 zres, gp = None, set()   # (the scan's reserved z start: None = nothing reserved, 0 = the whole scan)
 for ln in open(RES):
