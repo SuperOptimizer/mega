@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zstd.h>
 #include "nt.h"
 #include "nt_data.h"
 #include "resenc.h"
@@ -384,6 +385,55 @@ int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const in
    chunk of the array's grid holding a kept block is written to dir/ink/CZ.CY.CX.u8.zst (128^3 u8, z y x: round(255 sigmoid), 0 where no
    window reached; the logit sum over the weight sum, as teacher_region normalises), listed in dir/ink/index.txt. Returns the windows
    run, -1 on failure; *nchunk the chunks written, *nblock the blocks kept. */
+/* one 128^3 chunk of the sparse output: its blocks normalised, round(255 sigmoid), zstd level 3, to dir/ink/CZ.CY.CX.u8.zst */
+typedef struct { const int64_t *ck; const char *dir; _Atomic int bad; } wjob;
+static void wchunk_range(int64_t lo, int64_t hi, void *p)
+{
+    wjob *q = p;
+    const int64_t B = 32, B3 = B * B * B, C = 128, R = C / B, CN = C * C * C;
+    uint8_t *cu = malloc((size_t)CN);
+    const size_t cap = ZSTD_compressBound((size_t)CN);
+    void *z = malloc(cap);
+    for (int64_t j = lo; j < hi; j++) {
+        const int64_t cz = q->ck[j] >> 40, cy = (q->ck[j] >> 20) & 0xfffff, cx = q->ck[j] & 0xfffff;
+        memset(cu, 0, (size_t)CN);
+        for (int64_t bz = 0; bz < R; bz++)
+            for (int64_t by = 0; by < R; by++)
+                for (int64_t bx = 0; bx < R; bx++) {
+                    const int64_t i = sp_find(sp_key(cz * R + bz, cy * R + by, cx * R + bx));
+                    if (i < 0) continue;
+                    const float *s = SPS + (size_t)i * 2 * (size_t)B3, *ws = s + B3;
+                    for (int64_t zz = 0; zz < B; zz++)
+                        for (int64_t yy = 0; yy < B; yy++)
+                            for (int64_t xx = 0; xx < B; xx++) {
+                                const int64_t k = (zz * B + yy) * B + xx;
+                                if (!(ws[k] > 0)) continue;
+                                const float lg = s[k] / ws[k];
+                                cu[((bz * B + zz) * C + by * B + yy) * C + bx * B + xx] = (uint8_t)lround(255 * (1 / (1 + exp(-(double)lg))));
+                            }
+                }
+        const size_t zn = ZSTD_compress(z, cap, cu, (size_t)CN, 3);
+        char path[1200];
+        snprintf(path, sizeof path, "%s/ink/%lld.%lld.%lld.u8.zst", q->dir, (long long)cz, (long long)cy, (long long)cx);
+        FILE *f = ZSTD_isError(zn) ? nullptr : fopen(path, "wb");
+        if (!f || fwrite(z, 1, zn, f) != zn) q->bad = 1;
+        if (f) fclose(f);
+    }
+    free(cu), free(z);
+}
+static void par_for_n(int64_t n, void (*fn)(int64_t, int64_t, void *), void *arg)   /* par_for without its small-n cut-off */
+{
+    enum { MAXT = 16 };
+    pfjob j[MAXT];
+    pthread_t th[MAXT];
+    const int nt = n < MAXT ? (int)(n > 0 ? n : 1) : MAXT;
+    for (int t = 0; t < nt; t++) j[t] = (pfjob){fn, arg, n * t / nt, n * (t + 1) / nt};
+    for (int t = 1; t < nt; t++)
+        if (pthread_create(&th[t], nullptr, pf_main, &j[t])) pf_main(&j[t]), th[t] = 0;
+    pf_main(&j[0]);
+    for (int t = 1; t < nt; t++)
+        if (th[t]) pthread_join(th[t], nullptr);
+}
 static int cmp64(const void *a, const void *b) { const int64_t x = *(const int64_t *)a, y = *(const int64_t *)b; return (x > y) - (x < y); }
 int64_t teacher_wins(const char *ckpt, nt_arr *a, const int64_t (*wl)[3], int64_t nwl, int64_t T, const int64_t *keep, int64_t nkeep, const char *dir,
                      int64_t *nchunk, int64_t *nblock)
@@ -421,38 +471,18 @@ int64_t teacher_wins(const char *ckpt, nt_arr *a, const int64_t (*wl)[3], int64_
     for (int64_t i = 0; i < nc; i++)
         if (!u || ck[i] != ck[u - 1]) ck[u++] = ck[i];
     nc = u;
-    char sub[1100], ip[1200], name[96];
+    char sub[1100], ip[1200];
     snprintf(sub, sizeof sub, "%s/ink", dir);
     mkdir(dir, 0777), mkdir(sub, 0777);
     snprintf(ip, sizeof ip, "%s/index.txt", sub);
     FILE *ix = fopen(ip, "w");
     if (!ix) return fprintf(stderr, "mega: cannot write %s\n", ip), -1;
-    uint8_t *cu = malloc((size_t)(C * C * C));
-    int bad = 0;
-    for (int64_t j = 0; j < nc && !bad; j++) {
-        const int64_t cz = ck[j] >> 40, cy = (ck[j] >> 20) & 0xfffff, cx = ck[j] & 0xfffff;
-        memset(cu, 0, (size_t)(C * C * C));
-        for (int64_t bz = 0; bz < R; bz++)
-            for (int64_t by = 0; by < R; by++)
-                for (int64_t bx = 0; bx < R; bx++) {
-                    const int64_t i = sp_find(sp_key(cz * R + bz, cy * R + by, cx * R + bx));
-                    if (i < 0) continue;
-                    const float *s = SPS + (size_t)i * 2 * (size_t)B3, *ws = s + B3;
-                    for (int64_t z = 0; z < B; z++)
-                        for (int64_t yy = 0; yy < B; yy++)
-                            for (int64_t xx = 0; xx < B; xx++) {
-                                const int64_t q = (z * B + yy) * B + xx;
-                                if (!(ws[q] > 0)) continue;
-                                const float lg = s[q] / ws[q];
-                                cu[((bz * B + z) * C + by * B + yy) * C + bx * B + xx] = (uint8_t)lround(255 * (1 / (1 + exp(-(double)lg))));
-                            }
-                }
-        snprintf(name, sizeof name, "ink/%lld.%lld.%lld.u8.zst", (long long)cz, (long long)cy, (long long)cx);
-        bad = wfile(dir, name, cu, (size_t)(C * C * C));
-        fprintf(ix, "%lld %lld %lld\n", (long long)cz, (long long)cy, (long long)cx);
-    }
+    wjob wj = {ck, dir, 0};
+    par_for_n(nc, wchunk_range, &wj);   /* (the chunks in parallel, zstd level 3: one at a time at wfile's level 19 took 340 s of 494, the GPU held) */
+    for (int64_t j = 0; j < nc; j++) fprintf(ix, "%lld %lld %lld\n", (long long)(ck[j] >> 40), (long long)((ck[j] >> 20) & 0xfffff), (long long)(ck[j] & 0xfffff));
+    const int bad = wj.bad;
     fclose(ix);
-    free(cu), free(ck), free(SPK), free(SPS), SPK = nullptr, SPS = nullptr, SPN = 0;
+    free(ck), free(SPK), free(SPS), SPK = nullptr, SPS = nullptr, SPN = 0;
     *nchunk = nc, *nblock = m;
     return bad ? -1 : nw;
 }
