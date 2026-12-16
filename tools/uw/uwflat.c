@@ -1,4 +1,4 @@
-/* uw flat WRDIR OUTDIR --ct ZARR [--native 4] [--wraps K0:K1] [--decim 2] [--chunk 1024] [--ramp 128] [--fibre 20] [--fibre-v 0]
+/* uw flat WRDIR OUTDIR --ct ZARR [--native 4] [--wraps K0:K1] [--decim 2] [--chunk 1024] [--ramp 256] [--fibre 20] [--fibre-v 0]
            [--fibres ZARR [--fibre-scale 4]] [--iters 20] [--cg 40] [--tol 1e-4] [--ostep 4] [--depth 8] [--crop K0:K1[,K0:K1..]]
            [--max-edge 3] [--no-render]
    The whole scroll as one continuous surface, flattened with low distortion and straight fibres, rendered from the CT.
@@ -31,6 +31,7 @@
 #include <dirent.h>
 #include <math.h>
 #include <pthread.h>
+#include <limits.h>
 #include <unistd.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1102,9 +1103,12 @@ static long count_flips(const mesh *m, const double *uv, uint8_t *bad)
     return nb;
 }
 /* the fine level's uv from the coarse solution (ufsm's prolongate): the displacement uv - uv0 piecewise linear over the coarse
-   triangles, unknowns from neighbours, flipped triangles' vertices relaxed; stuck ones (< 5 %) dropped; else a capped step from uv0 */
-static void prolongate(const level *C, level *F, int nth)
+   triangles, unknowns from neighbours, flipped triangles' vertices relaxed; stuck ones (< 5 %) faded to uv0 over K rings
+   (K doubled until flip-free; dropping them left them inverted in the blend), the level reset to T if that fails (UW_ML_DROP=1:
+   the old drop); else a capped step from uv0 */
+static int prolongate(const level *C, level *F, int nth)   /* 1: the init was faded or reset to T (needs more iterations) */
 {
+    int reset = 0;
     mesh *m = &F->m;
     const int r = C->D / F->D;
     const size_t n2 = (size_t)m->nv * 2;
@@ -1187,6 +1191,50 @@ static void prolongate(const level *C, level *F, int nth)
             memcpy(bad, g, (size_t)m->nv), free(g);
         }
     }
+    if (nb && !getenv("UW_ML_DROP")) {   /* stuck: the coarse displacement faded out over k rings around them (uv0 there: flip-free), k grown until no flip */
+        int *rd = malloc((size_t)m->nv * 4 + 4), *q = malloc((size_t)m->nv * 4 + 4), *deg = calloc((size_t)m->nv + 1, 4), *adj;
+        for (int t = 0; t < m->nt; t++)
+            for (int a2 = 0; a2 < 3; a2++) deg[m->tri[3 * t + a2]] += 2;
+        int *off = malloc(((size_t)m->nv + 1) * 4);
+        off[0] = 0;
+        for (int v = 0; v < m->nv; v++) off[v + 1] = off[v] + deg[v], deg[v] = 0;
+        adj = malloc((size_t)off[m->nv] * 4 + 4);
+        for (int t = 0; t < m->nt; t++)
+            for (int a2 = 0; a2 < 3; a2++) {
+                const int v = m->tri[3 * t + a2];
+                adj[off[v] + deg[v]++] = m->tri[3 * t + (a2 + 1) % 3], adj[off[v] + deg[v]++] = m->tri[3 * t + (a2 + 2) % 3];
+            }
+        int qh = 0, qt = 0;
+        for (int v = 0; v < m->nv; v++) {
+            rd[v] = bad[v] ? 0 : INT_MAX;
+            if (bad[v]) q[qt++] = v;
+        }
+        while (qh < qt) {   /* rings from the stuck vertices (BFS) */
+            const int v = q[qh++];
+            for (int k = off[v]; k < off[v + 1]; k++)
+                if (rd[adj[k]] == INT_MAX) rd[adj[k]] = rd[v] + 1, q[qt++] = adj[k];
+        }
+        int K = 4;
+        for (; K <= 128; K *= 2) {
+            for (int v = 0; v < m->nv; v++) {
+                const double w = rd[v] >= K ? 1.0 : (double)rd[v] / K;
+                m->uv[2 * v] = m->uv0[2 * v] + w * dl[2 * v], m->uv[2 * v + 1] = m->uv0[2 * v + 1] + w * dl[2 * v + 1];
+            }
+            if (!(nb = count_flips(m, m->uv, bad))) break;
+        }
+        if (getenv("UW_FOLDDIAG")) fprintf(stderr, "uw flat: prolongate D%d: stuck flips faded over %d rings: %ld left\n", F->D, K, nb);
+        reset = 1;
+        if (nb) {   /* the level from T (flip-free) */
+            for (size_t i = 0; i < n2; i++) m->uv[i] = m->uv0[i], dl[i] = 0;
+            nb = count_flips(m, m->uv, bad);
+            if (getenv("UW_FOLDDIAG")) fprintf(stderr, "uw flat: prolongate D%d: from T: %ld flips\n", F->D, nb);
+        } else
+            for (int v = 0; v < m->nv; v++) {   /* dl as the init now is */
+                dl[2 * v] = m->uv[2 * v] - m->uv0[2 * v], dl[2 * v + 1] = m->uv[2 * v + 1] - m->uv0[2 * v + 1];
+            }
+        if (nb) nb = count_flips(m, m->uv, bad);
+        free(rd), free(q), free(deg), free(off), free(adj);
+    }
     if (nb && nb * 20 < m->nt) {   /* stuck triangles dropped (their fibre data with them) */
         int k = 0;
         for (int t = 0; t < m->nt; t++) {
@@ -1213,6 +1261,7 @@ static void prolongate(const level *C, level *F, int nth)
         for (size_t i = 0; i < n2; i++) m->uv[i] = m->uv0[i] + alpha * dl[i];
     }
     free(dl), free(known), free(bad), free(acc), free(nn);
+    return reset;
 }
 static void fill_orphans(level *L)   /* vertices in no triangle: their displacement from their 4 lattice neighbours', ring by ring */
 {
@@ -1268,7 +1317,7 @@ static int flatten_grid(const gridsrc *G, const flopts *o, level *out, double sp
     for (int l = nl - 1; l >= 0 && !rc; l--) {
         mesh *m = &L[l].m;
         mesh_fibres(m, G, o->lam_h, o->lam_v);
-        if (l < nl - 1) prolongate(&L[l + 1], &L[l], o->nth);
+        const int reset = l < nl - 1 ? prolongate(&L[l + 1], &L[l], o->nth) : 0;
         slim S;
         if (slim_init(&S, m, o->nth)) {
             slim_free(&S);
@@ -1279,7 +1328,7 @@ static int flatten_grid(const gridsrc *G, const flopts *o, level *out, double sp
         if (l == 0 && E0) *E0 = energy_at(&S, m->uv);
         char tag[64];
         snprintf(tag, sizeof tag, "level D%d", L[l].D);
-        const double E = slim_run(&S, o, l ? 2 * o->iters : o->iters, tag);
+        const double E = slim_run(&S, o, (l ? 2 * o->iters : o->iters) * (reset ? 4 : 1), tag);
         if (l == 0 && E1) *E1 = E;
         slim_free(&S);
         if (!isfinite(E)) rc = -1;
@@ -1928,6 +1977,48 @@ static uint8_t *untangle(FILE *lg, mesh *m, const strip *S, int D0, int S_l, int
         const int J = m->gc[v[0]] / D0, jm = J % S_l;
         pw[S->wof[m->gc[v[0]]]]++, ramp += jm < R_l || jm >= S_l - R_l;
     }
+    if (getenv("UW_FOLDDIAG")) {   /* what the folds sit on: per wrap, the folds and the base rates of the 3D defects */
+        const int K = 16;
+        long *wt = calloc((size_t)S->nw * 8, sizeof *wt);   /* per wrap: tris, backtrack tris, folds, folds inverted, folds on backtrack, folds within 8 cols of the cut, folds in a ramp, folds 3D-tiny (a3 < 0.1 a0) */
+        double *wa = calloc((size_t)S->nw * 2, 8);
+#define SP(r, c, d) ((d) == 0 ? S->X : (d) == 1 ? S->Y : S->Z)[(size_t)(r) * (size_t)S->SW + (size_t)(c)]
+        for (int t = 0; t < m->nt; t++) {
+            const int *v = m->tri + 3 * t;
+            const int r = m->gr[v[0]], c = m->gc[v[0]], w = S->wof[c];
+            const double *a = m->uv + 2 * v[0], *b = m->uv + 2 * v[1], *cc = m->uv + 2 * v[2], *a0 = m->uv0 + 2 * v[0], *b0 = m->uv0 + 2 * v[1], *c0 = m->uv0 + 2 * v[2];
+            const double d = (b[0] - a[0]) * (cc[1] - a[1]) - (b[1] - a[1]) * (cc[0] - a[0]), d0 = (b0[0] - a0[0]) * (c0[1] - a0[1]) - (b0[1] - a0[1]) * (c0[0] - a0[0]);
+            const double *P0 = m->P + 3 * v[0], *P1 = m->P + 3 * v[1], *P2 = m->P + 3 * v[2];
+            const double e1[3] = {P1[0] - P0[0], P1[1] - P0[1], P1[2] - P0[2]}, e2[3] = {P2[0] - P0[0], P2[1] - P0[1], P2[2] - P0[2]};
+            const double cr[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+            const double a3 = sqrt(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]), ar = a3 / fmax(1e-9, fabs(d0));
+            int bt = 0;
+            if (c - K >= 0 && c + K < S->SW && c + D0 < S->SW && isfinite(SP(r, c - K, 2)) && isfinite(SP(r, c + K, 2)) && isfinite(SP(r, c + D0, 2)) && isfinite(SP(r, c, 2))
+                && S->wof[c - K] == w && S->wof[c + K] == w) {
+                double dot = 0;
+                for (int k = 0; k < 3; k++) dot += (SP(r, c + D0, k) - SP(r, c, k)) * (SP(r, c + K, k) - SP(r, c - K, k));
+                bt = dot < 0;
+            }
+            long *q = wt + (size_t)w * 8;
+            q[0]++, q[1] += bt;
+            if (d > 1e-3 * d0) continue;
+            const int J = c / D0, jm = J % S_l, sd = c - S->c0[w] < S->c0[w] + S->wd[w] - 1 - c ? c - S->c0[w] : S->c0[w] + S->wd[w] - 1 - c;
+            q[2]++, q[3] += d < 0, q[4] += bt, q[5] += sd < 8, q[6] += jm < R_l || jm >= S_l - R_l, q[7] += ar < 0.1;
+            wa[2 * w] += ar, wa[2 * w + 1]++;
+        }
+#undef SP
+        fprintf(lg, "fold diag: per wrap: triangles, backtrack%% (the column step against the wrap's +-%d direction), folds, of them: inverted, on backtrack, within 8 cols of the cut, in a ramp, 3D area < 0.1 of T's; mean 3D/T area of folds\n", K);
+        long T8[8] = {0};
+        for (int w = 0; w < S->nw; w++) {
+            const long *q = wt + (size_t)w * 8;
+            for (int k = 0; k < 8; k++) T8[k] += q[k];
+            if (!q[2] && (double)q[1] / fmax(1, q[0]) < 0.002) continue;
+            fprintf(lg, "  w%03d tris %8ld backtrack %6.3f%% | folds %5ld: inverted %5ld, on backtrack %5ld, near cut %4ld, ramp %4ld, 3D-tiny %4ld; 3D/T %.3f\n", S->num[w], q[0], 100.0 * q[1] / fmax(1, q[0]), q[2], q[3], q[4],
+                    q[5], q[6], q[7], wa[2 * w] / fmax(1, wa[2 * w + 1]));
+        }
+        fprintf(lg, "  all  tris %8ld backtrack %6.3f%% | folds %5ld: inverted %5ld, on backtrack %5ld (%.1f%%; base %.3f%%), near cut %4ld, ramp %4ld, 3D-tiny %4ld\n", T8[0], 100.0 * T8[1] / fmax(1, T8[0]), T8[2], T8[3], T8[4],
+                100.0 * T8[4] / fmax(1, T8[2]), 100.0 * T8[1] / fmax(1, T8[0]), T8[5], T8[6], T8[7]);
+        free(wt), free(wa);
+    }
     fprintf(lg, "folds after the blend: %ld triangles, %ld in a blend ramp; by wrap:", nb, ramp);
     for (int s = 0; s < S->nw; s++)
         if (pw[s]) fprintf(lg, " w%03d %ld", S->num[s], pw[s]);
@@ -2020,7 +2111,7 @@ static void before_image(const strip *S, const char *dir, int s0, int s1, int ds
 int cmd_flat(int argc, char **argv)
 {
     if (argc < 4) {
-        fprintf(stderr, "usage: uw flat WRDIR OUTDIR --ct ZARR [--native 4] [--wraps K0:K1] [--decim 2] [--chunk 1024] [--ramp 128] [--fibre 20] [--fibre-v 0]\n"
+        fprintf(stderr, "usage: uw flat WRDIR OUTDIR --ct ZARR [--native 4] [--wraps K0:K1] [--decim 2] [--chunk 1024] [--ramp 256] [--fibre 20] [--fibre-v 0]\n"
                         "               [--fibres ZARR [--fibre-scale 4]] [--iters 20] [--cg 40] [--tol 1e-4] [--ostep 4] [--depth 8] [--crop K0:K1[,..]]\n"
                         "               [--max-edge 3] [--no-render] [-v]\n");
         return 2;
@@ -2037,7 +2128,7 @@ int cmd_flat(int argc, char **argv)
                 fhas(argc, argv, "-v") ? 1 : fhas(argc, argv, "-vv") ? 2 : 1, atof(fopt(argc, argv, "--max-edge", "3")), atof(fopt(argc, argv, "--tol", "1e-4")), atof(fopt(argc, argv, "--fibre", "20")),
                 atof(fopt(argc, argv, "--fibre-v", "0"))};
     if (fhas(argc, argv, "-vv")) o.verbose = 2;
-    const int S_l = atoi(fopt(argc, argv, "--chunk", "1024")), R_l = atoi(fopt(argc, argv, "--ramp", "128")), depth = atoi(fopt(argc, argv, "--depth", "8")), D0 = o.decim < 1 ? 1 : o.decim;
+    const int S_l = atoi(fopt(argc, argv, "--chunk", "1024")), R_l = atoi(fopt(argc, argv, "--ramp", "256")), depth = atoi(fopt(argc, argv, "--depth", "8")), D0 = o.decim < 1 ? 1 : o.decim;
     mkdir(out, 0755);
     char lp[1200];
     snprintf(lp, sizeof lp, "%s/metrics.txt", out);
