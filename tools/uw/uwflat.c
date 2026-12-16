@@ -80,7 +80,7 @@ static void parfor_g(long n, int nt, long grain, pf_fn f, void *ctx)
 static void parfor(long n, int nt, pf_fn f, void *ctx) { parfor_g(n, nt, 16384, f, ctx); }
 
 /* ---- files ---- */
-static float *tiff_read_f32(const char *path, int *w, int *h)   /* a baseline little-endian TIFF, one uncompressed float32 strip */
+static float *tiff_read_f32(const char *path, int *w, int *h)   /* a baseline little-endian TIFF, uncompressed float32, in strips */
 {
     FILE *f = fopen(path, "rb");
     if (!f) return nullptr;
@@ -90,7 +90,7 @@ static float *tiff_read_f32(const char *path, int *w, int *h)   /* a baseline li
     uint8_t *b = malloc((size_t)L);
     if (!b || fread(b, 1, (size_t)L, f) != (size_t)L) return fclose(f), free(b), nullptr;
     fclose(f);
-    uint32_t ifd, W = 0, H = 0, off = 0, bps = 0, comp = 1, nstrip = 1;
+    uint32_t ifd, W = 0, H = 0, off = 0, bps = 0, comp = 1, nstrip = 1, cnto = 0;
     if (L < 16 || b[0] != 'I' || b[1] != 'I') return free(b), nullptr;
     memcpy(&ifd, b + 4, 4);
     if ((long)ifd + 2 > L) return free(b), nullptr;
@@ -107,10 +107,26 @@ static float *tiff_read_f32(const char *path, int *w, int *h)   /* a baseline li
         else if (tag == 258) bps = val;
         else if (tag == 259) comp = val;
         else if (tag == 273) off = val, nstrip = cnt;
+        else if (tag == 279) cnto = val;
     }
-    if (!W || !H || bps != 32 || comp != 1 || nstrip != 1 || (long)off + (long)W * H * 4 > L) return free(b), nullptr;
-    float *v = malloc((size_t)W * H * 4);
-    if (v) memcpy(v, b + off, (size_t)W * H * 4);
+    if (!W || !H || bps != 32 || comp != 1) return free(b), nullptr;
+    const size_t tot = (size_t)W * H * 4;
+    float *v = malloc(tot);
+    if (!v) return free(b), nullptr;
+    if (nstrip == 1) {
+        if ((long)off + (long)tot > L) return free(b), free(v), nullptr;
+        memcpy(v, b + off, tot);
+    } else {   /* off and cnto point at the strips' offsets and byte counts (LONG each) */
+        size_t at = 0;
+        for (uint32_t k = 0; k < nstrip; k++) {
+            uint32_t so, sc;
+            if ((long)off + 4 * (long)(k + 1) > L || (long)cnto + 4 * (long)(k + 1) > L) return free(b), free(v), nullptr;
+            memcpy(&so, b + off + 4 * k, 4), memcpy(&sc, b + cnto + 4 * k, 4);
+            if ((long)so + (long)sc > L || at + sc > tot) return free(b), free(v), nullptr;
+            memcpy((uint8_t *)v + at, b + so, sc), at += sc;
+        }
+        if (at != tot) return free(b), free(v), nullptr;
+    }
     free(b);
     *w = (int)W, *h = (int)H;
     return v;
@@ -1699,11 +1715,25 @@ static int grid_point(const strip *S, double gc, double gr, double p[3], double 
 /* The volume a render samples may be another frame than the strip's (CT level-2 voxels): v = (p + 0.5) f - 0.5 - org (x, y, z).
    Mode 0 (the CT): the brightest mean of 3 along the normal. Mode 1 (ink): the max (out) and the mean (out2) of the samples. */
 static double RX_f = 1, RX_org[3];
-static int RX_mode;
+static int RX_mode, RX_off;   /* mode 2: one sample at RX_off along the normal */
 static uint8_t *RX_out2;
+static double (*RX_umb)[3];   /* uw ink --umb: lines z y x; the normal turned outward (away from the curve) */
+static int RX_numb;
+static _Atomic long RX_flip, RX_nflip;
 static int gpx(const strip *S, double gc, double gr, double p[3], double n[3])
 {
     const int r = grid_point(S, gc, gr, p, n);
+    if (RX_numb && !r) {
+        int k = 0;
+        while (k + 1 < RX_numb && RX_umb[k + 1][0] < p[2]) k++;
+        double uy = RX_umb[k][1], ux = RX_umb[k][2];
+        if (k + 1 < RX_numb && p[2] > RX_umb[k][0]) {
+            const double t = fmin(1, (p[2] - RX_umb[k][0]) / fmax(1e-9, RX_umb[k + 1][0] - RX_umb[k][0]));
+            uy += t * (RX_umb[k + 1][1] - uy), ux += t * (RX_umb[k + 1][2] - ux);
+        }
+        if (n[0] * (p[0] - ux) + n[1] * (p[1] - uy) < 0) n[0] = -n[0], n[1] = -n[1], n[2] = -n[2], RX_flip++;
+        RX_nflip++;
+    }
     for (int d = 0; d < 3; d++) p[d] = (p[d] + 0.5) * RX_f - 0.5 - RX_org[d];
     return r;
 }
@@ -1761,6 +1791,13 @@ static void k_render(void *c, long lo, long hi, int tid)
         if (gpx(J->S, J->gc[o], J->gr[o], p, n)) continue;
         double best = -1;
         const int dp = (n[0] == 0 && n[1] == 0 && n[2] == 0) ? 0 : J->depth;
+        if (RX_mode == 2) {
+            if (!dp) continue;
+            const double z = p[2] + RX_off * n[2], y = p[1] + RX_off * n[1], x = p[0] + RX_off * n[0];
+            const double s = RX_spk ? sp_lin(z, y, x) : slab_lin(J, z, y, x);
+            if (s >= 0) J->out[o] = (uint8_t)lround(fmax(1, s));   /* (0 stays "no sample") */
+            continue;
+        }
         if (RX_mode == 1) {
             double mx = -1, sm = 0;
             int ns = 0;
@@ -2232,7 +2269,14 @@ int cmd_flat(int argc, char **argv)
    --ct ZARR: the CT crop as uw flat renders it (ct.png), and ct_ink.png: the CT above the ink max.
    --plan: OUTDIR/wins.txt and keep.txt for mega infer --wins / --keep: the 32^3 blocks (level 2) within depth + 1 voxels of the
    surface in the crop along its normal, and the windows (256^3, origins 192 k - 32: each covers its 192^3 cell with 32 voxels of
-   margin) of the cells holding them. --ink DIR also reads that sparse output (DIR/ink/index.txt). */
+   margin) of the cells holding them; --stride C: cells of C (multiple of 32, origins C k - (256 - C) / 2; 128: 50% overlap).
+   --ink DIR also reads that sparse output (DIR/ink/index.txt).
+   --label DIR: a labelled segment (segitems CASE-src: mesh/{x,y,z}.tif on the 2.4 um scan, CASE_inklabels.zarr and
+   CASE_supervision_mask.zarr, channel 10) projected onto the map: each px takes the label of the nearest mesh node within 4 voxels
+   (label.png: 255 ink, 110 supervised no ink, 50 unsupervised, 0 no node); with --ink and --ct, ct_ink_label.png.
+   --umb FILE: the umbilicus (lines z y x, level 2): normals turned outward, the share turned printed.
+   --layers A:B: one ink and one CT sample at each offset A..B along the normal (layers_ink.png, layers_ct.png, stacked), with the
+   mean ink on labelled ink and no-ink px per offset. */
 static int cmp64u(const void *a, const void *b) { const int64_t x = *(const int64_t *)a, y = *(const int64_t *)b; return (x > y) - (x < y); }
 static uint8_t *read_zst(const char *path, size_t *n)
 {
@@ -2316,8 +2360,106 @@ int cmd_ink(int argc, char **argv)
         printf("uw ink: the surface in the crop (%ld px) spans level-2 voxels z %.0f..%.0f y %.0f..%.0f x %.0f..%.0f\n", n, lo[2], hi[2], lo[1], hi[1], lo[0], hi[0]);
         return 0;
     }
+    const char *umbp = fopt(argc, argv, "--umb", nullptr);
+    if (umbp) {
+        FILE *uf = fopen(umbp, "r");
+        if (!uf) return fprintf(stderr, "uw ink: cannot read %s\n", umbp), 1;
+        RX_umb = malloc(sizeof *RX_umb * 65536);
+        while (RX_numb < 65536 && fscanf(uf, "%lf %lf %lf", &RX_umb[RX_numb][0], &RX_umb[RX_numb][1], &RX_umb[RX_numb][2]) == 3) RX_numb++;
+        fclose(uf);
+        printf("uw ink: umbilicus %s: %d points; normals turned outward\n", umbp, RX_numb);
+    }
+    const char *labd = fopt(argc, argv, "--label", nullptr);
+    uint8_t *labimg = nullptr;
+    if (labd) {   /* a labelled segment (segitems' CASE-src: mesh/{x,y,z}.tif on the 2.4 um scan's level 0, CASE_inklabels.zarr) */
+        int MW, MH, w2, h2, w3, h3;
+        char q[1400];
+        snprintf(q, sizeof q, "%s/mesh/x.tif", labd);
+        float *MX = tiff_read_f32(q, &MW, &MH);
+        snprintf(q, sizeof q, "%s/mesh/y.tif", labd);
+        float *MY = tiff_read_f32(q, &w2, &h2);
+        snprintf(q, sizeof q, "%s/mesh/z.tif", labd);
+        float *MZ = tiff_read_f32(q, &w3, &h3);
+        if (!MX || !MY || !MZ || w2 != MW || w3 != MW || h2 != MH || h3 != MH) return fprintf(stderr, "uw ink: %s/mesh: cannot read\n", labd), 1;
+        DIR *dd = opendir(labd);
+        char ln[1400] = "", sm[1400] = "";
+        for (struct dirent *de; dd && (de = readdir(dd));) {
+            const size_t L = strlen(de->d_name);
+            if (L > 15 && !strcmp(de->d_name + L - 15, "_inklabels.zarr")) snprintf(ln, sizeof ln, "%s/%s/0", labd, de->d_name);
+            if (L > 23 && !strcmp(de->d_name + L - 23, "_supervision_mask.zarr")) snprintf(sm, sizeof sm, "%s/%s/0", labd, de->d_name);
+        }
+        if (dd) closedir(dd);
+        nt_arr *la = *ln ? nt_arr_open(ln) : nullptr, *sa = *sm ? nt_arr_open(sm) : nullptr;
+        if (!la) return fprintf(stderr, "uw ink: %s: no _inklabels.zarr\n", labd), 1;
+        int64_t ls[3];
+        nt_arr_shape(la, ls);
+        uint8_t *L10 = malloc((size_t)(ls[1] * ls[2])), *S10 = sa ? malloc((size_t)(ls[1] * ls[2])) : nullptr;
+        const int64_t cr[6] = {10, 0, 0, 1, ls[1], ls[2]};   /* channel 10: the surface */
+        if (nt_arr_read(la, cr, NT_D_U8, L10) || (sa && nt_arr_read(sa, cr, NT_D_U8, S10))) return fprintf(stderr, "uw ink: label read failed\n"), 1;
+        nt_arr_close(la);
+        if (sa) nt_arr_close(sa);
+        /* the mesh's nodes in level-2 voxels, hashed in cells of 8 */
+        const double CS = 8;
+        double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
+        const size_t NM = (size_t)MW * (size_t)MH;
+        for (size_t i = 0; i < NM; i++) {
+            if (!(MZ[i] > 0) || !isfinite(MX[i])) { MZ[i] = NAN; continue; }
+            MX[i] = (float)((MX[i] + 0.5) / 4 - 0.5), MY[i] = (float)((MY[i] + 0.5) / 4 - 0.5), MZ[i] = (float)((MZ[i] + 0.5) / 4 - 0.5);
+            const double v3[3] = {MX[i], MY[i], MZ[i]};
+            for (int d = 0; d < 3; d++) lo[d] = fmin(lo[d], v3[d]), hi[d] = fmax(hi[d], v3[d]);
+        }
+        const int64_t gx = (int64_t)((hi[0] - lo[0]) / CS) + 1, gy = (int64_t)((hi[1] - lo[1]) / CS) + 1, gz = (int64_t)((hi[2] - lo[2]) / CS) + 1, G = gx * gy * gz;
+        int64_t *hs = calloc((size_t)G + 1, 8);
+        for (size_t i = 0; i < NM; i++)
+            if (isfinite(MZ[i])) hs[1 + ((int64_t)((MZ[i] - lo[2]) / CS) * gy + (int64_t)((MY[i] - lo[1]) / CS)) * gx + (int64_t)((MX[i] - lo[0]) / CS)]++;
+        for (int64_t c = 0; c < G; c++) hs[c + 1] += hs[c];
+        uint32_t *hn = malloc(sizeof *hn * (size_t)(hs[G] + 1));
+        int64_t *fp = malloc(8 * (size_t)G);
+        memcpy(fp, hs, 8 * (size_t)G);
+        for (size_t i = 0; i < NM; i++)
+            if (isfinite(MZ[i])) hn[fp[((int64_t)((MZ[i] - lo[2]) / CS) * gy + (int64_t)((MY[i] - lo[1]) / CS)) * gx + (int64_t)((MX[i] - lo[0]) / CS)]++] = (uint32_t)i;
+        free(fp);
+        printf("uw ink: label %s: mesh %d x %d (%lld nodes), level-2 box z %.0f..%.0f y %.0f..%.0f x %.0f..%.0f\n", labd, MW, MH, (long long)hs[G], lo[2], hi[2], lo[1], hi[1], lo[0], hi[0]);
+        /* each crop px: the nearest node within 4 voxels; its label pixel (5 r, 5 c) */
+        labimg = calloc(N, 1);
+        long nm = 0, x0m = 1L << 40, x1m = -1, y0m = 1L << 40, y1m = -1;
+        double dsum = 0;
+        for (size_t i = 0; i < N; i++) {
+            double pp[3], nn[3];
+            if (!isfinite(gc[i]) || grid_point(&S, gc[i], gr[i], pp, nn)) continue;
+            const int64_t cx = (int64_t)floor((pp[0] - lo[0]) / CS), cy = (int64_t)floor((pp[1] - lo[1]) / CS), cz = (int64_t)floor((pp[2] - lo[2]) / CS);
+            double best = 16;
+            int64_t bi = -1;
+            for (int64_t dz = -1; dz <= 1; dz++)
+                for (int64_t dy = -1; dy <= 1; dy++)
+                    for (int64_t dx = -1; dx <= 1; dx++) {
+                        const int64_t X = cx + dx, Y = cy + dy, Z = cz + dz;
+                        if (X < 0 || Y < 0 || Z < 0 || X >= gx || Y >= gy || Z >= gz) continue;
+                        const int64_t c = (Z * gy + Y) * gx + X;
+                        for (int64_t k = hs[c]; k < hs[c + 1]; k++) {
+                            const uint32_t j = hn[k];
+                            const double d2 = (MX[j] - pp[0]) * (MX[j] - pp[0]) + (MY[j] - pp[1]) * (MY[j] - pp[1]) + (MZ[j] - pp[2]) * (MZ[j] - pp[2]);
+                            if (d2 < best) best = d2, bi = j;
+                        }
+                    }
+            if (bi < 0) continue;
+            const int64_t r = bi / MW, c = bi % MW, lr = 5 * r, lc = 5 * c;
+            if (lr >= ls[1] || lc >= ls[2]) continue;
+            const uint8_t lv = L10[lr * ls[2] + lc], sv = S10 ? S10[lr * ls[2] + lc] : 255;
+            labimg[i] = lv ? 255 : sv ? 110 : 50;   /* ink / supervised no ink / matched, unsupervised */
+            nm++, dsum += sqrt(best);
+            const long x = (long)(i % (size_t)W), y = (long)(i / (size_t)W);
+            x0m = x < x0m ? x : x0m, x1m = x > x1m ? x : x1m, y0m = y < y0m ? y : y0m, y1m = y > y1m ? y : y1m;
+        }
+        printf("uw ink: label: %ld crop px within 4 voxels of the segment (mean distance %.2f), crop px x %ld..%ld y %ld..%ld (map x %ld..%ld)\n", nm,
+               nm ? dsum / nm : 0.0, x0m, x1m, y0m, y1m, x0m + x0, x1m + x0);
+        snprintf(p, sizeof p, "%s/label.png", out), png_write(p, labimg, W, H, W);
+        free(MX), free(MY), free(MZ), free(hs), free(hn), free(L10), free(S10);
+        if (!inkd) return 0;
+    }
     if (fhas(argc, argv, "--plan")) {
-        const int depth = atoi(fopt(argc, argv, "--depth", "2")), B = 32, C = 192;
+        const int depth = atoi(fopt(argc, argv, "--depth", "2")), B = 32, C = atoi(fopt(argc, argv, "--stride", "192"));   /* 128: 50% overlap */
+        if (C < 32 || C > 224 || C % B) return fprintf(stderr, "uw ink: --stride must be a multiple of 32 in 32..224\n"), 1;
         size_t cap = 1 << 20, nb = 0;
         int64_t *bk = malloc(cap * 8);
         for (size_t i = 0; i < N; i++) {
@@ -2351,7 +2493,7 @@ int cmd_ink(int argc, char **argv)
         snprintf(p, sizeof p, "%s/wins.txt", out);
         f = fopen(p, "w");
         for (size_t i = 0; f && i < u; i++)
-            fprintf(f, "%lld %lld %lld\n", (long long)((ck[i] >> 40) * C - 32), (long long)(((ck[i] >> 20) & 0xfffff) * C - 32), (long long)((ck[i] & 0xfffff) * C - 32));
+            fprintf(f, "%lld %lld %lld\n", (long long)((ck[i] >> 40) * C - (256 - C) / 2), (long long)(((ck[i] >> 20) & 0xfffff) * C - (256 - C) / 2), (long long)((ck[i] & 0xfffff) * C - (256 - C) / 2));
         if (f) fclose(f);
         printf("uw ink: plan: %zu blocks of 32^3 to keep (%.1f GB of sums in mega), %zu windows of 256^3 -> %s/wins.txt, keep.txt\n", m, (double)m * 32768 * 8 / 1e9, u, out);
         free(bk), free(ck);
@@ -2391,6 +2533,41 @@ int cmd_ink(int argc, char **argv)
             long hit = 0;
             for (size_t i = 0; i < N; i++) hit += mx[i] > 0;
             printf("uw ink: sparse ink, %lld chunks of 128^3; %ld of %ld surface px have a prediction\n", (long long)RX_spn, hit, n);
+            if (RX_numb) printf("uw ink: normal sign: %ld of %ld (%.2f%%) pointed inward and were turned\n", (long)RX_flip, (long)RX_nflip, 100.0 * (double)RX_flip / fmax(1, (double)RX_nflip));
+            int la0 = 0, la1 = -1;
+            if (sscanf(fopt(argc, argv, "--layers", ""), "%d:%d", &la0, &la1) == 2 && la1 >= la0) {   /* one sample at each offset: ink, then CT */
+                const int NL = la1 - la0 + 1, md = abs(la0) > abs(la1) ? abs(la0) : abs(la1);
+                uint8_t *li = calloc(N * (size_t)NL, 1), *lc = calloc(N * (size_t)NL, 1);
+                zarr *ct = ctp ? zarr_open(ctp) : nullptr;
+                printf("uw ink: layers (offset along the normal%s): mean ink, and on the label: ink px / no-ink px; mean CT\n", RX_numb ? ", + outward" : "");
+                for (int L = 0; L < NL; L++) {
+                    RX_mode = 2, RX_off = la0 + L;
+                    rendjob JL = {&S, gc, gr, idx, 0, n, md, nullptr, 0, 0, 0, 0, 0, 0, li + (size_t)L * N};
+                    parfor_g(n, NTH, 1024, k_render, &JL);
+                    RX_mode = 2;
+                    const int64_t keep_spn = RX_spn;
+                    RX_spn = 0;   /* (the CT through the slab path) */
+                    int64_t *keep_spk = RX_spk;
+                    RX_spk = nullptr;
+                    if (ct && render(&S, ct, gc, gr, W, H, md, lc + (size_t)L * N)) return 1;
+                    RX_spk = keep_spk, RX_spn = keep_spn, RX_mode = 0;
+                    double a[3] = {0}, c[3] = {0}, cs = 0, cn = 0;
+                    for (size_t i = 0; i < N; i++) {
+                        const uint8_t v = li[(size_t)L * N + i], w = lc[(size_t)L * N + i];
+                        if (w) cs += w, cn++;
+                        if (!v) continue;
+                        a[0] += v, c[0]++;
+                        if (labimg && labimg[i] == 255) a[1] += v, c[1]++;
+                        if (labimg && labimg[i] == 110) a[2] += v, c[2]++;
+                    }
+                    printf("uw ink: layer %+3d: ink %6.1f   label ink %6.1f / no ink %6.1f (diff %+6.1f)   CT %6.1f\n", RX_off, a[0] / fmax(1, c[0]), a[1] / fmax(1, c[1]),
+                           a[2] / fmax(1, c[2]), a[1] / fmax(1, c[1]) - a[2] / fmax(1, c[2]), cs / fmax(1, cn));
+                }
+                if (ct) zarr_close(ct);
+                snprintf(p, sizeof p, "%s/layers_ink.png", out), png_write(p, li, W, H * NL, W);
+                if (ct) snprintf(p, sizeof p, "%s/layers_ct.png", out), png_write(p, lc, W, H * NL, W);
+                free(li), free(lc);
+            }
             snprintf(p, sizeof p, "%s/ink_max.png", out), png_write(p, mx, W, H, W);
             snprintf(p, sizeof p, "%s/ink_mean.png", out), png_write(p, mean, W, H, W);
             if (ctp) {
@@ -2403,6 +2580,12 @@ int cmd_ink(int argc, char **argv)
                 uint8_t *st = malloc(N * 2);
                 memcpy(st, ci, N), memcpy(st + N, mx, N);
                 snprintf(p, sizeof p, "%s/ct_ink.png", out), png_write(p, st, W, 2 * H, W);
+                if (labimg) {   /* CT, ink, label */
+                    uint8_t *s3 = malloc(N * 3);
+                    memcpy(s3, ci, N), memcpy(s3 + N, mx, N), memcpy(s3 + 2 * N, labimg, N);
+                    snprintf(p, sizeof p, "%s/ct_ink_label.png", out), png_write(p, s3, W, 3 * H, W);
+                    free(s3);
+                }
                 free(st), free(ci);
             }
             for (int64_t i = 0; i < RX_spn; i++) free(RX_spv[i]);
