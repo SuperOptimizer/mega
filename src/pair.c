@@ -17,6 +17,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <zstd.h>
@@ -160,6 +161,7 @@ static void mbox(const xform *t, const double o[3], double s, int64_t pad, int64
 int wfile(const char *dir, const char *name, const void *b, size_t n)
 {
     char p[1024];
+    mkdir(dir, 0777);   /* (the directory made if missing: mega infer OUTDIR without a mkdir first; one level) */
     snprintf(p, sizeof p, "%s/%s", dir, name);
     const size_t L = strlen(name);
     void *z = nullptr;
