@@ -74,6 +74,7 @@ A source whose provenance can't be shown to meet these is excluded until it can 
 | WSM v2 (scrollprize/winding_surface_model_v2) | **allowed** (ruled by the user, 2026-12-15) | see below |
 | scrollprize/PHerc.1667-iteration-1..5 (2.5D ink, MIT) | **allowed** (as teacher) | trained on PHerc1667 segment l_2 only (model cards and config.json `train_segment: l_2`); PHerc1667 is not a Grand-Prize volume, so it has no reserved region; encoder initialised from Kinetics-700 video weights |
 | scrollprize/PHerc.1667-iteration-0 | pending | cross-segment baseline on 500p2a + 658 + 20250910185200 + 20250919125754* (the last is PHerc0009B, non-GP); the cards don't name the scrolls of 658 and 20250910185200: not used until they're known |
+| scrollprize/ink_canonical_2um (ResNet-152 3D, VC's production ink model) | pending | the card (and config.json: enc, size, pred_shape, with_norm, total_steps only) names no training segments; VC runs it over every scroll's segments (the S3 `new_canon_autoresearch_recipe` predictions), so it may have seen Grand-Prize data; not a named exception; not used, nor its published predictions, until VC states its training set |
 
 ### qual's AutomatedFiberVolumes
 

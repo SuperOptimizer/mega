@@ -60,3 +60,4 @@ model:atlas-mini-h	excluded	trained on unfiltered ATLAS-15k
 model:afv-fiber-9um	excluded	trained on 12 GP scrolls, z unrestricted (not used: user, 2026-12-15)
 model:pherc1667-it1-5	allowed	scrollprize/PHerc.1667-iteration-1..5 (MIT): trained on PHerc1667 segment l_2 only (non-GP); encoder init Kinetics-700 video
 model:pherc1667-it0	pending	scrollprize/PHerc.1667-iteration-0: segments 500p2a, 658, 20250910185200, 20250919125754* (0009B); the scrolls of 658 and 20250910185200 are not stated
+model:ink-canonical-2um	pending	scrollprize/ink_canonical_2um (VC's production ResNet-152 3D, recipe new_canon_autoresearch_recipe): the card names no training data; not used until VC states it
