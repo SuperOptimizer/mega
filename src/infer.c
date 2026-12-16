@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zstd.h>
@@ -20,9 +21,12 @@
 /* one step of the net on x [1][1][T][T][T] (host floats): the ink logits into out; the checkpoint loaded on the first */
 /* (async: x is read in place (nt_input_ref: unchanged until the step's end) and the step only launched, nt_step_end_async: its
    logits land in out at the next step's end or nt_sync(), while the host traces the next window - teacher_core's pipeline) */
+static double TS_TRACE, TS_END;   /* teacher_step's wall: tracing the graph (begin .. nt_out), and nt_step_end(_async) (the GPU wait) */
 static void teacher_step(const char *ckpt, const float *x, int64_t T, float *out, int async)
 {
     static int loaded;
+    const double t0 = now();
+    const int warm = loaded;   /* (the first step loads and compiles: not counted) */
     nt_step_begin();
     nt in = async ? nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, x) : nt_input(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, x);
     nt h[RESENC_MAXH];
@@ -48,8 +52,10 @@ static void teacher_step(const char *ckpt, const float *x, int64_t T, float *out
         loaded = 1;
     }
     nt_out(h[0], out);
+    const double t1 = now();
     if (async) nt_step_end_async();
     else nt_step_end();
+    if (warm) TS_TRACE += t1 - t0, TS_END += now() - t1;
 }
 void teacher_run(const char *ckpt, const float *x, int64_t T, float *out) { teacher_step(ckpt, x, T, out, 0); }
 
@@ -93,7 +99,7 @@ int qmatch_lut(nt_arr *a, const int64_t o[3], const int64_t n[3], const char *re
 
 /* ---- the windows' reads, on RT threads ahead of the GPU: window w by thread w % RT into buffer w % RB (a7da, job 648: with the
    steps pipelined, one reader's read + normalisation was ~50 ms a window the GPU waited for) ---- */
-enum { RB = 4, RT = 2 };
+enum { RB = 4, RT = 2 };   /* (RT at most: MEGA_INFER_READERS, default 2) */
 typedef struct {
     int64_t w;      /* the window (in z, y, x order) this buffer holds; -1 none */
     int skip, err;  /* outside the scan's mask; the read failed */
@@ -132,11 +138,15 @@ static void read_window(reader *r, int64_t w, wbuf *b)
     if (INFER_LUT) for (int64_t i = 0; i < T3; i++) b->u[i] = INFER_LUT[b->u[i]];
     net_norm(b->u, T3, b->x);
 }
-typedef struct { reader *r; int t; } rjob;
+typedef struct { reader *r; int t, n; } rjob;
 static void *reader_main(void *p)
 {
     reader *r = ((rjob *)p)->r;
-    for (int64_t w = ((rjob *)p)->t; w < r->nw; w += RT) {
+    const int nr = ((rjob *)p)->n;
+    /* reads (and nt_arr_read's decode threads, which inherit it) below the main thread: they run ahead in its idle time instead of
+       slowing the step's tracing (a7da, job 664: two readers at the main thread's priority, 0.293 -> 0.351 s a window on a small box) */
+    setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
+    for (int64_t w = ((rjob *)p)->t; w < r->nw; w += nr) {
         const int s = (int)(w % RB);
         pthread_mutex_lock(&r->mu);
         while (r->full[s] && !r->quit) pthread_cond_wait(&r->cv, &r->mu);
@@ -324,18 +334,20 @@ static int64_t teacher_core(const char *ckpt, nt_arr *a, const int64_t o[3], con
     pthread_t rt[RT];
     rjob rj[RT];
     int nrt = 0;
-    for (int t = 0; t < RT && !serial; t++) {
-        rj[t] = (rjob){&r, t};
+    const char *re = getenv("MEGA_INFER_READERS");
+    const int nwant = re && atoi(re) >= 1 && atoi(re) <= RT ? atoi(re) : RT;
+    for (int t = 0; t < nwant && !serial; t++) {
+        rj[t] = (rjob){&r, t, nwant};
         if (pthread_create(&rt[t], nullptr, reader_main, &rj[t])) break;
         nrt++;
     }
-    if (nrt && nrt < RT) {   /* (a reader thread short: its windows would never come; stop the others and read in line) */
+    if (nrt && nrt < nwant) {   /* (a reader thread short: its windows would never come; stop the others and read in line) */
         pthread_mutex_lock(&r.mu), r.quit = 1, pthread_cond_broadcast(&r.cv), pthread_mutex_unlock(&r.mu);
         for (int t = 0; t < nrt; t++) pthread_join(rt[t], nullptr);
         nrt = 0, r.quit = 0;
         for (int s = 0; s < RB; s++) r.full[s] = 0;
     }
-    const int threaded = nrt == RT;
+    const int threaded = nrt == nwant;
     int64_t nw = 0, skipped = 0, bad = 0;
     ablend ab;
     pthread_t bt;
@@ -352,6 +364,12 @@ static int64_t teacher_core(const char *ckpt, nt_arr *a, const int64_t o[3], con
     for (int64_t w = 0; w < NW && !bad; w++) {
         const int s = (int)(w % RB);
         wbuf *b = &r.b[s];
+        if (pend.on && pend.s == s) {   /* (masked windows ran the buffers round to the one the step in flight reads: deliver it first) */
+            const double t0 = now();
+            nt_sync();
+            tg += now() - t0;
+            GIVE_BACK(pend.s); BLEND(pend.k, pend.z, pend.y, pend.x); pend.on = 0;
+        }
         if (threaded) {
             pthread_mutex_lock(&r.mu);
             while (!r.full[s]) pthread_cond_wait(&r.cv, &r.mu);
@@ -365,12 +383,8 @@ static int64_t teacher_core(const char *ckpt, nt_arr *a, const int64_t o[3], con
         if (b->err || b->skip) {
             if (b->err) bad = 1;
             else skipped++;
-            if (pend.on) {   /* (no step to deliver the one in flight: wait for it) */
-                nt_sync();
-                t2 = now(), tg += t2 - t1;
-                GIVE_BACK(pend.s); BLEND(pend.k, pend.z, pend.y, pend.x); pend.on = 0;
-            }
-            GIVE_BACK(s);
+            GIVE_BACK(s);   /* (the step in flight, if any, stays in flight: the next window's step end delivers it; its buffer is held,
+                               the others turn over. Syncing here drained the pipeline at every masked window: PHerc0139 w016 skips 99 of 150) */
         } else {
             const int k = (int)(nw % 3);
             teacher_step(ckpt, b->x, T, yb[k], async);   /* (async: returns once launched; the step before has landed) */
@@ -396,7 +410,7 @@ static int64_t teacher_core(const char *ckpt, nt_arr *a, const int64_t o[3], con
         r.quit = 1;
         pthread_cond_broadcast(&r.cv);
         pthread_mutex_unlock(&r.mu);
-        for (int t = 0; t < RT; t++) pthread_join(rt[t], nullptr);
+        for (int t = 0; t < nrt; t++) pthread_join(rt[t], nullptr);
     }
     pthread_mutex_destroy(&r.mu), pthread_cond_destroy(&r.cv);
     for (int s = 0; s < RB; s++) free(r.b[s].u), nt_host_free(r.b[s].x);
@@ -408,6 +422,8 @@ static int64_t teacher_core(const char *ckpt, nt_arr *a, const int64_t o[3], con
     if (skipped) fprintf(stderr, "mega: teacher: %lld of %lld windows outside the mask, skipped\n", (long long)skipped, (long long)(nw + skipped));
     fprintf(stderr, "mega: teacher wall: first window %.1f s (load + compile), net %.1f s (%.3f s a window), read wait %.1f s, blend wait %.1f s\n", tfirst, tg,
             nw > 1 ? tg / (double)(nw - 1) : 0.0, tw, tb);
+    fprintf(stderr, "mega: teacher net: trace %.3f s a window, step end (the device) %.3f s a window\n", nw > 1 ? TS_TRACE / (double)(nw - 1) : 0.0,
+            nw > 1 ? TS_END / (double)(nw - 1) : 0.0);
     free(g), nt_host_free(yb[0]), nt_host_free(yb[1]), nt_host_free(yb[2]), free(wsum);
     return nw;
 }
