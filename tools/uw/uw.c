@@ -355,11 +355,12 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "wrapdist")) return cmd_wrapdist(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "flat")) return cmd_flat(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "ink")) return cmd_ink(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "layers")) return cmd_ink(argc, argv);   /* uwflat.c: ink_layers */
     if (argc >= 2 && !strcmp(argv[1], "judge")) return cmd_judge(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "trace")) return cmd_trace(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "tdown")) return cmd_tdown(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "box")) return cmd_box(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "score")) return cmd_score(argc, argv);
-    fprintf(stderr, "usage: uw box|score|sync|wraps|wrapdist|flat|ink|judge|trace|tdown ... (see uw.c, uwsync.c, uwwraps.c, uwdist.c, uwflat.c, uwjudge.c, uwtrace.c, uwtdown.c)\n");
+    fprintf(stderr, "usage: uw box|score|sync|wraps|wrapdist|flat|ink|layers|judge|trace|tdown ... (see uw.c, uwsync.c, uwwraps.c, uwdist.c, uwflat.c, uwjudge.c, uwtrace.c, uwtdown.c)\n");
     return 2;
 }
