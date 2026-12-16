@@ -18,8 +18,16 @@ run() {   # run ITEMDIR
     [ -s "$1/pred-$N/ink.u8.zst" ] && return 0
     mkdir -p "$1/pred-$N"
     t0=$(date +%s.%N)
-    # shellcheck disable=SC2086
-    $G systemd-run --user --scope -q -p MemoryMax=60G build/mega infer "$C" "$1/vol9.zarr" "$1/pred-$N" ${INFER_ARGS:-} 2>&1 | grep -E "^mega|^gpurun: gpu"
+    for try in 1 2 3; do   # (gpurun's health preflight refuses a GPU while a process holding it sits in D state, e.g. desk disk contention:
+                           # up to 3 tries, 2 min apart, each refusal logged)
+        # shellcheck disable=SC2086
+        o=$($G systemd-run --user --scope -q -p MemoryMax=60G build/mega infer "$C" "$1/vol9.zarr" "$1/pred-$N" ${INFER_ARGS:-} 2>&1)
+        printf "%s\n" "$o" | grep -E "^mega|^gpurun: gpu"
+        [ -s "$1/pred-$N/ink.u8.zst" ] && break
+        printf "%s\n" "$o" | grep -q "refused by the health preflight" || break
+        echo "val: $1: refused by gpurun's health preflight (try $try of 3)$([ $try -lt 3 ] && echo ", again in 2 min")"
+        [ $try -lt 3 ] && sleep 120
+    done
     echo "val wall: $1: infer process (gpurun wait included) $(echo "$(date +%s.%N) - $t0" | bc) s"
 }
 for it in $ITEMS; do
