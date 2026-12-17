@@ -18,6 +18,11 @@ CASE, OUT = sys.argv[1], sys.argv[2]
 a = sys.argv
 E = int(a[a.index("--box") + 1]) if "--box" in a else 320
 KMAX = int(a[a.index("--max-boxes") + 1]) if "--max-boxes" in a else 6
+# --from OLD --offset auto|S: rebuild the targets of OLD's boxes (their vol9.zarr reused, no fetch) with the splat centred S voxels
+# along the normal (-1.5..+1.5 about S). auto: S = the peak of the case's CT ink contrast k(o) = (mean on ink - mean on no ink) / sd on
+# no ink over o in -3..+6 (the labels' surface sits off the ink on 0139 / Paris 4: mega 2026-12-17), 0 if that peak is under 0.05
+FROM = a[a.index("--from") + 1] if "--from" in a else None
+OFFS = a[a.index("--offset") + 1] if "--offset" in a else "0"
 if CASE == "pherc0814-46527": sys.exit("segitems: pherc0814-46527 is mega's ink9 validation item: refused")
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 S3 = "https://vesuvius-challenge-open-data.s3.amazonaws.com"
@@ -139,6 +144,47 @@ def otsu(v):
     return int(np.nanargmax(s))
 comp = Blosc(cname="zstd", clevel=5, shuffle=Blosc.BITSHUFFLE)
 if DEG: sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import degrade; model = json.load(open(ROOT + "/data/degmodel-v1.json"))
+if FROM:
+    from scipy.ndimage import map_coordinates as mc
+    got = []
+    for k, (lo, hi, inb) in enumerate(boxes):
+        fj = f"{FROM}-b{k}/prep.json"
+        if not os.path.exists(fj): continue
+        assert json.load(open(fj))["box_level0"] == [lo.tolist(), hi.tolist()], f"{fj}: another box"
+        v = zarr.open(f"{FROM}-b{k}/vol9.zarr", mode="r")[:]
+        pos = (zyx[inb] - lo - (sc - 1) / 2) / sc if DEG else zyx[inb] - lo
+        got.append((k, lo, hi, inb, v, pos, nzyx[inb], I[inb]))
+    os_ = list(range(-6, 7)); acc = {o: [[], []] for o in os_}
+    for k, lo, hi, inb, v, pos, nr, ik in got:
+        vf = v.astype(np.float32)
+        for o in os_:
+            c = mc(vf, (pos + o * nr).T, order=1, mode="nearest"); acc[o][0].append(c[ik]); acc[o][1].append(c[~ik])
+    kk = {}
+    for o in os_:
+        ci, cn = np.concatenate(acc[o][0]), np.concatenate(acc[o][1])
+        kk[o] = float((ci.mean() - cn.mean()) / (cn.std() + 1e-6)) if len(ci) and len(cn) else float("nan")
+    cand = {o: kk[o] for o in os_ if -3 <= o <= 6 and np.isfinite(kk[o])}
+    S = float(OFFS) if OFFS != "auto" else (max(cand, key=cand.get) if cand and max(cand.values()) >= 0.05 else 0)
+    print(f"{CASE}: k(o) " + " ".join(f"{o:+d}:{kk[o]:+.3f}" for o in os_) + f"; splat centre {S:+g}", flush=True)
+    for k, lo, hi, inb, v, pos, nr, ik in got:
+        od = f"{OUT}-b{k}"; os.makedirs(od, exist_ok=True)
+        sh = np.array(v.shape)
+        sm = gaussian_filter(v.astype(np.float32), 1.0); nzv = v[v > 0]
+        pap = sm > otsu(nzv) if nzv.size > 1000 else np.ones(v.shape, bool)
+        sheet = pap | (distance_transform_edt(~pap) <= 1)
+        t = np.zeros(v.shape, np.uint8)
+        for inkv in (False, True):
+            q = pos[ik == inkv]; n_ = nr[ik == inkv]
+            for o in np.arange(S - 1.5, S + 1.51, 0.5):
+                g = np.rint(q + o * n_).astype(int); g = g[np.all((g >= 0) & (g < sh), 1)]
+                g = g[sheet[g[:, 0], g[:, 1], g[:, 2]]]
+                t[g[:, 0], g[:, 1], g[:, 2]] = 255 if inkv else 1
+        zo = zarr.open(f"{od}/irtarget.zarr", mode="w", shape=tuple(int(x) for x in sh), chunks=(128, 128, 128), dtype="u1", compressor=comp, zarr_format=2); zo[:] = t
+        pj = json.load(open(f"{FROM}-b{k}/prep.json")); pj.update({"vol9_from": f"{FROM}-b{k}/vol9.zarr", "splat_centre": S, "k_of_o": kk,
+                                                                   "target_ink_vox": int((t == 255).sum()), "target_noink_vox": int((t == 1).sum())})
+        json.dump(pj, open(od + "/prep.json", "w"), indent=1)
+        print(f"{os.path.basename(od)}	{FROM}-b{k}/vol9.zarr	{od}/irtarget.zarr	-	1	irt	scroll:{SCROLL},labels:vc-ink-human,reserved-checked", flush=True)
+    sys.exit(0)
 for k, (lo, hi, inb) in enumerate(boxes):
     od = f"{OUT}-b{k}"; os.makedirs(od, exist_ok=True)
     if os.path.exists(od + "/irtarget.zarr/.zarray"): print(f"{os.path.basename(od)}\t{od}/vol9.zarr\t{od}/irtarget.zarr\t-\t1\tirt\tscroll:{SCROLL},labels:vc-ink-human,reserved-checked"); continue

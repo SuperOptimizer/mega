@@ -113,6 +113,33 @@ for ln in open(A.items):
     hosts.append({"name": f[0], "vol": f[1], "tgt": f[2], "toks": toks, "scroll": sc[0]})
 print(f"# {len(hosts)} candidate hosts", file=sys.stderr)
 
+# --- outward (recto) side: a host box's level-0 place against its scan's centre axis (z vertical through the scan's y, x middle) ---
+SSL = {}
+for ln in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../data/sslsources.tsv")):
+    f_ = ln.rstrip("\n").split("\t")
+    if not ln.startswith("#") and len(f_) > 6: SSL[(f_[1], f_[2])] = f_[6]
+_shape = {}
+def scan_mid(scroll, scan):
+    if (scroll, scan) not in _shape:
+        u = SSL.get((scroll, scan)); _shape[(scroll, scan)] = None
+        if u:
+            try:
+                import urllib.request
+                sh_ = json.loads(urllib.request.urlopen(u + "/0/.zarray", timeout=30).read())["shape"]; _shape[(scroll, scan)] = (sh_[1] / 2, sh_[2] / 2)
+            except Exception: pass
+    return _shape[(scroll, scan)]
+def host_geom(h):   # (lo level-0 zyx, scale level-0 per 9.362 um voxel, axis y x) or None
+    d = os.path.dirname(h["vol"])
+    try:
+        if os.path.exists(d + "/prep.json"):
+            j = json.load(open(d + "/prep.json")); lo = np.array(j["box_level0"][0], float)
+            um = j.get("degraded_from_um"); sc = 9.362 / um if um else 1.0
+            mid = scan_mid(j["scroll"], j.get("fixed") or j.get("scan"))
+            return (lo, sc, mid) if mid else None
+        bt = os.path.join(os.path.dirname(d), "boxes.txt"); kk_ = int(os.path.basename(d)[1:])
+        f_ = open(bt).read().split("\n")[kk_].split(); mid = scan_mid(f_[0], f_[1])
+        return (np.array(f_[2:5], float), 9.362 / 2.4, mid) if mid else None
+    except Exception: return None
 os.makedirs(A.out, exist_ok=True)
 n = 0; tries = 0
 while n < A.n and tries < A.n * 6:
@@ -122,7 +149,7 @@ while n < A.n and tries < A.n * 6:
     if not cand: continue
     s = cand[rng.integers(len(cand))]
     v, t = rd(h["vol"]), rd(h["tgt"])
-    sh = sheet_of(v); no = sh & (t == 1)
+    sh = sheet_of(v); no = sh & (t == 1); hg = host_geom(h)
     m = np.zeros(v.shape, bool); m[36:-36, 36:-36, 36:-36] = True
     cz = np.argwhere(no & m)
     if len(cz) < 5000: continue
@@ -141,13 +168,21 @@ while n < A.n and tries < A.n * 6:
         F = gaussian_filter(crop.astype(np.float32), 1.2)
         ui, wi = np.clip(np.floor(u + 32).astype(int), 0, 63), np.clip(np.floor(w2 + 32).astype(int), 0, 63)
         inplane = (np.abs(u) < 32) & (np.abs(w2) < 32)
-        a = F[ui, wi] * np.exp(-(d ** 2) / 8.0) * (np.abs(d) <= 3) * inplane * no[sl]
+        # the ink at the sheet's face, not its centre (mega 2026-12-17: Paris 4 / 0139 ink sits 2-4 voxels out from the sheet's middle,
+        # on one face): the face on a random side of the local sheet, where its occupancy along the normal falls under a half
+        if hg:   # (the outer, recto face 85% of the time: ink on the inner face mostly does not occur)
+            lo_, sc_, mid_ = hg; P_ = lo_ + c * sc_ + (sc_ - 1) / 2; out_ = nrm[1] * (P_[1] - mid_[0]) + nrm[2] * (P_[2] - mid_[1])
+            outer = 1.0 if out_ >= 0 else -1.0; side = outer if rng.random() < 0.85 else -outer
+        else: outer, side = 0.0, (1.0 if rng.random() < 0.5 else -1.0)
+        dd = d * side; prof = [(sh[sl][(np.abs(dd - x) < 0.5) & inplane & (np.abs(u) < 12) & (np.abs(w2) < 12)]).mean() for x in range(0, 9)]
+        face = next((x for x in range(1, 9) if prof[x] < 0.5), 3)
+        a = F[ui, wi] * np.exp(-((dd - (face - 0.5)) ** 2) / 2.0) * (np.abs(dd - (face - 0.5)) <= 1.5) * inplane * no[sl]
         loc = no[sl] & (np.abs(d) <= 6)
         sd_h = float(vf[sl][loc].std()) if loc.sum() > 100 else float(vf[no].std())
         e = gaussian_filter(rng.normal(size=a.shape).astype(np.float32), 1.0); e /= e.std() + 1e-6
         delta[sl] = np.where(a > a_all[sl], sd_h * (s["k"] + s["s"] * e), delta[sl])
         a_all[sl] = np.maximum(a_all[sl], a)
-        cents.append({"c": c.tolist(), "normal": nrm.tolist(), "footprint": [lp, y0, x0], "sd_host": sd_h})
+        cents.append({"c": c.tolist(), "normal": nrm.tolist(), "side": side, "outer": outer, "face": face, "footprint": [lp, y0, x0], "sd_host": sd_h})
     if not cents or (a_all >= 0.5).sum() < 2000: continue
     v2 = np.clip(np.rint(vf + a_all * delta), 0, 255).astype(np.uint8)
     t2 = t.copy(); t2[(a_all > 0.05) & (a_all < 0.5)] = 0; t2[a_all >= 0.5] = 255

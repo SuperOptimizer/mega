@@ -43,5 +43,7 @@ for it in $ITEMS; do
     echo "== $it ($N, prec ${NWC_PREC_SET:-${MEGA_INFER_PREC:-fp8 data/prec-infer.set}})" | tee -a $D/val/$N.txt
     t0=$(date +%s.%N)
     MEGA_STATUS_RUN=val-$N MEGA_STATUS_ITEM=$it MEGA_STATUS_CKPT=$C systemd-run --user --scope -q -p MemoryMax=40G nice $PY tools/fragscore.py "$@" | tee -a $D/val/$N.txt
+    # (p4h's labels sit ~2.5 voxels inside the ink, along the normal (mega 2026-12-17): a second column at the measured face)
+    [ $it = p4h ] && echo "  shifted +2.5: $(nice $PY tools/fragscore.py "$@" --k 2 --shift 2.5 | grep -E "k 2(\.0)?:" | sed 's/^ *//')" | tee -a $D/val/$N.txt
     echo "val wall: $it: score $(echo "$(date +%s.%N) - $t0" | bc) s"
 done

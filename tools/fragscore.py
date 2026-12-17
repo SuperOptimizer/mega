@@ -1,4 +1,4 @@
-"""fragscore.py FRAGDIR PREDDIR [FRAGDIR PREDDIR ...] [--k K,...] [--png OUT.png] (several pairs are scored as one pooled set, e.g.
+"""fragscore.py FRAGDIR PREDDIR [FRAGDIR PREDDIR ...] [--k K,...] [--png OUT.png] [--shift S] (several pairs are scored as one pooled set, e.g.
 the Paris 4 band's boxes): scores a 3D ink prediction (PREDDIR/ink.u8.zst over FRAGDIR/vol9.zarr,
 from `mega infer`) against the fragment's IR ink on its surface (FRAGDIR/surf.npz, tools/fragprep.py). For each surface point the
 prediction is sampled (trilinear) along the normal at offsets -k..+k voxels (step 0.5) and the maximum kept: a thin slab around the
@@ -10,16 +10,19 @@ from scipy.ndimage import map_coordinates
 
 ks = [0, 1, 2, 3, 4]
 png = None
+shift = 0.0
 args, i = [], 1
 while i < len(sys.argv):
     if sys.argv[i] == "--k": ks = [float(v) for v in sys.argv[i + 1].split(",")]; i += 2
     elif sys.argv[i] == "--png": png = sys.argv[i + 1]; i += 2
+    elif sys.argv[i] == "--shift": shift = float(sys.argv[i + 1]); i += 2   # (the surface moved S voxels along its normal first: the
+                                                                         # labels' measured offset from the ink, mega 2026-12-17)
     else: args.append(sys.argv[i]); i += 1
 sets = []
 for fd, pd in zip(args[0::2], args[1::2]):
     S = np.load(fd + "/surf.npz")
     j = json.load(open(pd + "/infer.json"))
-    pos = S["pos"] - np.array(j["origin"], np.float32)
+    pos = S["pos"] + shift * S["nrm"] - np.array(j["origin"], np.float32)
     pr = np.frombuffer(subprocess.run(["zstd", "-dqc", pd + "/ink.u8.zst"], capture_output=True, check=True).stdout, np.uint8).reshape(j["shape"])
     inside = np.all((pos >= 0) & (pos <= np.array(j["shape"]) - 1), 1)
     sets.append((pos, S["nrm"], S["ink"].astype(bool), inside, pr, S["ij"], S["shape"]))
