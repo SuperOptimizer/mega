@@ -113,7 +113,7 @@ for ln in open(A.items):
     hosts.append({"name": f[0], "vol": f[1], "tgt": f[2], "toks": toks, "scroll": sc[0]})
 print(f"# {len(hosts)} candidate hosts", file=sys.stderr)
 
-# --- outward (recto) side: a host box's level-0 place against its scan's centre axis (z vertical through the scan's y, x middle) ---
+# --- the recto side: toward the scroll's umbilicus ---
 SSL = {}
 for ln in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../data/sslsources.tsv")):
     f_ = ln.rstrip("\n").split("\t")
@@ -128,17 +128,32 @@ def scan_mid(scroll, scan):
                 sh_ = json.loads(urllib.request.urlopen(u + "/0/.zarray", timeout=30).read())["shape"]; _shape[(scroll, scan)] = (sh_[1] / 2, sh_[2] / 2)
             except Exception: pass
     return _shape[(scroll, scan)]
-def host_geom(h):   # (lo level-0 zyx, scale level-0 per 9.362 um voxel, axis y x) or None
+# published umbilici (control points x y z) in each host scan's frame; PHerc0139's 9.362 um scan: its 2.4 um one's through the transform
+UMBS = {("PHercParis4", "20260411134726"): ("/data/mega/syn/umbP4.json", None),
+        ("PHerc1667", "20251217075048"): ("/vesuvius/ufsm/umbilicus/PHerc1667/umbilicus-full-resolution.json", None),
+        ("PHerc0139", "20250728140407"): ("/data/mega/syn/umb0139.json",
+                                          "/data/mega/transforms/PHerc0139/transforms/20260102150214_to_20250728140407/transform.json")}
+_umb = {}
+def umb_of(scroll, scan):
+    if (scroll, scan) not in _umb:
+        _umb[(scroll, scan)] = None; e = UMBS.get((scroll, scan))
+        if e and os.path.exists(e[0]):
+            c = json.load(open(e[0]))["control_points"]; X = np.array([[q["x"], q["y"], q["z"]] for q in c], float)
+            if e[1]:
+                T = np.array(json.load(open(e[1]))["transformation_matrix"], float).reshape(-1, 4)[:3]; X = X @ T[:, :3].T + T[:, 3]
+            X = X[np.argsort(X[:, 2])]; _umb[(scroll, scan)] = X
+    return _umb[(scroll, scan)]
+def host_geom(h):   # (lo level-0 zyx, scale level-0 per 9.362 um voxel, umbilicus x y z points) or None
     d = os.path.dirname(h["vol"])
     try:
         if os.path.exists(d + "/prep.json"):
             j = json.load(open(d + "/prep.json")); lo = np.array(j["box_level0"][0], float)
             um = j.get("degraded_from_um"); sc = 9.362 / um if um else 1.0
-            mid = scan_mid(j["scroll"], j.get("fixed") or j.get("scan"))
-            return (lo, sc, mid) if mid else None
+            U = umb_of(j["scroll"], j.get("fixed") or j.get("scan"))
+            return (lo, sc, U) if U is not None else None
         bt = os.path.join(os.path.dirname(d), "boxes.txt"); kk_ = int(os.path.basename(d)[1:])
-        f_ = open(bt).read().split("\n")[kk_].split(); mid = scan_mid(f_[0], f_[1])
-        return (np.array(f_[2:5], float), 9.362 / 2.4, mid) if mid else None
+        f_ = open(bt).read().split("\n")[kk_].split(); U = umb_of(f_[0], f_[1])
+        return (np.array(f_[2:5], float), 9.362 / 2.4, U) if U is not None else None
     except Exception: return None
 os.makedirs(A.out, exist_ok=True)
 n = 0; tries = 0
@@ -170,9 +185,13 @@ while n < A.n and tries < A.n * 6:
         inplane = (np.abs(u) < 32) & (np.abs(w2) < 32)
         # the ink at the sheet's face, not its centre (mega 2026-12-17: Paris 4 / 0139 ink sits 2-4 voxels out from the sheet's middle,
         # on one face): the face on a random side of the local sheet, where its occupancy along the normal falls under a half
-        if hg:   # (the outer, recto face 85% of the time: ink on the inner face mostly does not occur)
-            lo_, sc_, mid_ = hg; P_ = lo_ + c * sc_ + (sc_ - 1) / 2; out_ = nrm[1] * (P_[1] - mid_[0]) + nrm[2] * (P_[2] - mid_[1])
-            outer = 1.0 if out_ >= 0 else -1.0; side = outer if rng.random() < 0.85 else -outer
+        if hg:
+            lo_, sc_, U_ = hg; P_ = lo_ + c * sc_ + (sc_ - 1) / 2
+            uy, ux = np.interp(P_[0], U_[:, 2], U_[:, 1]), np.interp(P_[0], U_[:, 2], U_[:, 0])
+            outer = 1.0 if nrm[1] * (P_[1] - uy) + nrm[2] * (P_[2] - ux) >= 0 else -1.0
+            # the recto, toward the umbilicus, 85% of the time (measured: Paris 4's ink face points to its umbilicus at all of p4h's
+            # 911k label points; the papyrus was rolled writing in; 0139 w016 inconclusive)
+            side = -outer if rng.random() < 0.85 else outer
         else: outer, side = 0.0, (1.0 if rng.random() < 0.5 else -1.0)
         dd = d * side; prof = [(sh[sl][(np.abs(dd - x) < 0.5) & inplane & (np.abs(u) < 12) & (np.abs(w2) < 12)]).mean() for x in range(0, 9)]
         face = next((x for x in range(1, 9) if prof[x] < 0.5), 3)
