@@ -20,7 +20,8 @@ echo "losopack $P: $(wc -l < $W/list.txt) paths, $(tr '\n' '\0' < $W/list.txt | 
 nice -n 19 tar cf - -T $W/list.txt | nice -n 19 zstd -1 -T4 -q | split -b 1900M -d -a 2 - $W/part
 umask 077; printf 'Authorization: Bearer %s\n' "$(cat ~/huggingface)" > $W/.hdr
 n=0; for f in $(ls $W | grep '^part'); do
-  HF_HDR=$W/.hdr nice -n 19 sh /data/mega/dl/mega-wsm/tools/hfput.sh $W/$f mega/loso/$P/$f || { rm -f $W/.hdr; echo "losopack $P: upload $f failed"; exit 1; }
+  ok=; for t in 1 2 3 4 5; do HF_HDR=$W/.hdr nice -n 19 sh /data/mega/dl/mega-wsm/tools/hfput.sh $W/$f mega/loso/$P/$f && { ok=1; break; }; sleep 60; done
+  [ -n "$ok" ] || { rm -f $W/.hdr; echo "losopack $P: upload $f failed"; exit 1; }   # (HF's commit call fails now and then: p1 part10)
   rm -f $W/$f; n=$((n + 1)); done
 rm -f $W/.hdr
 cat $W/list.txt >> $V/packed.txt; echo "mega/loso/$P $n" >> $V/packs.txt; echo "losopack $P: $n parts up"
