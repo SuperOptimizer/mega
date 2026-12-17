@@ -1583,6 +1583,16 @@ static void line_metrics(FILE *lg, const char *tag, const uint8_t *img, int W, i
             if (d && x + d >= 0 && x + d < o->w && (sm[x + d] > sm[x] || (sm[x + d] == sm[x] && d < 0))) best = 0;
         if (best) pk[np++] = x;
     }
+    if (getenv("UW_KOLL_X")) {   /* given columns instead of the detected peaks (the same kollemata across flats) */
+        free(pk), pk = malloc(sizeof(int) * 4096), np = 0;
+        for (const char *c = getenv("UW_KOLL_X"); *c && np < 4096;) {
+            char *e;
+            const long v = strtol(c, &e, 10);
+            if (e == c) break;
+            if (v >= 0 && v < o->w) pk[np++] = (int)v;
+            c = *e ? e + 1 : e;
+        }
+    }
     float *sp = malloc(sizeof(float) * (size_t)(np + 1)), *dx = malloc(sizeof(float) * (size_t)(np + 1)), *up = malloc(sizeof(float) * (size_t)(o->h + 1)),
           *dn = malloc(sizeof(float) * (size_t)(o->h + 1));
     int nsp = 0, ndx = 0;
@@ -1607,6 +1617,9 @@ static void line_metrics(FILE *lg, const char *tag, const uint8_t *img, int W, i
             q += sl;
         }
         if (ku > o->h / 4 && k > o->h / 4) dx[ndx++] = fabsf(dn[ku - 1] - up[k - 1]);
+        if (getenv("UW_KOLL_LIST"))
+            fprintf(lg, "%-14s   kollema x %d: followed down %d up %d px, ends x %.0f (bottom) %.0f (top), |dx| %.1f\n", tag, pk[i], ku, k, ku ? dn[ku - 1] : NAN,
+                    k ? up[k - 1] : NAN, ku && k ? fabsf(dn[ku - 1] - up[k - 1]) : NAN);
     }
     const double mean = nsp ? ssum / nsp : NAN, cv = nsp > 1 ? sqrt(fmax(0, ssq / nsp - mean * mean)) / mean : NAN;
     fprintf(lg, "%-14s kollemata: %d columns, spacing p50 %.0f px, CV %.2f | |dx| end to end p50 %.1f p95 %.1f px (%d followed over half the height)\n", tag, np,
@@ -2134,6 +2147,13 @@ static void before_image(const strip *S, const char *dir, int s0, int s1, int ds
 }
 int cmd_flat(int argc, char **argv)
 {
+    if (getenv("UW_IMGMETRICS")) {   /* the image checks alone, on a rendered flat (PGM), to stdout */
+        int W, H;
+        uint8_t *img = pgm_read(getenv("UW_IMGMETRICS"), &W, &H);
+        if (!img) return fprintf(stderr, "uw flat: cannot read %s\n", getenv("UW_IMGMETRICS")), 1;
+        image_metrics(stdout, "image", img, W, H, 1);
+        return free(img), 0;
+    }
     if (argc < 4) {
         fprintf(stderr, "usage: uw flat WRDIR OUTDIR --ct ZARR [--native 4] [--wraps K0:K1] [--decim 2] [--chunk 1024] [--ramp 256] [--fibre 20] [--fibre-v 0]\n"
                         "               [--fibres ZARR [--fibre-scale 4]] [--iters 20] [--cg 40] [--tol 1e-4] [--ostep 4] [--depth 8] [--crop K0:K1[,..]]\n"
