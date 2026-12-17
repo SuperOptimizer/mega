@@ -1106,7 +1106,8 @@ static long count_flips(const mesh *m, const double *uv, uint8_t *bad)
    triangles, unknowns from neighbours, flipped triangles' vertices relaxed; stuck ones (< 5 %) faded to uv0 over K rings
    (K doubled until flip-free; dropping them left them inverted in the blend), the level reset to T if that fails (UW_ML_DROP=1:
    the old drop); else a capped step from uv0 */
-static int prolongate(const level *C, level *F, int nth)   /* 1: the init was faded or reset to T (needs more iterations) */
+static int RX_reset_iters = 4;   /* UW_RESET_ITERS: the iteration factor of a level faded as a whole or reset to T */
+static int prolongate(const level *C, level *F, int nth)   /* 1: stuck flips faded over rings; 2: the chunk faded as a whole or reset to T (both need more iterations) */
 {
     int reset = 0;
     mesh *m = &F->m;
@@ -1222,9 +1223,29 @@ static int prolongate(const level *C, level *F, int nth)   /* 1: the init was fa
             }
             if (!(nb = count_flips(m, m->uv, bad))) break;
         }
+        if (K > 128) K = 128;
         if (getenv("UW_FOLDDIAG")) fprintf(stderr, "uw flat: prolongate D%d: stuck flips faded over %d rings: %ld left\n", F->D, K, nb);
         reset = 1;
+        if (nb && !getenv("UW_ML_RESET")) {   /* the whole chunk faded: the ring-faded displacement scaled by s, the largest flip-free s
+                                                 (bisection; s = 0 is T, flip-free) */
+            double lo = 0, hi = 1;
+            for (int it = 0; it < 10; it++) {
+                const double s = 0.5 * (lo + hi);
+                for (int v = 0; v < m->nv; v++) {
+                    const double w = s * (rd[v] >= K ? 1.0 : (double)rd[v] / K);
+                    m->uv[2 * v] = m->uv0[2 * v] + w * dl[2 * v], m->uv[2 * v + 1] = m->uv0[2 * v + 1] + w * dl[2 * v + 1];
+                }
+                if (count_flips(m, m->uv, bad)) hi = s; else lo = s;
+            }
+            for (int v = 0; v < m->nv; v++) {
+                const double w = lo * (rd[v] >= K ? 1.0 : (double)rd[v] / K);
+                m->uv[2 * v] = m->uv0[2 * v] + w * dl[2 * v], m->uv[2 * v + 1] = m->uv0[2 * v + 1] + w * dl[2 * v + 1];
+            }
+            nb = count_flips(m, m->uv, bad), reset = 2;
+            if (getenv("UW_FOLDDIAG")) fprintf(stderr, "uw flat: prolongate D%d: the chunk faded to %.3f of the coarse displacement: %ld flips\n", F->D, lo, nb);
+        }
         if (nb) {   /* the level from T (flip-free) */
+            reset = 2;
             for (size_t i = 0; i < n2; i++) m->uv[i] = m->uv0[i], dl[i] = 0;
             nb = count_flips(m, m->uv, bad);
             if (getenv("UW_FOLDDIAG")) fprintf(stderr, "uw flat: prolongate D%d: from T: %ld flips\n", F->D, nb);
@@ -1317,6 +1338,7 @@ static int flatten_grid(const gridsrc *G, const flopts *o, level *out, double sp
     for (int l = nl - 1; l >= 0 && !rc; l--) {
         mesh *m = &L[l].m;
         mesh_fibres(m, G, o->lam_h, o->lam_v);
+        if (getenv("UW_RESET_ITERS")) RX_reset_iters = atoi(getenv("UW_RESET_ITERS"));
         const int reset = l < nl - 1 ? prolongate(&L[l + 1], &L[l], o->nth) : 0;
         slim S;
         if (slim_init(&S, m, o->nth)) {
@@ -1328,7 +1350,9 @@ static int flatten_grid(const gridsrc *G, const flopts *o, level *out, double sp
         if (l == 0 && E0) *E0 = energy_at(&S, m->uv);
         char tag[64];
         snprintf(tag, sizeof tag, "level D%d", L[l].D);
-        const double E = slim_run(&S, o, (l ? 2 * o->iters : o->iters) * (reset ? 4 : 1), tag);
+        flopts ot = *o;   /* a chunk faded as a whole: a tighter stop (UW_RESET_TOL, x o->tol) to use its extra iterations */
+        if (reset == 2 && getenv("UW_RESET_TOL")) ot.tol *= atof(getenv("UW_RESET_TOL"));
+        const double E = slim_run(&S, &ot, (l ? 2 * o->iters : o->iters) * (reset == 2 ? RX_reset_iters : reset ? 4 : 1), tag);
         if (l == 0 && E1) *E1 = E;
         slim_free(&S);
         if (!isfinite(E)) rc = -1;
