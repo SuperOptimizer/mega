@@ -7,9 +7,11 @@ voxels of the ESRF 2.4 um scan 20260411134726, centred on supervised label point
 (--seed), every box kept 500 voxels clear of mega's p4h validation band (z 50000-55000) and checked with build/reserved -l before
 any chunk of it is read (the log: OUT/reserved.log).
 
-An item (zstd; inkpaint.c's format, 10 u8 planes of S^3): the CT; the shell M (|d| <= R voxels from the segment's surface along its
-normal); phase cos / sin 127 (none yet: WSM v2's phase comes later); the signed distance d along the normal (128 + 4 d, 255 farther
-than 12 voxels); the unit normal ((n + 1) 127.5); ink known / probability inside the shell: the human label where supervised, else
+Recto side: the normal is turned toward the scroll's umbilicus (the published one, its x y at the point's z): the papyrus was rolled
+writing in, and Paris 4's ink sits on that face, ~10 voxels at 2.4 um out from the label surface at all of p4h's points (aab4).
+An item (zstd; inkpaint.c's format, 10 u8 planes of S^3): the CT; the shell M (|d - O| <= R voxels, d the distance from the segment's
+surface along the umbilicus-ward normal, O --ink-off, default 10); phase cos / sin 127 (none yet: WSM v2's phase comes later); d
+(128 + 4 d, 255 farther than 24 voxels); the unit normal ((n + 1) 127.5); ink known / probability inside the shell: the human label where supervised, else
 ink_3d_dino_guided v3-78k's published map (labels:dg-pseudo). Out: OUT/ip-SEG-K.zst + .json (the box, the centre, the sources), and on
 stdout one line an item: PATH, then its sources (scroll:PHercParis4,labels:vc-ink-human,labels:dg-pseudo,reserved-checked)."""
 import argparse, glob, json, os, subprocess, sys, urllib.request
@@ -21,6 +23,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("labels"); ap.add_argument("out")
 ap.add_argument("--n", type=int, default=40); ap.add_argument("--side", type=int, default=96); ap.add_argument("--shell", type=float, default=8)
 ap.add_argument("--seed", type=int, default=0); ap.add_argument("--reserved", default="/data/mega/mega-src/build/reserved")
+ap.add_argument("--ink-off", type=float, default=10)
+ap.add_argument("--umb", default="/data/mega/syn/umbP4.json")
 ap.add_argument("--table", default="/data/mega/mega-src/data/reserved.tsv"); ap.add_argument("--segs", default="")
 A = ap.parse_args()
 S3 = "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHercParis4"
@@ -29,7 +33,13 @@ DG = S3 + "/representations/predictions/ink-3d/20260411134726-ink3d-202604281238
 SCAN, SHAPE = "20260411134726", (75784, 32693, 32693)
 BAND = (50000 - 500, 55000 + 500)
 STYLE = 1   # inkpaint style rows: 0 unknown, 1 PHercParis4, 2 PHerc1667
-RFAR = 12.0
+RFAR = 24.0
+_u = json.load(open(A.umb))["control_points"]
+UMB = np.array(sorted((c["z"], c["y"], c["x"]) for c in _u), np.float64)   # (z y x, by z)
+
+
+def umb_yx(z):
+    return np.stack([np.interp(z, UMB[:, 0], UMB[:, 1]), np.interp(z, UMB[:, 0], UMB[:, 2])], -1)
 os.makedirs(A.out, exist_ok=True)
 LOG = os.path.join(A.out, "reserved.log")
 SRC = "scroll:PHercParis4,labels:vc-ink-human,labels:dg-pseudo,reserved-checked"
@@ -120,6 +130,8 @@ for seg in segs:
             yy, xx = np.minimum(yy, li.shape[0] - 1), np.minimum(xx, li.shape[1] - 1)
             lab_i.append(li[np.ix_(yy, xx)].reshape(-1)); lab_s.append(ls[np.ix_(yy, xx)].reshape(-1))
         pts, nrm = np.concatenate(pts), np.concatenate(nrm); nrm /= np.maximum(np.linalg.norm(nrm, axis=-1, keepdims=True), 1e-9)
+        toward = umb_yx(pts[:, 0]) - pts[:, 1:]   # (the recto: the normal's y x part toward the umbilicus)
+        nrm *= np.where(np.sum(nrm[:, 1:] * toward, -1) < 0, -1.0, 1.0)[:, None]
         lab_i, lab_s = np.concatenate(lab_i), np.concatenate(lab_s)
         # splat along the normal, the nearest offset winning
         V = A.side; dist = np.full(V ** 3, 255, np.uint8); nor = np.full((3, V ** 3), 127, np.uint8); hum = np.zeros(V ** 3, np.uint8); hsup = np.zeros(V ** 3, np.uint8)
@@ -128,7 +140,7 @@ for seg in segs:
             f = (q[s, 0] * V + q[s, 1]) * V + q[s, 2]
             dist[f] = np.uint8(128 + 4 * d); nor[:, f] = np.rint((nrm[s].T[::-1] + 1) * 127.5).astype(np.uint8)   # (x y z order)
             hum[f] = lab_i[s] > 127; hsup[f] = lab_s[s] > 127
-        M = (dist != 255) & (np.abs(dist.astype(np.int16) - 128) <= 4 * A.shell)
+        M = (dist != 255) & (np.abs(dist.astype(np.int16) - 128 - 4 * A.ink_off) <= 4 * A.shell)
         ct = read_box(CT, 128, *box, V, False).reshape(-1)
         dg = read_box(DG, 256, *box, V, True).reshape(-1)
         known = M.astype(np.uint8); p = np.where(hsup > 0, hum * 255, dg).astype(np.uint8) * M
@@ -138,7 +150,7 @@ for seg in segs:
         raw = hdr + b"".join(x.tobytes() for x in planes)   # (the frame records its size: inkpaint.c reads it)
         subprocess.run(["zstd", "-q", "-f", "-9", f"--stream-size={len(raw)}", "-o", path], input=raw, check=True)
         json.dump({"scroll": "PHercParis4", "scan": SCAN, "box_zyx": box, "side": V, "segment": name, "centre_ink": bool(want),
-                   "shell_r": A.shell, "style": STYLE, "sources": SRC.split(","), "ink": "human label where supervised, else dg v3-78k map",
+                   "shell_r": A.shell, "ink_off": A.ink_off, "umbilicus": os.path.basename(A.umb), "style": STYLE, "sources": SRC.split(","), "ink": "human label where supervised, else dg v3-78k map",
                    "phase": "none (127)", "shell_voxels": int(M.sum()), "human_supervised": int((hsup > 0).sum()), "seed": A.seed},
                   open(path[:-4] + ".json", "w"), indent=1)
         print(f"{path}\t{SRC}", flush=True)
