@@ -159,13 +159,35 @@ if FROM:
         vf = v.astype(np.float32)
         for o in os_:
             c = mc(vf, (pos + o * nr).T, order=1, mode="nearest"); acc[o][0].append(c[ik]); acc[o][1].append(c[~ik])
+    ct = {o: float(np.concatenate(acc[o][0] + acc[o][1]).mean()) for o in os_}
+    # the inner face (toward the umbilicus: the recto, user 2026-12-17): which sign of the label normal points to the published umbilicus
+    UMB = {("PHercParis4", "20260411134726"): "/data/mega/syn/umbP4.json", ("PHerc0139", "20260102150214"): "/data/mega/syn/umb0139.json",
+           ("PHerc1667", "20251217075048"): "/vesuvius/ufsm/umbilicus/PHerc1667/umbilicus-full-resolution.json"}
+    sgn, tow = 0, float("nan")
+    if (SCROLL, MOVING) in UMB and os.path.exists(UMB[(SCROLL, MOVING)]):
+        cp = json.load(open(UMB[(SCROLL, MOVING)]))["control_points"]; X = np.array([[q["x"], q["y"], q["z"]] for q in cp], float); X = X[np.argsort(X[:, 2])]
+        alli = np.zeros(len(Pm), bool)
+        for g_ in got: alli |= g_[3]
+        Pu, Nu = Pm[alli], Nm[alli]
+        ux, uy = np.interp(Pu[:, 2], X[:, 2], X[:, 0]), np.interp(Pu[:, 2], X[:, 2], X[:, 1])
+        tow = float(np.mean(Nu[:, 0] * (Pu[:, 0] - ux) + Nu[:, 1] * (Pu[:, 1] - uy) < 0)); sgn = 1 if tow >= 0.5 else -1
     kk = {}
     for o in os_:
         ci, cn = np.concatenate(acc[o][0]), np.concatenate(acc[o][1])
         kk[o] = float((ci.mean() - cn.mean()) / (cn.std() + 1e-6)) if len(ci) and len(cn) else float("nan")
-    cand = {o: kk[o] for o in os_ if -3 <= o <= 6 and np.isfinite(kk[o])}
-    S = float(OFFS) if OFFS != "auto" else (max(cand, key=cand.get) if cand and max(cand.values()) >= 0.05 else 0)
-    print(f"{CASE}: k(o) " + " ".join(f"{o:+d}:{kk[o]:+.3f}" for o in os_) + f"; splat centre {S:+g}", flush=True)
+    c0 = max((o for o in os_ if -3 <= o <= 3), key=lambda o: ct[o])   # the sheet's middle
+    # a contrast peak counts if >= 0.05 and not on the outer side (more than a voxel outward of the middle); else the inner face:
+    # from the middle toward the umbilicus, where the CT falls under half way to its minimum within 6 voxels, one voxel in
+    cand = {o: kk[o] for o in os_ if np.isfinite(kk[o]) and (sgn == 0 and -3 <= o <= 6 or sgn != 0 and (o - c0) * sgn >= -1)}
+    rule = "given"
+    if OFFS != "auto": S = float(OFFS)
+    elif cand and max(cand.values()) >= 0.05: S, rule = max(cand, key=cand.get), "contrast peak"
+    elif sgn:
+        side_ = [o for o in os_ if (o - c0) * sgn >= 0]; gm = min(ct[o] for o in side_); half = (ct[c0] + gm) / 2
+        face = next((o for o in sorted(side_, key=lambda o: abs(o - c0)) if ct[o] < half), c0 + 3 * sgn); S, rule = face - sgn, "inner face"
+    else: S, rule = 0, "no peak, no umbilicus"
+    print(f"{CASE}: k(o) " + " ".join(f"{o:+d}:{kk[o]:+.3f}" for o in os_) + f"; CT middle {c0:+d}, +normal toward the umbilicus "
+          f"{tow:.2f}; splat centre {S:+g} ({rule})", flush=True)
     for k, lo, hi, inb, v, pos, nr, ik in got:
         od = f"{OUT}-b{k}"; os.makedirs(od, exist_ok=True)
         sh = np.array(v.shape)
@@ -180,7 +202,7 @@ if FROM:
                 g = g[sheet[g[:, 0], g[:, 1], g[:, 2]]]
                 t[g[:, 0], g[:, 1], g[:, 2]] = 255 if inkv else 1
         zo = zarr.open(f"{od}/irtarget.zarr", mode="w", shape=tuple(int(x) for x in sh), chunks=(128, 128, 128), dtype="u1", compressor=comp, zarr_format=2); zo[:] = t
-        pj = json.load(open(f"{FROM}-b{k}/prep.json")); pj.update({"vol9_from": f"{FROM}-b{k}/vol9.zarr", "splat_centre": S, "k_of_o": kk,
+        pj = json.load(open(f"{FROM}-b{k}/prep.json")); pj.update({"vol9_from": f"{FROM}-b{k}/vol9.zarr", "splat_centre": S, "splat_rule": rule, "k_of_o": kk, "ct_of_o": ct, "normal_toward_umbilicus": tow,
                                                                    "target_ink_vox": int((t == 255).sum()), "target_noink_vox": int((t == 1).sum())})
         json.dump(pj, open(od + "/prep.json", "w"), indent=1)
         print(f"{os.path.basename(od)}	{FROM}-b{k}/vol9.zarr	{od}/irtarget.zarr	-	1	irt	scroll:{SCROLL},labels:vc-ink-human,reserved-checked", flush=True)

@@ -192,7 +192,12 @@ while n < A.n and tries < A.n * 6:
             # the recto, toward the umbilicus, 85% of the time (measured: Paris 4's ink face points to its umbilicus at all of p4h's
             # 911k label points; the papyrus was rolled writing in; 0139 w016 inconclusive)
             side = -outer if rng.random() < 0.85 else outer
-        else: outer, side = 0.0, (1.0 if rng.random() < 0.5 else -1.0)
+        else:   # (no known umbilicus: the sheet's concave side, toward its centre of curvature: the mean normal offset of the same sheet's
+                # voxels 16..30 voxels away in the plane)
+            ring = sh[sl] & (np.abs(d) < 6) & (np.hypot(u, w2) >= 16) & (np.hypot(u, w2) < 30)
+            cv_ = float(d[ring].mean()) if ring.sum() > 50 else 0.0
+            inner = 1.0 if cv_ > 0 else -1.0; outer = -inner
+            side = inner if rng.random() < 0.85 else outer
         dd = d * side; prof = [(sh[sl][(np.abs(dd - x) < 0.5) & inplane & (np.abs(u) < 12) & (np.abs(w2) < 12)]).mean() for x in range(0, 9)]
         face = next((x for x in range(1, 9) if prof[x] < 0.5), 3)
         a = F[ui, wi] * np.exp(-((dd - (face - 0.5)) ** 2) / 2.0) * (np.abs(dd - (face - 0.5)) <= 1.5) * inplane * no[sl]
