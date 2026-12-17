@@ -4,6 +4,7 @@
 #
 # --- bases (the checkpoint a run starts from) ---
 base:dg	allowed	ink_3d_dino_guided ckpt_78k_fullsup: trained on non-GP scrolls (Paris4 0139 0500P2 0814 0841 1667 MAN5 0009B)
+base:gambiarra	allowed	scrollprize/ink_paris4_3d_4.8um_gambiarra student-v12A-25000 (card + RECIPE.md): PHercParis4 scribbles/clicks only, Paris4-only unlabelled distillation, teacher from dinovol_v2_ps8_with_paris4_352500 (2.2-2.4 um scans of 11 non-GP scrolls); keep p4h out
 base:dinovol	allowed	scrollprize DINOVOL checkpoints: the rules' explicit exception
 base:wsm2	allowed	scrollprize/winding_surface_model_v2 (wsm2 and wsmb): ruled allowed by the user, 2026-12-15
 # --- scans: fragments and non-Grand-Prize scrolls (whole) ---
@@ -48,6 +49,7 @@ labels:frag-ir	allowed	the fragments' IR photographs registered to CT (tools/irt
 labels:vc-ink-human	allowed	VC's human ink labels on non-GP segments (Paris4 ink-segments; ink_9um's 24 cases)
 labels:ink9um	allowed	ink_9um predictions (a named community model) lifted to 3D
 labels:dg-pseudo	allowed	base dg's predictions (allowed model)
+labels:gambiarra-pseudo	allowed	base gambiarra's predictions (its published PHercParis4 student-v12A-25000 map); p4h stays validation
 labels:pseudo-mega	allowed	a mega model's predictions: the teacher run's own OUTDIR/allow.txt must show no pending or excluded source
 labels:ct2-registered	allowed	the registered 2.4 um CT of the same region (up-res targets, M1 pairs)
 labels:afv-qual-cut	allowed	qual's AFV traces, spatially filtered (tools/afvcut: reserved points dropped, polylines split, short ones dropped): ruled by the user, 2026-12-15

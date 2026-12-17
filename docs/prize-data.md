@@ -66,6 +66,7 @@ A source whose provenance can't be shown to meet these is excluded until it can 
 | M5 regions (111 boxes on 34 scans, incl. lower two-thirds of GP volumes) | allowed | build/reserved -r passes on all 111; the teacher (armA4, dg lineage) is allowed |
 | DINOVOL (scrollprize/dinovol_*) | allowed | explicit exception, even though it saw the reserved thirds |
 | ink_3d_dino_guided (base dg) | allowed | trained on non-GP scrolls (Paris4, 0139, 0500P2, 0814, 0841, 1667, MAN5, 0009B); DINO guidance from ps8_352500 (non-GP) |
+| scrollprize/ink_paris4_3d_4.8um_gambiarra (student-v12A-25000, MIT) | allowed (2026-12-17) | card + RECIPE.md: PHercParis4 scribbles and clicks only (2,929 ink / 6,698 no-ink), unlabelled distillation on PHercParis4 crops only; teacher fine-tuned from dinovol_v2_ps8_with_paris4_352500 (2.2-2.4 um scans of 11 non-GP scrolls); no GP volume; p4h kept out of training |
 | ATLAS-15k rev fabd0c5 | allowed only where 3DINK_PRIZE_ALLOWED is true | 12,868 of 14,678 patches; the CT around each patch is checked as well |
 | Qualzz20/atlas-mini-h | not allowed (presumed) | trained on ATLAS-15k without the flag filter; its -3d-ink-prize variant exists for that reason |
 | qual's AutomatedFiberVolumes (.afv) | **allowed, spatially filtered** (user, 2026-12-15) | every point in a reserved region dropped, polylines split there, pieces under the file's minimum length dropped; see below |
