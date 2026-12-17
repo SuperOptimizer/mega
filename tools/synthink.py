@@ -28,6 +28,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("items"); ap.add_argument("allow"); ap.add_argument("out")
 ap.add_argument("--n", type=int, default=40); ap.add_argument("--patches", type=int, default=12); ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--weight", type=float, default=0.5); ap.add_argument("--max-side", type=int, default=420)
+ap.add_argument("--min-k", type=float, default=0.05)   # (sources whose ink is no brighter than the sheet around it are not used: Paris 4's
+                                                     # surface-splatted human labels measure k -0.4..-0.6, the label surface off the ink)
 A = ap.parse_args()
 rng = np.random.default_rng(A.seed)
 comp = Blosc(cname="zstd", clevel=5, shuffle=Blosc.BITSHUFFLE)
@@ -74,6 +76,7 @@ for b in sorted(glob.glob("/data/mega/teach/items/T-*-b*/")):
     v, t = rd(b + "vol9.zarr"), rd(b + "irtarget.zarr")
     add_src(f"teach-{os.path.basename(b[:-1])}", v, t >= 179, t == 1, ["scroll:PHerc1667", "labels:teach1667"])
 os.makedirs(A.out, exist_ok=True); json.dump([c if c else {"name": n_} for n_, c in cached.items()], open(CACHE, "w"), indent=1)
+src = [c for c in src if c["k"] >= A.min_k]
 assert src, "no ink sources"
 
 # --- footprints: 64^2 letter crops of the 2D labels at 9.362 um ---
