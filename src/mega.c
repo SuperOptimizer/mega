@@ -13,6 +13,7 @@
    mega pair ...                           a registered 9 um / 2.4 um training pair with teacher ink (src/pair.c)
    mega infer CKPT ZARR OUTDIR [--box ...]  the teacher's ink over a whole array (OUTDIR/ink.u8.zst): the validation harness
                                            (CKPT: a torch checkpoint, or mega ft's .nwc)
+   mega infer2 CKPT SR4 ZARR OUTDIR [...]  mega2 (a distill / ft2 .nwc) on sr4 of 9 um cubes <= 2.5 mm, ink at 9 um as infer writes it (src/infer2.c)
    mega ft CKPT ITEMS.tsv OUTDIR [...]      M4: the net fine-tuned on soft 3D targets (fragment IR, labels), resumable (cmd_ft)
    CKPT: a ink_3d_dino_guided checkpoint (its "ema_model" weights). */
 #include <dirent.h>
@@ -1617,6 +1618,7 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "distill")) return cmd_distill(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "ft2")) return cmd_ft2(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "ft2test")) return cmd_ft2test(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "infer2")) return cmd_infer2(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "diloco")) return cmd_diloco(argc, argv);
     fprintf(stderr, "usage: mega cmp|box|bench|pair ... (see src/mega.c)\n");
     return 2;

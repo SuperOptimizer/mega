@@ -31,6 +31,7 @@ void feed_degrade(float *v, int64_t n, uint64_t *rng, uint8_t *out, float *tmp);
 int cmd_distill(int argc, char **argv);   /* src/distill.c */
 int cmd_ft2(int argc, char **argv);       /* src/ft2.c */
 int cmd_ft2test(int argc, char **argv);   /* src/ft2.c: the fixed source box against the box as it is */
+int cmd_infer2(int argc, char **argv);    /* src/infer2.c: the prize-legal pipeline, 9 um cubes -> sr4 -> mega2 -> ink at 9 um */
 /* writes DIR/NAME; zstd-compressed when NAME ends .zst */
 int wfile(const char *dir, const char *name, const void *b, size_t n);
 /* status.c: the status page's JSONL lines (see there) */

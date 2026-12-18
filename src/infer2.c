@@ -1,0 +1,467 @@
+/* mega infer2: the prize-legal G4 pipeline - 9.362 um CT -> sr4 (nwc scrollsr's 4x net, ported here) -> mega2 -> ink at 2.4 um ->
+   4^3 mean back to the 9.362 um grid, written as `mega infer` writes (OUTDIR/ink.u8.zst + infer.json: tools/fragscore.py reads it).
+
+   mega infer2 CKPT SR4 ZARR OUTDIR [--box Z Y X DZ DY DX] [--cube C] [--margin M] [--p P] [--step F] [--sr-tile T] [--sr-ov O]
+                                     [--cubes FILE] [--um U]
+
+   The window rule (3D Ink Prize, user 12-18): every prediction sees only the 9 um voxels of one cube at most 2.5 mm a side. The box is
+   cut into cores of C - 2M voxels (default 256 - 2 x 16 = 224); a core's cube is the core and M voxels around it, clipped to the
+   array (no data past its faces: sr4's tiles stay inside the cube, reflect-padded only where the cube is under a tile, as scrollsr's
+   upscale pads; the convs see zeros past a tile). One read of the cube is all the data its prediction uses; only the core is kept, so
+   every output voxel comes from exactly one cube. Asserted: each cube's extent <= floor(2500 / U) voxels (U the input's voxel um,
+   9.362: 267).
+   Normalisation per window, never the array's: sr4's input z-scored by the cube's foreground (voxels > 0; all if 1000 or fewer),
+   its output given the cube's scale and made u8 exactly as `scrollsr upscale --u8` does (the sr bank's, mega2's training input); each
+   mega2 window (P^3 of the 4x cube, steps of F P apart, edge-replicated where the cube is under P) z-scored by unet2_norm (its own
+   foreground). The ink head's sigmoid, weighted by a gaussian over the window (sigma P / 8, villa's), summed into the 9.362 um voxel
+   it lies in (4^3 fine voxels): a voxel's ink is the weighted mean over its fine voxels and the windows covering them.
+   --cubes FILE: only the cores listed ("cz cy cx" core indices, one a line: tools/val.sh's INFER=infer2 lists those holding labelled
+   surface points); the rest stay 0. A cube whose core is under 0.1% nonzero is skipped (0).
+   Precision: whatever the environment sets (one process: sr4 and mega2 alike); MEGA2_SLAB etc. as nt_mega2 reads them. */
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "nt.h"
+#include "nt_data.h"
+#include "mega.h"
+#include "unet2.h"
+
+/* ---- sr4: scrollsr's net (nwc examples/nets/scrollsr.c, after JasonW25/Scroll-Super-Resolution, MIT) at the configuration sr4 r1
+   trains in: base 48, the DoG input (2 channels), trilinear up (no shuffle head), no residual blocks, one up2 block, scale 4 ---- */
+static struct { nt *p; int n, cap, k; } SP;
+static nt spar(const char *pre, const char *what, int rank, const int64_t *sh)
+{
+    if (SP.k < SP.n) return SP.p[SP.k++];
+    char nm[128];
+    snprintf(nm, sizeof nm, "%s.%s", pre, what);
+    nt p = nt_param(nm, rank, sh);
+    nt_init_uniform(p, 0, 0, 0);
+    if (SP.n == SP.cap) SP.p = realloc(SP.p, sizeof *SP.p * (size_t)(SP.cap = SP.cap ? 2 * SP.cap : 128));
+    SP.p[SP.n++] = p, SP.k++;
+    return p;
+}
+static nt schan(nt v, nt x) { return nt_reshape(v, 5, (int64_t[]){1, nt_dim(x, 1), 1, 1, 1}); }
+static nt sconv(nt x, const char *pre, int64_t co, int k)
+{
+    const int64_t ci = nt_dim(x, 1);
+    nt w = spar(pre, "weight", 5, (int64_t[]){co, ci, k, k, k});
+    const int p = k / 2, s[3] = {1, 1, 1}, pp[3] = {p, p, p};
+    nt y = nt_conv(x, w, s, pp, nullptr, 1);
+    return nt_add(y, schan(spar(pre, "bias", 1, (int64_t[]){co}), y));
+}
+static nt sgn(nt x, const char *pre)
+{
+    const int64_t c = nt_dim(x, 1);
+    int g = 8 < c ? 8 : (int)c;
+    while (c % g) g--;
+    nt w = spar(pre, "weight", 1, (int64_t[]){c}), b = spar(pre, "bias", 1, (int64_t[]){c});
+    return nt_group_norm(x, g, w, b, 1e-5);
+}
+static nt sblock(nt x, const char *pre, int64_t co)
+{
+    char n[64];
+    snprintf(n, sizeof n, "%s.block.0", pre);
+    nt y = sconv(x, n, co, 3);
+    snprintf(n, sizeof n, "%s.block.1", pre);
+    y = nt_silu(sgn(y, n));
+    snprintf(n, sizeof n, "%s.block.3", pre);
+    y = sconv(y, n, co, 3);
+    snprintf(n, sizeof n, "%s.block.4", pre);
+    return nt_silu(sgn(y, n));
+}
+static const double DOG_S[4] = {0.6, 1.2, 2.5, 5.0}, DOG_C[5] = {2.981, -3.092, 0.928, 0.153, 0.174};
+static nt sblur(nt v, double sigma)
+{
+    const int r = (int)ceil(3.5 * sigma), K = 2 * r + 1;
+    float k[64], sum = 0;
+    for (int i = 0; i < K; i++) {
+        const float t = (float)(i - r) / (float)sigma;
+        sum += k[i] = expf(-0.5f * t * t);
+    }
+    for (int ax = 2; ax < 5; ax++) {
+        int64_t lo[5] = {0}, hi[5] = {0}, st[5] = {0}, sp[5];
+        lo[ax] = hi[ax] = r;
+        nt p = nt_pad_mode(v, lo, hi, NT_PAD_BORDER), acc = nullptr;
+        for (int d = 0; d < 5; d++) sp[d] = nt_dim(v, d);
+        for (int i = 0; i < K; i++) {
+            st[ax] = i, sp[ax] = i + nt_dim(v, ax);
+            nt term = nt_mul(nt_slice(p, st, sp), nt_const((double)(k[i] / sum)));
+            acc = acc ? nt_add(acc, term) : term;
+        }
+        v = acc;
+    }
+    return v;
+}
+static nt sup(nt x, int f) { return nt_upsample_linear(x, (int64_t[]){f * nt_dim(x, 2), f * nt_dim(x, 3), f * nt_dim(x, 4)}, 0); }
+static nt scat(nt a, nt b) { return nt_concat(2, (nt[]){a, b}, 1); }
+static nt sr4_forward(nt x)
+{
+    SP.k = 0;
+    const int64_t c = 48;
+    const int two[3] = {2, 2, 2};
+    nt d = nt_mul(x, nt_const(DOG_C[0]));
+    for (int i = 0; i < 4; i++) d = nt_add(d, nt_mul(sblur(x, DOG_S[i]), nt_const(DOG_C[1 + i])));
+    nt in = scat(x, d);
+    nt s1 = sblock(in, "e1", c);
+    nt s2 = sblock(nt_avg_pool(s1, two, nullptr, nullptr), "e2", 2 * c);
+    nt b = sblock(nt_avg_pool(s2, two, nullptr, nullptr), "e3", 4 * c);
+    nt u2 = sblock(scat(sup(b, 2), s2), "d2", 2 * c);
+    nt u1 = sblock(scat(sup(u2, 2), s1), "d1", c);
+    nt u = sblock(sup(u1, 2), "up2", c);
+    u = sblock(sup(u, 2), "up4", c);
+    return nt_add(sup(x, 4), sconv(u, "out", 1, 1));
+}
+
+/* ---- the CPU side ---- */
+/* fn over [0, n) on up to 16 cores, by contiguous ranges (no small-n cut-off: n is planes here) */
+typedef struct { void (*fn)(int64_t, int64_t, void *); void *arg; int64_t lo, hi; } pzjob;
+static void *pz_main(void *p) { const pzjob *j = p; j->fn(j->lo, j->hi, j->arg); return nullptr; }
+static void par_for_z(int64_t n, void (*fn)(int64_t, int64_t, void *), void *arg)
+{
+    enum { MAXT = 16 };
+    const long nc = sysconf(_SC_NPROCESSORS_ONLN);
+    int nt = (int)(nc < 1 ? 1 : nc > MAXT ? MAXT : nc);
+    if (n < nt) nt = n < 1 ? 1 : (int)n;
+    pzjob j[MAXT];
+    pthread_t th[MAXT];
+    for (int t = 0; t < nt; t++) j[t] = (pzjob){fn, arg, n * t / nt, n * (t + 1) / nt};
+    for (int t = 1; t < nt; t++)
+        if (pthread_create(&th[t], nullptr, pz_main, &j[t])) pz_main(&j[t]), th[t] = 0;
+    pz_main(&j[0]);
+    for (int t = 1; t < nt; t++)
+        if (th[t]) pthread_join(th[t], nullptr);
+}
+static int64_t *starts(int64_t len, int64_t tile, int64_t stride, int *n)   /* (scrollsr's tile starts) */
+{
+    int64_t *s = malloc(sizeof *s * (size_t)(len / stride + 3));
+    *n = 0;
+    if (len <= tile) return s[(*n)++] = 0, s;
+    for (int64_t p = 0; p <= len - tile; p += stride) s[(*n)++] = p;
+    if (s[*n - 1] != len - tile) s[(*n)++] = len - tile;
+    return s;
+}
+static int64_t reflect(int64_t i, int64_t n) { return n == 1 ? 0 : i < n ? i : 2 * (n - 1) - i; }
+static int64_t clampi(int64_t i, int64_t n) { return i < 0 ? 0 : i >= n ? n - 1 : i; }
+
+typedef struct { float *F; const float *W[3]; int64_t s[3]; double *m1, *m2; } srnorm_j;   /* (F / weight sums; sums per z plane) */
+static void srnorm_range(int64_t lo, int64_t hi, void *p)
+{
+    const srnorm_j *j = p;
+    for (int64_t z = lo; z < hi; z++) {
+        double a = 0, q = 0;
+        for (int64_t y = 0; y < j->s[1]; y++) {
+            float *f = j->F + (z * j->s[1] + y) * j->s[2];
+            const float wzy = j->W[0][z] * j->W[1][y];
+            for (int64_t x = 0; x < j->s[2]; x++) {
+                const float r = f[x] / fmaxf(wzy * j->W[2][x], 1e-6f);
+                f[x] = r, a += r, q += (double)r * r;
+            }
+        }
+        j->m1[z] = a, j->m2[z] = q;
+    }
+}
+typedef struct { const float *F; uint8_t *U; int64_t n; double om, osd, sd, mu; } sru8_j;
+static void sru8_range(int64_t lo, int64_t hi, void *p)
+{
+    const sru8_j *j = p;
+    for (int64_t i = lo; i < hi; i++) {
+        const float v = (float)((j->F[i] - j->om) / j->osd * j->sd + j->mu);
+        j->U[i] = (uint8_t)nearbyintf(fminf(fmaxf(v, 0), 255));
+    }
+}
+/* the 4x cube's blend: one tile's output added with its Hann weights (by z planes, on the cores) */
+typedef struct { float *F; const float *t, *hn; int64_t S2, s[3], o[3]; } tadd_j;
+static void tadd_range(int64_t lo, int64_t hi, void *p)
+{
+    const tadd_j *j = p;
+    for (int64_t z = lo; z < hi; z++)
+        for (int64_t y = 0; y < j->S2; y++) {
+            const float hzy = j->hn[z] * j->hn[y];
+            float *o = j->F + ((j->o[0] + z) * j->s[1] + j->o[1] + y) * j->s[2] + j->o[2];
+            const float *q = j->t + (z * j->S2 + y) * j->S2;
+            for (int64_t x = 0; x < j->S2; x++) o[x] += q[x] * hzy * j->hn[x];
+        }
+}
+/* a mega2 window's gather (edge-replicated past the 4x cube) */
+typedef struct { const uint8_t *U; uint8_t *w; int64_t P, s[3], o[3]; } wget_j;
+static void wget_range(int64_t lo, int64_t hi, void *p)
+{
+    const wget_j *j = p;
+    for (int64_t z = lo; z < hi; z++)
+        for (int64_t y = 0; y < j->P; y++) {
+            const uint8_t *r = j->U + (clampi(j->o[0] + z, j->s[0]) * j->s[1] + clampi(j->o[1] + y, j->s[1])) * j->s[2];
+            uint8_t *o = j->w + (z * j->P + y) * j->P;
+            for (int64_t x = 0; x < j->P; x++) o[x] = r[clampi(j->o[2] + x, j->s[2])];
+        }
+}
+/* a window's ink (sigmoid) into the cube's 9 um sums: fine voxel (o + v) / 4, inside the 4x cube only; by coarse z planes */
+typedef struct { double *num, *den; const float *y, *g; int64_t P, s[3], c[3], o[3]; } wacc_j;
+static void wacc_range(int64_t lo, int64_t hi, void *p)
+{
+    const wacc_j *j = p;
+    for (int64_t cz = lo; cz < hi; cz++)
+        for (int64_t fz = 4 * cz; fz < 4 * cz + 4; fz++) {
+            const int64_t z = fz - j->o[0];
+            if (z < 0 || z >= j->P || fz >= j->s[0]) continue;
+            for (int64_t y = 0; y < j->P; y++) {
+                const int64_t fy = j->o[1] + y;
+                if (fy >= j->s[1]) break;
+                const float *py = j->y + (z * j->P + y) * j->P, *gy = j->g + (z * j->P + y) * j->P;
+                double *nr = j->num + (cz * j->c[1] + fy / 4) * j->c[2], *dr = j->den + (cz * j->c[1] + fy / 4) * j->c[2];
+                for (int64_t x = 0; x < j->P; x++) {
+                    const int64_t fx = j->o[2] + x;
+                    if (fx >= j->s[2]) break;
+                    nr[fx / 4] += (double)gy[x] * py[x], dr[fx / 4] += gy[x];
+                }
+            }
+        }
+}
+
+int cmd_infer2(int argc, char **argv)
+{
+    if (argc < 6)
+        return fprintf(stderr, "usage: mega infer2 CKPT SR4.nwc ZARR OUTDIR [--box Z Y X DZ DY DX] [--cube 256] [--margin 16] [--p 256] [--step 0.75] "
+                               "[--sr-tile 64] [--sr-ov 16] [--cubes FILE] [--um 9.362]\n"), 2;
+    const char *ck = argv[2], *srck = argv[3], *zp = argv[4], *od = argv[5], *cf = nullptr;
+    int64_t box[6] = {0}, C = 256, M = 16, P = 256, T = 64, OV = 16;
+    int hasbox = 0;
+    double step = 0.75, um = 9.362;
+    for (int i = 6; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--box") && i + 6 < argc) {
+            for (int k = 0; k < 6; k++) box[k] = atoll(argv[i + 1 + k]);
+            hasbox = 1, i += 6;
+            continue;
+        }
+        if (i + 1 >= argc) return fprintf(stderr, "mega infer2: %s needs a value\n", a), 2;
+        const char *v = argv[++i];
+        if (!strcmp(a, "--cube")) C = atoll(v);
+        else if (!strcmp(a, "--margin")) M = atoll(v);
+        else if (!strcmp(a, "--p")) P = atoll(v);
+        else if (!strcmp(a, "--step")) step = atof(v);
+        else if (!strcmp(a, "--sr-tile")) T = atoll(v);
+        else if (!strcmp(a, "--sr-ov")) OV = atoll(v);
+        else if (!strcmp(a, "--cubes")) cf = v;
+        else if (!strcmp(a, "--um")) um = atof(v);
+        else return fprintf(stderr, "mega infer2: unknown %s\n", a), 2;
+    }
+    const int64_t CMAX = (int64_t)floor(2500.0 / um), K = C - 2 * M;
+    if (C > CMAX || K < 8 || M < 0 || P % 32 || T % 4 || OV < 0 || OV >= T || step <= 0 || step > 1)
+        return fprintf(stderr, "mega infer2: --cube %lld (<= %lld: 2.5 mm at %.3f um) less 2 x --margin %lld must leave a core; --p a multiple of 32; "
+                               "--sr-tile a multiple of 4 over --sr-ov; 0 < --step <= 1\n", (long long)C, (long long)CMAX, um, (long long)M), 2;
+    nt_arr *a = nt_arr_open(zp);
+    if (!a) return fprintf(stderr, "mega infer2: %s: %s\n", zp, nt_data_error()), 1;
+    int64_t sh[3];
+    nt_arr_shape(a, sh);
+    if (!hasbox) box[3] = sh[0], box[4] = sh[1], box[5] = sh[2];
+    for (int k = 0; k < 3; k++)
+        if (box[k] < 0 || box[3 + k] < 1 || box[k] + box[3 + k] > sh[k]) return fprintf(stderr, "mega infer2: --box outside the array\n"), 2;
+    const int64_t *n = box + 3, N = n[0] * n[1] * n[2];
+    int64_t nk[3];
+    for (int k = 0; k < 3; k++) nk[k] = (n[k] + K - 1) / K;
+    /* the cores to run */
+    const int64_t NK = nk[0] * nk[1] * nk[2];
+    uint8_t *want = calloc((size_t)NK, 1);
+    if (cf) {
+        FILE *f = fopen(cf, "r");
+        if (!f) return fprintf(stderr, "mega infer2: --cubes %s: cannot read\n", cf), 1;
+        long long z, y, x;
+        while (fscanf(f, "%lld %lld %lld", &z, &y, &x) == 3)
+            if (z >= 0 && y >= 0 && x >= 0 && z < nk[0] && y < nk[1] && x < nk[2]) want[(z * nk[1] + y) * nk[2] + x] = 1;
+        fclose(f);
+    } else memset(want, 1, (size_t)NK);
+    int64_t nwant = 0;
+    for (int64_t i = 0; i < NK; i++) nwant += want[i];
+    uint8_t *out = calloc((size_t)N, 1);
+    const int64_t S2 = 4 * T, T3 = T * T * T, P3 = P * P * P;
+    float *tin = nt_host_alloc(sizeof(float) * (size_t)T3), *tout = nt_host_alloc(sizeof(float) * (size_t)(S2 * S2 * S2));
+    float *xw = nt_host_alloc(sizeof(float) * (size_t)P3), *yw = nt_host_alloc(sizeof(float) * (size_t)P3), *gw = malloc(sizeof(float) * (size_t)P3);
+    uint8_t *uw = malloc((size_t)P3);
+    float *hn = malloc(sizeof *hn * (size_t)S2);
+    for (int64_t i = 0; i < S2; i++) hn[i] = fmaxf((float)(0.5 - 0.5 * cos(2 * M_PI * (double)i / (double)(S2 - 1))), 1e-3f);
+    {
+        const double sg = (double)P / 8, c = (double)(P - 1) / 2;
+        for (int64_t z = 0; z < P; z++)
+            for (int64_t y = 0; y < P; y++)
+                for (int64_t x = 0; x < P; x++)
+                    gw[(z * P + y) * P + x] = (float)fmax(exp(-((z - c) * (z - c) + (y - c) * (y - c) + (x - c) * (x - c)) / (2 * sg * sg)), 1e-6);
+    }
+    printf("mega infer2: %s, %lld x %lld x %lld at %.3f um; cubes <= %lld (rule %lld = 2.5 mm), cores %lld, %lld of %lld cores to run; sr4 %s tiles %lld "
+           "(overlap %lld); mega2 %s P %lld step %.2f\n", zp, (long long)n[0], (long long)n[1], (long long)n[2], um, (long long)C, (long long)CMAX,
+           (long long)K, (long long)nwant, (long long)NK, srck, (long long)T, (long long)OV, ck, (long long)P, step);
+    fflush(stdout);
+    const double t0 = now();
+    double tsr = 0, tm2 = 0, tcpu = 0;
+    int64_t ntile = 0, nwin = 0, ncube = 0, nskip = 0, cmax[3] = {0};
+    int loaded = 0;
+    float *rd = nullptr;
+    for (int64_t kz = 0; kz < nk[0]; kz++)
+        for (int64_t ky = 0; ky < nk[1]; ky++)
+            for (int64_t kx = 0; kx < nk[2]; kx++) {
+                if (!want[(kz * nk[1] + ky) * nk[2] + kx]) continue;
+                const double tc0 = now();
+                /* the core (box coordinates) and its cube (array coordinates, clipped) */
+                const int64_t k0[3] = {kz * K, ky * K, kx * K};
+                int64_t kn[3], c0[3], cn[3];
+                for (int k = 0; k < 3; k++) {
+                    kn[k] = n[k] - k0[k] < K ? n[k] - k0[k] : K;
+                    const int64_t lo = box[k] + k0[k] - M, hi = box[k] + k0[k] + kn[k] + M;
+                    c0[k] = lo < 0 ? 0 : lo, cn[k] = (hi > sh[k] ? sh[k] : hi) - c0[k];
+                    if (cn[k] > CMAX) return fprintf(stderr, "mega infer2: WINDOW RULE: cube axis %d of %lld voxels > %lld\n", k, (long long)cn[k], (long long)CMAX), 3;
+                    cmax[k] = cn[k] > cmax[k] ? cn[k] : cmax[k];
+                }
+                const int64_t cN = cn[0] * cn[1] * cn[2];
+                rd = realloc(rd, sizeof *rd * (size_t)cN);
+                /* the one read: everything this cube's prediction sees */
+                if (nt_arr_read(a, (int64_t[]){c0[0], c0[1], c0[2], cn[0], cn[1], cn[2]}, NT_D_F32, rd))
+                    return fprintf(stderr, "mega infer2: read: %s\n", nt_data_error()), 1;
+                double sf = 0, qf = 0, sa = 0, qa = 0;
+                int64_t nfg = 0, nfgk = 0;
+                for (int64_t z = 0; z < cn[0]; z++)
+                    for (int64_t y = 0; y < cn[1]; y++)
+                        for (int64_t x = 0; x < cn[2]; x++) {
+                            const double v = rd[(z * cn[1] + y) * cn[2] + x];
+                            sa += v, qa += v * v;
+                            if (v > 0) {
+                                sf += v, qf += v * v, nfg++;
+                                const int64_t az = c0[0] + z - box[0] - k0[0], ay = c0[1] + y - box[1] - k0[1], ax = c0[2] + x - box[2] - k0[2];
+                                nfgk += az >= 0 && az < kn[0] && ay >= 0 && ay < kn[1] && ax >= 0 && ax < kn[2];
+                            }
+                        }
+                if ((double)nfgk < 1e-3 * (double)(kn[0] * kn[1] * kn[2])) { nskip++; continue; }
+                const int fg = nfg > 1000;
+                const double nn = fg ? (double)nfg : (double)cN, mu = (fg ? sf : sa) / nn, sd = fmax(sqrt(fmax((fg ? qf : qa) / nn - mu * mu, 0)), 1e-6);
+                /* sr4 over the cube: scrollsr upscale's tiles, Hann blend, then its u8 pass */
+                const int64_t dp[3] = {cn[0] > T ? cn[0] : T, cn[1] > T ? cn[1] : T, cn[2] > T ? cn[2] : T};
+                const int64_t fs[3] = {4 * dp[0], 4 * dp[1], 4 * dp[2]}, os[3] = {4 * cn[0], 4 * cn[1], 4 * cn[2]};
+                int nt3[3];
+                int64_t *st3[3];
+                float *W[3];
+                for (int k = 0; k < 3; k++) {
+                    st3[k] = starts(dp[k], T, T - OV, &nt3[k]);
+                    W[k] = calloc((size_t)fs[k], sizeof *W[k]);
+                    for (int i = 0; i < nt3[k]; i++)
+                        for (int64_t o = 0; o < S2; o++) W[k][4 * st3[k][i] + o] += hn[o];
+                }
+                float *F = calloc((size_t)(fs[0] * fs[1] * fs[2]), sizeof *F);
+                if (!F) return fprintf(stderr, "mega infer2: out of host memory (4x cube)\n"), 1;
+                double tg = 0;
+                for (int iz = 0; iz < nt3[0]; iz++)
+                    for (int iy = 0; iy < nt3[1]; iy++)
+                        for (int ix = 0; ix < nt3[2]; ix++) {
+                            const int64_t z0 = st3[0][iz], y0 = st3[1][iy], x0 = st3[2][ix];
+                            for (int64_t z = 0; z < T; z++)
+                                for (int64_t y = 0; y < T; y++)
+                                    for (int64_t x = 0; x < T; x++)
+                                        tin[(z * T + y) * T + x] =
+                                            (float)((rd[(reflect(z0 + z, cn[0]) * cn[1] + reflect(y0 + y, cn[1])) * cn[2] + reflect(x0 + x, cn[2])] - mu) / sd);
+                            for (int rep = 0; rep < 1 + !loaded; rep++) {
+                                const double ts = now();
+                                nt_step_begin();
+                                nt_out(sr4_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, tin)), tout);
+                                nt_step_end();
+                                tg += now() - ts;
+                                if (!loaded) {   /* the parameters exist now: both nets' weights, then the tile again */
+                                    nt_step_begin();
+                                    uint8_t *z8 = calloc((size_t)P3, 1);
+                                    float *zf = nt_host_alloc(sizeof(float) * (size_t)P3);
+                                    unet2_norm(z8, P3, zf);
+                                    nt_mega2_out mo;
+                                    nt_out(nt_sum_all(unet2_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, P, P, P}, zf), &mo)), yw);
+                                    nt_step_end();
+                                    free(z8);
+                                    if (nt_load(srck)) return fprintf(stderr, "mega infer2: %s: cannot load\n", srck), 1;
+                                    if (nt_load(ck)) return fprintf(stderr, "mega infer2: %s: cannot load\n", ck), 1;
+                                    loaded = 1;
+                                    printf("mega infer2: %d sr4 parameters, %.2fM mega2 parameters; first tile + window %.1f s (load + compile)\n", SP.n,
+                                           (double)unet2_count() / 1e6, now() - t0);
+                                    fflush(stdout);
+                                    rep = -1;   /* (run the tile again with the loaded weights; loaded now: once) */
+                                    tg = 0;
+                                    continue;
+                                }
+                            }
+                            ntile++;
+                            par_for_z(S2, tadd_range, &(tadd_j){F, tout, hn, S2, {fs[0], fs[1], fs[2]}, {4 * z0, 4 * y0, 4 * x0}});
+                        }
+                tsr += tg;
+                double *m1 = calloc((size_t)fs[0], sizeof *m1), *m2 = calloc((size_t)fs[0], sizeof *m2);
+                /* (F holds fs^3; the cube's 4x output is its [0, os) corner: compact it to os^3 as it is normalised) */
+                if (os[1] != fs[1] || os[2] != fs[2])
+                    for (int64_t z = 0; z < os[0]; z++)
+                        for (int64_t y = 0; y < os[1]; y++) memmove(F + (z * os[1] + y) * os[2], F + (z * fs[1] + y) * fs[2], sizeof *F * (size_t)os[2]);
+                par_for_z(os[0], srnorm_range, &(srnorm_j){F, {W[0], W[1], W[2]}, {os[0], os[1], os[2]}, m1, m2});
+                double s1 = 0, s2 = 0;
+                for (int64_t z = 0; z < os[0]; z++) s1 += m1[z], s2 += m2[z];
+                const int64_t oN = os[0] * os[1] * os[2];
+                const double om = s1 / (double)oN, osd = fmax(sqrt(fmax(s2 / (double)oN - om * om, 0)), 1e-6);
+                uint8_t *U = malloc((size_t)oN);
+                par_for(oN, sru8_range, &(sru8_j){F, U, oN, om, osd, sd, mu});
+                free(F), free(m1), free(m2);
+                for (int k = 0; k < 3; k++) free(st3[k]), free(W[k]);
+                /* mega2's windows over the 4x cube, their ink summed into the cube's 9 um voxels */
+                double *num = calloc((size_t)cN, sizeof *num), *den = calloc((size_t)cN, sizeof *den);
+                int64_t wn[3], wp[3][64];
+                for (int k = 0; k < 3; k++) {
+                    wn[k] = os[k] <= P ? 1 : (int64_t)ceil((double)(os[k] - P) / ((double)P * step)) + 1;
+                    if (wn[k] > 64) return fprintf(stderr, "mega infer2: too many windows\n"), 1;
+                    for (int64_t i = 0; i < wn[k]; i++) wp[k][i] = wn[k] > 1 ? (int64_t)llround((double)i * (double)(os[k] - P) / (double)(wn[k] - 1)) : 0;
+                }
+                double tw = 0;
+                for (int64_t iz = 0; iz < wn[0]; iz++)
+                    for (int64_t iy = 0; iy < wn[1]; iy++)
+                        for (int64_t ix = 0; ix < wn[2]; ix++) {
+                            const int64_t o[3] = {wp[0][iz], wp[1][iy], wp[2][ix]};
+                            par_for_z(P, wget_range, &(wget_j){U, uw, P, {os[0], os[1], os[2]}, {o[0], o[1], o[2]}});
+                            int64_t nz = 0;
+                            for (int64_t i = 0; i < P3; i++) nz += uw[i] != 0;
+                            if (!nz) continue;
+                            unet2_norm(uw, P3, xw);
+                            const double ts = now();
+                            nt_step_begin();
+                            nt_mega2_out mo;
+                            nt h = unet2_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, P, P, P}, xw), &mo);
+                            nt_out(nt_sigmoid(nt_slice(h, (int64_t[]){0, U2_INK, 0, 0, 0}, (int64_t[]){1, U2_INK + 1, P, P, P})), yw);
+                            nt_step_end();
+                            tw += now() - ts, nwin++;
+                            par_for_z(cn[0], wacc_range, &(wacc_j){num, den, yw, gw, P, {os[0], os[1], os[2]}, {cn[0], cn[1], cn[2]}, {o[0], o[1], o[2]}});
+                        }
+                tm2 += tw;
+                /* the core into the output */
+                for (int64_t z = 0; z < kn[0]; z++)
+                    for (int64_t y = 0; y < kn[1]; y++)
+                        for (int64_t x = 0; x < kn[2]; x++) {
+                            const int64_t cz = box[0] + k0[0] + z - c0[0], cy = box[1] + k0[1] + y - c0[1], cx = box[2] + k0[2] + x - c0[2];
+                            const int64_t ci = (cz * cn[1] + cy) * cn[2] + cx;
+                            const double v = den[ci] > 0 ? num[ci] / den[ci] : 0;
+                            out[((k0[0] + z) * n[1] + k0[1] + y) * n[2] + k0[2] + x] = (uint8_t)lround(fmin(fmax(v, 0), 1) * 255);
+                        }
+                free(num), free(den), free(U);
+                ncube++;
+                tcpu += now() - tc0 - tg - tw;
+                printf("mega infer2: cube %lld %lld %lld (%lld x %lld x %lld at %lld %lld %lld): sr4 %d tiles %.1f s, mega2 %lld^3 -> windows %.1f s, "
+                       "cpu %.1f s; %lld of %lld cubes, %.0f s\n", (long long)kz, (long long)ky, (long long)kx, (long long)cn[0], (long long)cn[1],
+                       (long long)cn[2], (long long)c0[0], (long long)c0[1], (long long)c0[2], nt3[0] * nt3[1] * nt3[2], tg, (long long)os[0], tw,
+                       now() - tc0 - tg - tw, (long long)(ncube + nskip), (long long)nwant, now() - t0);
+                fflush(stdout);
+            }
+    nt_arr_close(a);
+    if (wfile(od, "ink.u8.zst", out, (size_t)N)) return 1;
+    char b[1024];
+    const int m = snprintf(b, sizeof b,
+                           "{\"ckpt\": \"%s\", \"sr4\": \"%s\", \"zarr\": \"%s\", \"origin\": [%lld, %lld, %lld], \"shape\": [%lld, %lld, %lld], \"cube\": %lld, "
+                           "\"margin\": %lld, \"cube_max\": [%lld, %lld, %lld], \"rule_max\": %lld, \"p\": %lld, \"step\": %g, \"sr_tile\": %lld, \"sr_ov\": %lld, "
+                           "\"cubes\": %lld, \"skipped\": %lld, \"windows\": %lld, \"s\": %.1f}\n",
+                           ck, srck, zp, (long long)box[0], (long long)box[1], (long long)box[2], (long long)n[0], (long long)n[1], (long long)n[2], (long long)C,
+                           (long long)M, (long long)cmax[0], (long long)cmax[1], (long long)cmax[2], (long long)CMAX, (long long)P, step, (long long)T,
+                           (long long)OV, (long long)ncube, (long long)nskip, (long long)nwin, now() - t0);
+    if (wfile(od, "infer.json", b, (size_t)m)) return 1;
+    printf("mega infer2: %lld cubes (%lld skipped: no data), %lld sr4 tiles %.1f s, %lld mega2 windows %.1f s, cpu %.1f s; %.1f s in all; largest cube "
+           "%lld x %lld x %lld <= %lld: window rule held\n", (long long)ncube, (long long)nskip, (long long)ntile, tsr, (long long)nwin, tm2, tcpu, now() - t0,
+           (long long)cmax[0], (long long)cmax[1], (long long)cmax[2], (long long)CMAX);
+    free(out), free(want), free(rd), free(hn), free(gw), free(uw);
+    return 0;
+}
