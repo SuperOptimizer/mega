@@ -735,34 +735,44 @@ int cmd_distill(int argc, char **argv)
     fflush(stdout);
     pthread_t *th = malloc(sizeof *th * (size_t)nw);
     for (int i = 0; i < nw; i++) pthread_create(&th[i], nullptr, dworker, (void *)(intptr_t)i);
-    double t0 = now(), sl[3] = {0}, tw = 0;
+    double t0 = now(), sl[3] = {0}, tw = 0, th_ = 0, tdp = 0, tst = 0, tse = 0;   /* (per 50 steps: host prep, dprep, student trace, student step end) */
     int ns = 0;
     const int dry = getenv("MCUDA_DRY") && *getenv("MCUDA_DRY") && strcmp(getenv("MCUDA_DRY"), "0");
     for (int it = (int)opt.t; it < steps; it++) {
         const double tq = now();
         dsamp s = dtake(0);
-        tw += now() - tq;
+        const double tp0 = now();
+        tw += tp0 - tq;
         unet2_norm(s.a, P3, xa), unet2_norm(s.b, T3, xb), wsm_norm(s.b, T3, xt);
         if (DDV) mad_norm(s.b, T3, xd);
         for (int64_t i = 0; i < T3; i++) fg[i] = s.b[i] != 0;
         const double w = it < 1000 ? (it + 1) / 1000.0 : 1, f = (double)(it > 1000 ? it - 1000 : 0) / fmax(steps - 1000, 1);
         opt.lr = lr * w * (0.02 + 0.98 * 0.5 * (1 + cos(M_PI * f)));
         const uint64_t aseed = seed * 0x9e3779b97f4a7c15ull + (uint64_t)it;
+        const double tp1 = now();
+        th_ += tp1 - tp0;
         nt_step_begin();
         dprep(xt, fg, xd, it & 1, aon ? ac : nullptr, aseed, s.a, s.b);
         nt_step_end();
+        const double tp2 = now();
+        tdp += tp2 - tp1;
         nt_step_begin();
         nt L = dgraph(xa, xb, xt, fg, it & 1, proj, wh, &lt, &lh, aon ? ac : nullptr, aseed, s.a, s.b, xd, proj2, wdv, &ld);
         nt_grad(L, np, p, g);
         nt_opt_step(&opt, g);
         nt_out(lt, lv), nt_out(lh, lv + 1);
         if (DDV) nt_out(ld, lv + 2);
+        const double tp3 = now();
         nt_step_end();
+        tst += tp3 - tp2, tse += now() - tp3;
         free(s.a), free(s.b);
         if (isfinite(lv[0]) && isfinite(lv[1]) && (!DDV || isfinite(lv[2]))) sl[0] += lv[0], sl[1] += lv[1], sl[2] += DDV ? lv[2] : 0, ns++;
         if ((it + 1) % 50 == 0) {
             printf("step %d: tok %.4f head %.4f dv %.4f lr %.3g | %.0f ms/step (wait %.0f) | %lld blocks %.1f GB\n", it + 1, sl[0] / fmax(ns, 1), sl[1] / fmax(ns, 1),
                    sl[2] / fmax(ns, 1), opt.lr, (now() - t0) * 20, tw * 20, (long long)dblocks, (double)dbytes / 1e9);
+            printf("  step parts (ms/step): host prep %.0f, teachers (dprep, begin..end) %.0f, student trace %.0f, student step end %.0f\n", th_ * 20, tdp * 20,
+                   tst * 20, tse * 20);
+            th_ = tdp = tst = tse = 0;
             {   /* (the loader by stage, per sample made, worker time: worker time / workers is the rate it can feed) */
                 const double ns_ = (double)(dsamples > 0 ? dsamples : 1);
                 printf("  data: %lld samples, per sample (worker ms): fetch %.0f, view a resample + view b %.0f, degrade + u8 %.0f, queue full %.0f\n",
