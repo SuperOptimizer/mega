@@ -23,6 +23,7 @@ int qmatch_lut(nt_arr *a, const int64_t o[3], const int64_t n[3], const char *re
    loaded on the first) */
 void teacher_run(const char *ckpt, const float *x, int64_t T, float *out);
 int cmd_pair(int argc, char **argv);
+int cmd_unet2(int argc, char **argv);   /* src/distill.c */
 int cmd_feed(int argc, char **argv);
 /* writes DIR/NAME; zstd-compressed when NAME ends .zst */
 int wfile(const char *dir, const char *name, const void *b, size_t n);
