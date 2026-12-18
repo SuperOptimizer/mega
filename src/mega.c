@@ -1058,14 +1058,14 @@ static int cmd_ft(int argc, char **argv)
         else return fprintf(stderr, "mega ft: unknown %s\n", a), 2;
     }
     const double tstart = now();
-    ftitem it[64];
-    int ni = 0, nexcl = 0, npend = 0;
+    ftitem *it = nullptr;   /* (grown as lines come: a fixed 64 dropped every item past the 64th without a word, 12-13..12-17) */
+    int nit = 0, ni = 0, nexcl = 0, npend = 0;
     char *al = nullptr;   /* (OUTDIR/allow.txt: every source's verdict) */
     size_t al_n = 0;
     double wsum = 0;
     FILE *f = fopen(argv[3], "r");
     if (!f) return fprintf(stderr, "mega ft: cannot read %s\n", argv[3]), 1;
-    for (char ln[4096]; fgets(ln, sizeof ln, f) && ni < 64;) {
+    for (char ln[4096]; fgets(ln, sizeof ln, f);) {
         if (ln[0] == '#' || ln[0] == '\n') continue;
         char nm[64], ctp[1024], tgp[1024], cfp[1024], enc[16], src[512] = "-", why[512];
         double w;
@@ -1076,6 +1076,7 @@ static int cmd_ft(int argc, char **argv)
             if (av == ALLOW_EXCLUDED) { fprintf(stderr, "mega ft: allow: %s EXCLUDED (%s): %s\n", nm, src, why), nexcl++; continue; }
             if (av == ALLOW_PENDING) fprintf(stderr, "mega ft: allow: WARNING %s uses a pending source: %s\n", nm, why), npend++;
         }
+        if (ni == nit && !(it = realloc(it, sizeof *it * (size_t)(nit = nit ? 2 * nit : 64)))) return fprintf(stderr, "mega ft: out of memory\n"), 1;
         ftitem *t = &it[ni];
         memset(t, 0, sizeof *t);
         snprintf(t->name, sizeof t->name, "%s", nm), t->w = w, t->irt = !strcmp(enc, "irt");
@@ -1090,6 +1091,7 @@ static int cmd_ft(int argc, char **argv)
     }
     fclose(f);
     if (!ni) return fprintf(stderr, "mega ft: no items\n"), 1;
+    fprintf(stderr, "mega ft: %d items used, %d excluded, %d pending\n", ni, nexcl, npend);
     mkdir(out, 0777);
     mega_set_base(ckpt);
     {   /* (the base's source; the up-res pairs' are checked where they load) */
