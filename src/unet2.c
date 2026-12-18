@@ -32,9 +32,11 @@ static nt u2par(void *ctx, const char *name, int rank, const int64_t *sh, int in
     return p;
 }
 /* mega2's training precision (12-18): q3 (fp8 convs, bf16 stores and master, 8-bit AdamW) with fp4 storage only (mx4 activations
-   stored, fp8 compute: NWC_MXF4=0, weight grads fp8); MEGA2_PREC=off: none of it; any of the variables set wins */
+   stored, fp8 compute: NWC_MXF4=0, weight grads fp8); MEGA2_PREC=off: none of it; any of the variables set wins. Also (any precision)
+   NWC_WGQ_ZCAP=1G. */
 void unet2_prec_defaults(void)
 {
+    setenv("NWC_WGQ_ZCAP", "1G", 0);   /* (the weight-gradient workspace split along z past 1 GB: ~0.7 GB less at P512, no step time; VRAM agent 12-18) */
     const char *e = getenv("MEGA2_PREC");
     if (e && !strcmp(e, "off")) return;
     static const char *kv[][2] = {{"NWC_STORE_BF16", "100"}, {"NWC_MASTER_BF16", "1"}, {"NWC_ADAMW8", "1"}, {"NWC_CONV_FP8", "1"},
