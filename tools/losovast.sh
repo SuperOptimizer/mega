@@ -7,6 +7,8 @@ set -u
 I=$1 TAG=$2; shift 2; FOLDS=${*:-F1667 FP4 F0139 H1667}
 V=/data/mega/loso/vast R=/data/mega/loso SHA=${SHA:-}
 [ -n "$SHA" ] || { echo "losovast: SHA= the pushed mega commit"; exit 2; }
+# (coord needs the full id: an abbreviated one does not fetch - jobs 756/757)
+case $SHA in ????????????????????????????????????????) ;; *) git -C /data/mega/mega-dev fetch -q origin && SHA=$(git -C /data/mega/mega-dev rev-parse "$SHA^{commit}") || exit 2 ;; esac
 run() {
   F=$1 W=$V/$TAG-$1; mkdir -p $W; cd $W || return
   sed 's#\t/data/mega/#\t#g' $I > items.rel.tsv; cp $V/packs.txt packs.txt
