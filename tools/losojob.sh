@@ -31,7 +31,7 @@ MEGA_BASE_SRC=$BS env $FE build/mega ft $C $O/items.tsv $O --side 192 --steps 15
   --ckpt-min 30 --seed 8 > r/$N-ft.log 2>&1
 echo "$N: ft rc $? $(($(date +%s) - t1)) s; $(grep "^mega ft wall" r/$N-ft.log | tail -1 | cut -c1-120)"
 C2=$O/ft-00001500.nwc; [ -f $C2 ] || { echo "$N: no checkpoint"; tail -5 r/$N-ft.log; tar czf r.tgz r; exit 1; }
-echo "$N: checkpoint md5 $(md5sum < $C2 | cut -c1-16), items used $(grep -vc '^#' $O/items.tsv), $(grep -m1 'item(s) or pair(s) excluded' r/$N-ft.log | cut -c1-80)"
+echo "$N: checkpoint md5 $(md5sum < $C2 | cut -c1-16), $(grep -vc '^#' $O/items.tsv) item lines, $(grep -m1 'items used' r/$N-ft.log | cut -c10-80)"
 inf() { mkdir -p $1/pred-$N; build/mega infer $C2 $1/vol9.zarr $1/pred-$N > r/$N-inf-$(basename $1).log 2>&1 || { echo "$N: infer $1 failed"; tail -3 r/$N-inf-$(basename $1).log; }
   echo "$N: pred $(basename $1) md5 $(md5sum < $1/pred-$N/ink.u8.zst | cut -c1-16)" >> r/$N-hashes.txt; }
 B=$MD/loso/bins
