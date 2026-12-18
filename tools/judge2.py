@@ -33,7 +33,7 @@ def rd(p): return np.frombuffer(subprocess.run(["zstd", "-dqc", p], capture_outp
 
 def wz(p, v):
     from numcodecs import Blosc
-    z = zarr.open(p, mode="w", shape=v.shape, chunks=(128, 128, 128), dtype="u1", compressor=Blosc(cname="zstd", clevel=5, shuffle=Blosc.BITSHUFFLE))
+    z = zarr.open(p, mode="w", shape=v.shape, chunks=(128, 128, 128), dtype="u1", compressor=Blosc(cname="zstd", clevel=5, shuffle=Blosc.BITSHUFFLE), zarr_format=2)
     z[:] = v
 
 def rows(d): 
