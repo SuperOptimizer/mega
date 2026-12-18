@@ -7,6 +7,8 @@
 # 46527 (PHerc1667's degraded boxes left out: its labels peak > 8 voxels off, tools/ink9check.py, 2026-12-14); each item's k 2
 # AUC also to /data/mega/val/NAME.items.txt (the two scrolls disagree: pooled hides it).
 # Predictions go to <item>/pred-NAME; the table to /data/mega/val/NAME.txt. INFER_ARGS: added to `mega infer` (e.g. "--step 0.75").
+# INFER=infer2 (G4, the prize-legal pipeline): `mega infer2 CKPT SR4 ...` (SR4: sr4's .nwc, default /home/forrest/fast/mega/sr4r1/last.nwc)
+# over the cores holding labelled surface points (tools/i2cubes.py, I2CORE = the core, default 224), the rest 0; INFER_ARGS go to infer2.
 # Precision: mega infer's default (fp8 activations, data/prec-infer.set, from 2026-12-14; MEGA_INFER_PREC=bf16 for the old harness numbers).
 set -u
 export MCUDA_DRIVER=${MCUDA_DRIVER:-libcuda}   # (mega pinned to libcuda while nvrm's canary runs beside gnome-shell: a238, 2026-12-14)
@@ -21,7 +23,14 @@ run() {   # run ITEMDIR
     for try in 1 2 3; do   # (gpurun's health preflight refuses a GPU while a process holding it sits in D state, e.g. desk disk contention:
                            # up to 3 tries, 2 min apart, each refusal logged)
         # shellcheck disable=SC2086
+        if [ "${INFER:-infer}" = infer2 ]; then
+            nice $PY tools/i2cubes.py "$1" "$1/pred-$N/cubes.txt" --core "${I2CORE:-224}"   # (I2CORE: --cube less 2 x --margin when INFER_ARGS change them)
+            # shellcheck disable=SC2086
+            o=$($G systemd-run --user --scope -q -p MemoryMax=60G build/mega infer2 "$C" "${SR4:-/home/forrest/fast/mega/sr4r1/last.nwc}" "$1/vol9.zarr" "$1/pred-$N" --cubes "$1/pred-$N/cubes.txt" ${INFER_ARGS:-} 2>&1)
+            printf "%s\n" "$o" > "$1/pred-$N/infer2.log"
+        else
         o=$($G systemd-run --user --scope -q -p MemoryMax=60G build/mega infer "$C" "$1/vol9.zarr" "$1/pred-$N" ${INFER_ARGS:-} 2>&1)
+        fi
         printf "%s\n" "$o" | grep -E "^mega|^gpurun: gpu"
         [ -s "$1/pred-$N/ink.u8.zst" ] && break
         printf "%s\n" "$o" | grep -q "refused by the health preflight" || break

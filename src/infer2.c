@@ -401,6 +401,7 @@ int cmd_infer2(int argc, char **argv)
                 uint8_t *U = malloc((size_t)oN);
                 par_for(oN, sru8_range, &(sru8_j){F, U, oN, om, osd, sd, mu});
                 free(F), free(m1), free(m2);
+                if (!ncube && getenv("MEGA_I2_DUMP")) wfile(getenv("MEGA_I2_DUMP"), "sr0.u8", U, (size_t)oN);   /* (the first cube's sr4: the check) */
                 for (int k = 0; k < 3; k++) free(st3[k]), free(W[k]);
                 /* mega2's windows over the 4x cube, their ink summed into the cube's 9 um voxels */
                 double *num = calloc((size_t)cN, sizeof *num), *den = calloc((size_t)cN, sizeof *den);
