@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "unet2.h"
 
 static struct { nt p; char *name; } *REG;
@@ -39,6 +40,16 @@ void unet2_prec_defaults(void)
     static const char *kv[][2] = {{"NWC_STORE_BF16", "100"}, {"NWC_MASTER_BF16", "1"}, {"NWC_ADAMW8", "1"}, {"NWC_CONV_FP8", "1"},
                                   {"NWC_ACT", "mx4"}, {"NWC_MXF4", "0"}, {"NWC_WG_FMT", "fp8"}};
     for (size_t i = 0; i < sizeof kv / sizeof *kv; i++) setenv(kv[i][0], kv[i][1], 0);
+    /* (q3's site table: data/prec-ft-88888.set beside build/mega; a graph it has no line for gets nwc's rules) */
+    char ex[1024], ps[1100];
+    const ssize_t n = readlink("/proc/self/exe", ex, sizeof ex - 1);
+    if (n > 0 && !getenv("NWC_PREC_SET")) {
+        ex[n] = 0;
+        char *sl = strrchr(ex, '/');
+        if (sl) *sl = 0;
+        snprintf(ps, sizeof ps, "%s/../data/prec-ft-88888.set", ex);
+        if (!access(ps, R_OK)) setenv("NWC_PREC_SET", ps, 0);
+    }
     printf("mega2 precision: q3 + fp4 store-only (MEGA2_PREC=off: none)\n");
 }
 const nt_mega2_cfg *unet2_cfg(void)

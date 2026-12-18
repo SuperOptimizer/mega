@@ -435,6 +435,12 @@ int cmd_ft2(int argc, char **argv)
            (long long)P, nr, FTSV, init, (double)unet2_count() / 1e6, lr0, lr1, warm, steps, (long long)opt.t, FC.geo_p, FC.int_p, FC.rc_p, FC.il_p, FC.inv_p, FC.blank_p);
     fflush(stdout);
     if (vtsv && f2val_make(vtsv, vn)) return 1;
+    if (VN && opt.t >= steps) {   /* (scoring only: INIT or OUTDIR's last.nwc at or past --steps, e.g. --steps 0) */
+        f2val((int)opt.t);
+        nt_opt_free(&opt);
+        nt_free_all();
+        return 0;
+    }
     pthread_t *th = malloc(sizeof *th * (size_t)nw);
     for (int i = 0; i < nw; i++) pthread_create(&th[i], nullptr, f2worker, nullptr);
     float *lv = nt_host_alloc(sizeof(float));
