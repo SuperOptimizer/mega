@@ -24,13 +24,14 @@ typedef struct {
     float crush_p, elastic_p;      /* within it, each stage's probability */
     float klo, khi, jlo, jhi;      /* crush squash factor and void spacing ratio ranges (mega ft's milder values) */
     int lat;                       /* the lattice: exact pulls every lat fine voxels (8) */
+    double max_box;                /* a deform whose source box exceeds max_box P on an axis is redrawn (1.6: the read and worker memory) */
     float int_p, rc_p, il_p, inv_p, blank_p;   /* intensity, RandConv, illumination, inversion, blank-box probabilities */
     int rc_dlo, rc_dhi;            /* RandConv's dilation range, fine voxels (4..8: 9 um's 1..2 x 4) */
     double il_cell;                /* illumination gain field: node spacing, fine voxels (256: 9 um's 64 at S 192 x 4) */
     int flips;                     /* the 32 flip / transpose codes of mega ft */
 } aug2_cfg;
-aug2_cfg aug2_cfg_default(void);   /* geo_p 0 (off), crush .5 elastic .5, k 1.1..1.5, j 0.25..0.7, lat 8, int .5 rc .3 il .3 inv 0
-                                      blank 0, rc 4..8, il_cell 256, flips 1, s 4 */
+aug2_cfg aug2_cfg_default(void);   /* geo_p 0 (off), crush .5 elastic .5, k 1.1..1.5, j 0.25..0.7, lat 8, max_box 1.6, int / rc / il / inv /
+                                      blank 0 (the caller's recipe sets them), rc 4..8, il_cell 256, flips 1, s 4 */
 
 typedef struct {
     int on;                        /* 1: a deform; 0: read the crop plainly */

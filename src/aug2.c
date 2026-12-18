@@ -3,13 +3,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <zstd.h>
+#include "nt_data.h"
 #include "aug2.h"
 #include "resenc.h"
 
 aug2_cfg aug2_cfg_default(void)
 {
-    return (aug2_cfg){.s = 4, .geo_p = 0, .crush_p = .5f, .elastic_p = .5f, .klo = 1.1f, .khi = 1.5f, .jlo = .25f, .jhi = .7f, .lat = 8,
+    return (aug2_cfg){.s = 4, .geo_p = 0, .crush_p = .5f, .elastic_p = .5f, .klo = 1.1f, .khi = 1.5f, .jlo = .25f, .jhi = .7f, .lat = 8, .max_box = 1.6,
                       .rc_dlo = 4, .rc_dhi = 8, .il_cell = 256, .flips = 1};
 }
 
@@ -76,6 +78,8 @@ int aug2_geo_make(const aug2_cfg *c, uint64_t seed, const aug_vol *coarse, const
     dc.crush_p = c->crush_p, dc.elastic_p = c->elastic_p, dc.crush.klo = c->klo, dc.crush.khi = c->khi, dc.crush.jlo = c->jlo, dc.crush.jhi = c->jhi;
     const int Pc = (int)nc + 32;
     aug_ct ctx = aug_ct_for(coarse, cc, Pc);
+    const double uo[3] = {(double)q[0], (double)q[1], (double)q[2]};
+    const int64_t od[3] = {P, P, P};
     deform D;
     int ok = 0;
     for (int tr = 0; tr < 4 && !ok; tr++) {
@@ -92,12 +96,13 @@ int aug2_geo_make(const aug2_cfg *c, uint64_t seed, const aug_vol *coarse, const
             in += inside, all++;
         }
         ok = all && (double)in >= .9 * (double)all;
+        if (ok) {   /* (and a source box the workers can hold: squash + bends can pull from ~2 P) */
+            aug_deform_src_box_s(&D, s, uo, od, g->lo, g->hi);
+            for (int a = 0; a < 3; a++) ok &= (double)(g->hi[a] - g->lo[a]) <= c->max_box * (double)P;
+        }
         if (!ok) deform_free(&D);
     }
     if (!ok) return 0;
-    const double uo[3] = {(double)q[0], (double)q[1], (double)q[2]};
-    const int64_t od[3] = {P, P, P};
-    aug_deform_src_box_s(&D, s, uo, od, g->lo, g->hi);
     for (int a = 0; a < 3; a++) {
         if (g->lo[a] < 0) g->lo[a] = 0;
         g->hi[a]++;
@@ -230,7 +235,8 @@ void aug2_apply(const aug2_cfg *c, uint64_t seed, const aug2_geo *g, int64_t P, 
     if (a2_u(&r) < c->int_p) {   /* mega ft's intensity: contrast, brightness, curvature, white noise */
         const double ca = .75 + .5 * a2_u(&r), cb = .2 * (a2_u(&r) - .5), gk = .3 * (a2_u(&r) - .5), sd = .08 * a2_u(&r);
         const uint64_t ns = a2_rng(&r);
-        nt u1 = nt_adds(nt_rand(5, sh, a2_mix(ns)), 1e-7), u2 = nt_rand(5, sh, a2_mix(ns + 1));
+        nt u1 = nt_clamp(nt_adds(nt_neg(nt_rand(5, sh, a2_mix(ns))), 1), 1e-7, 1), u2 = nt_rand(5, sh, a2_mix(ns + 1));
+        /* (u1 = 1 - u, clamped: u + 1e-7 rounds above 1 near u = 1 in f32, and sqrt(-2 log u1) was NaN) */
         nt gn = nt_mul(nt_sqrt(nt_muls(nt_log(u1), -2)), nt_cos(nt_muls(u2, 2 * M_PI)));
         x = nt_add(nt_adds(nt_muls(nt_add(x, nt_muls(nt_square(x), gk)), ca), cb), nt_muls(gn, sd));
     }
@@ -339,8 +345,178 @@ static void a2_run(const aug2_cfg *c, uint64_t seed, const aug2_geo *g, int64_t 
     nt_step_end();
 }
 
+/* ---- mega aug2test --items: real crops of an items2 row (tsv: name ct coarse tg cf src w; "-" for none; coarse "-": the x4 box
+   mean of ct, made here) through the CPU path and aug2_apply (CPU backend), dumped ---- */
+
+static double a2_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
+
+/* [lo, hi) of an array (zeros outside its shape; a null array: zeros) into out */
+static int a2_read(nt_arr *A, const int64_t lo[3], const int64_t hi[3], uint8_t *out)
+{
+    const int64_t d[3] = {hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]};
+    memset(out, 0, (size_t)(d[0] * d[1] * d[2]));
+    if (!A) return 0;
+    int64_t sh[3], a[3], b[3];
+    nt_arr_shape(A, sh);
+    for (int k = 0; k < 3; k++) { a[k] = lo[k] < 0 ? 0 : lo[k], b[k] = hi[k] > sh[k] ? sh[k] : hi[k]; if (b[k] <= a[k]) return 0; }
+    const int64_t w[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, cr[6] = {a[0], a[1], a[2], w[0], w[1], w[2]};
+    uint8_t *tmp = malloc((size_t)(w[0] * w[1] * w[2]));
+    if (!tmp || nt_arr_read(A, cr, NT_D_U8, tmp)) return free(tmp), -1;
+    for (int64_t z = 0; z < w[0]; z++) for (int64_t y = 0; y < w[1]; y++)
+        memcpy(out + ((z + a[0] - lo[0]) * d[1] + (y + a[1] - lo[1])) * d[2] + (a[2] - lo[2]), tmp + (z * w[1] + y) * w[2], (size_t)w[2]);
+    free(tmp);
+    return 0;
+}
+static void a2_dump8(const char *dir, int k, const char *nm, const uint8_t *u, int64_t n)
+{
+    char fn[1024];
+    snprintf(fn, sizeof fn, "%s/c%d-%s.u8.zst", dir, k, nm);
+    const size_t cap = ZSTD_compressBound((size_t)n);
+    void *z = malloc(cap);
+    FILE *f = fopen(fn, "wb");
+    if (z && f) { const size_t w = ZSTD_compress(z, cap, u, (size_t)n, 3); if (!ZSTD_isError(w)) fwrite(z, 1, w, f); }
+    if (f) fclose(f);
+    free(z);
+}
+
+static int a2_items(int argc, char **argv)
+{
+    const char *tsv = nullptr, *dir = nullptr;
+    int row = 0, ncrop = 4, irt = 0, haveq = 0, k0 = 0;
+    int64_t P = 256, qq[3] = {0, 0, 0};
+    uint64_t seed = 1;
+    aug2_cfg c = aug2_cfg_default();
+    c.geo_p = 1, c.int_p = c.rc_p = c.il_p = .5f, c.blank_p = .2f;
+    for (int i = 2; i < argc; i++) {
+        const int more = i + 1 < argc;
+        if (!strcmp(argv[i], "--items") && more) tsv = argv[++i];
+        else if (!strcmp(argv[i], "--dump") && more) dir = argv[++i];
+        else if (!strcmp(argv[i], "--row") && more) row = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--n") && more) ncrop = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--P") && more) P = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--seed") && more) seed = strtoull(argv[++i], nullptr, 10);
+        else if (!strcmp(argv[i], "--irt") && more) irt = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--geo") && more) c.geo_p = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--aug") && more) sscanf(argv[++i], "%f,%f,%f,%f,%f", &c.int_p, &c.rc_p, &c.il_p, &c.inv_p, &c.blank_p);
+        else if (!strcmp(argv[i], "--k0") && more) k0 = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--q") && more) haveq = sscanf(argv[++i], "%lld,%lld,%lld", (long long *)&qq[0], (long long *)&qq[1], (long long *)&qq[2]) == 3;
+        else return fprintf(stderr, "mega aug2test --items TSV --dump DIR [--row K] [--n N] [--P P] [--seed S] [--irt 0|1] [--geo P] [--q z,y,x] [--aug INT,RC,IL,INV,BLANK] [--k0 K]\n"), 2;
+    }
+    if (!tsv || !dir) return fprintf(stderr, "mega aug2test --items: needs --items TSV and --dump DIR\n"), 2;
+    FILE *f = fopen(tsv, "r");
+    if (!f) return fprintf(stderr, "mega aug2test: cannot open %s\n", tsv), 1;
+    char line[8192], nm[512] = "", ctp[2048] = "", cop[2048] = "", tgp[2048] = "", cfp[2048] = "";
+    int r = -1;
+    while (fgets(line, sizeof line, f)) {
+        if (line[0] == '#' || !strncmp(line, "name\t", 5) || line[0] == '\n') continue;
+        if (++r == row) { sscanf(line, "%511[^\t]\t%2047[^\t]\t%2047[^\t]\t%2047[^\t]\t%2047[^\t\n]", nm, ctp, cop, tgp, cfp); break; }
+    }
+    fclose(f);
+    if (r != row || !*cfp) return fprintf(stderr, "mega aug2test: %s has no row %d with 5+ columns\n", tsv, row), 1;
+    nt_arr *ct = nt_arr_open(ctp), *co = strcmp(cop, "-") ? nt_arr_open(cop) : nullptr, *tg = strcmp(tgp, "-") ? nt_arr_open(tgp) : nullptr,
+           *cf = strcmp(cfp, "-") ? nt_arr_open(cfp) : nullptr;
+    if (!ct || (strcmp(cop, "-") && !co) || (strcmp(tgp, "-") && !tg) || (strcmp(cfp, "-") && !cf))
+        return fprintf(stderr, "mega aug2test: %s: open: %s\n", nm, nt_data_error()), 1;
+    int64_t sh[3];
+    nt_arr_shape(ct, sh);
+    if (co) {   /* the coarse layer: exactly x s coarser on the same origin */
+        int64_t cs[3];
+        nt_arr_shape(co, cs);
+        for (int a = 0; a < 3; a++)
+            if (llabs(cs[a] * (int64_t)c.s - sh[a]) > (int64_t)c.s) return fprintf(stderr, "mega aug2test: %s: coarse shape %lld is not ct's %lld / %g\n", nm, (long long)cs[a], (long long)sh[a], c.s), 1;
+    }
+    for (int a = 0; a < 3; a++) if (sh[a] < P) return fprintf(stderr, "mega aug2test: %s is smaller than P %lld\n", nm, (long long)P), 1;
+    printf("aug2test --items %s row %d (%s): ct %lld %lld %lld, coarse %s, P %lld\n", tsv, row, nm, (long long)sh[0], (long long)sh[1], (long long)sh[2], co ? "stored" : "made (x4 box mean)", (long long)P);
+    const int64_t n = P * P * P, Pd[3] = {P, P, P};
+    uint8_t *pc = malloc((size_t)n), *oc = malloc((size_t)n), *ot = malloc((size_t)n), *of = malloc((size_t)n), *ov = malloc((size_t)n), *u8 = malloc((size_t)n);
+    float *x = malloc(sizeof *x * (size_t)n * 3), *t = x + n, *m = t + n;
+    int fails = 0;
+    for (int k = k0; k < k0 + ncrop; k++) {
+        uint64_t sd = a2_mix(seed * 1000003u + (uint64_t)k), rq = a2_mix(sd ^ 0x71);
+        int64_t q[3];
+        for (int a = 0; a < 3; a++) q[a] = haveq ? qq[a] : (int64_t)(a2_rng(&rq) % (uint64_t)(sh[a] - P + 1));
+        double t0 = a2_now();
+        int64_t clo[3], chi[3];
+        aug2_coarse_box(&c, q, P, clo, chi);
+        aug_vol C;
+        uint8_t *cb = nullptr;
+        if (co) {
+            const int64_t cd[3] = {chi[0] - clo[0], chi[1] - clo[1], chi[2] - clo[2]};
+            if (!(cb = malloc((size_t)(cd[0] * cd[1] * cd[2]))) || a2_read(co, clo, chi, cb)) return fprintf(stderr, "mega aug2test: coarse read\n"), 1;
+            const double off = (c.s - 1) / (2 * c.s);   /* (coarse voxel j averages fine [s j, s j + s): its centre is fine s j + (s - 1) / 2) */
+            C = (aug_vol){cb, {cd[0], cd[1], cd[2]}, {(double)clo[0] + off, (double)clo[1] + off, (double)clo[2] + off}, 0};
+        } else {
+            int64_t flo[3], fhi[3];
+            for (int a = 0; a < 3; a++) flo[a] = clo[a] * (int64_t)c.s, fhi[a] = chi[a] * (int64_t)c.s;
+            const int64_t fd[3] = {fhi[0] - flo[0], fhi[1] - flo[1], fhi[2] - flo[2]};
+            uint8_t *fb = malloc((size_t)(fd[0] * fd[1] * fd[2]));
+            if (!fb || a2_read(ct, flo, fhi, fb)) return fprintf(stderr, "mega aug2test: ct read\n"), 1;
+            const aug_vol Fv = {fb, {fd[0], fd[1], fd[2]}, {(double)flo[0], (double)flo[1], (double)flo[2]}, 0};
+            if (aug_vol_boxmean(&Fv, c.s, &C)) return 1;
+            cb = (uint8_t *)C.v;
+            free(fb);
+        }
+        const double t1 = a2_now();
+        aug2_geo g, g2;
+        if (aug2_geo_make(&c, sd, &C, q, P, sh, &g) || aug2_geo_make(&c, sd, &C, q, P, sh, &g2)) return 1;
+        const int64_t nn = g.on ? g.nk[0] * g.nk[1] * g.nk[2] : 0;
+        const int det = g.on == g2.on && (!g.on || (!memcmp(g.lo, g2.lo, sizeof g.lo) && !memcmp(g.lat, g2.lat, sizeof *g.lat * 3 * (size_t)nn)));
+        fails += !det;
+        const double t2 = a2_now();
+        double t3 = t2, t4 = t2;
+        const int64_t phi[3] = {q[0] + P, q[1] + P, q[2] + P};
+        if (a2_read(ct, q, phi, pc)) return 1;
+        int64_t bd[3] = {0, 0, 0};
+        if (g.on) {
+            for (int a = 0; a < 3; a++) bd[a] = g.hi[a] - g.lo[a];
+            const size_t nb = (size_t)(bd[0] * bd[1] * bd[2]);
+            uint8_t *bc = malloc(nb), *bt = malloc(nb), *bf = cf ? malloc(nb) : nullptr;
+            if (!bc || !bt || a2_read(ct, g.lo, g.hi, bc) || a2_read(tg, g.lo, g.hi, bt) || (cf && a2_read(cf, g.lo, g.hi, bf))) return 1;
+            t3 = a2_now();
+            if (aug2_geo_sample(&g, P, bc, bt, bf, oc, ot, of, ov, 1)) return 1;
+            t4 = a2_now();
+            free(bc), free(bt), free(bf);
+        } else {
+            memcpy(oc, pc, (size_t)n), memset(ov, 255, (size_t)n);
+            if (a2_read(tg, q, phi, ot) || (cf && a2_read(cf, q, phi, of))) return 1;
+            t3 = t4 = a2_now();
+        }
+        int64_t h[256], inside = 0;
+        double prm[4];
+        aug2_hist(oc, n, h);
+        net_norm_hist(h, n, prm);
+        for (int64_t i = 0; i < n; i++) inside += ov[i] != 0;
+        nt_step_begin();
+        aug2_in in = {.ct = nt_input(NT_U8, 3, Pd, oc), .tg = nt_input(NT_U8, 3, Pd, ot), .cf = cf ? nt_input(NT_U8, 3, Pd, of) : nullptr,
+                      .valid = nt_input(NT_U8, 3, Pd, ov), .irt = irt, .norm = {prm[0], prm[1], prm[2], prm[3]}};
+        nt xo, to, mo;
+        aug2_apply(&c, sd, nullptr, P, &in, &xo, &to, &mo);
+        nt_out(xo, x), nt_out(to, t), nt_out(mo, m);
+        nt_step_end();
+        const double t5 = a2_now();
+        int fin = 1;
+        for (int64_t i = 0; i < 3 * n; i++) fin &= isfinite(x[i]);
+        fails += !fin;
+        printf("crop %d q %lld %lld %lld: deform %s (box %lld %lld %lld, lattice %lld^3), inside %.3f, geometry deterministic %s, finite %s;"
+               " coarse %.2f s, geometry %.2f s, box read %.2f s, CPU sample %.2f s (1 thread), aug2_apply %.2f s (CPU backend)\n", k, (long long)q[0], (long long)q[1],
+               (long long)q[2], g.on ? "on" : "off", (long long)bd[0], (long long)bd[1], (long long)bd[2], (long long)(g.on ? g.nk[0] : 0), (double)inside / (double)n,
+               det ? "yes" : "NO", fin ? "yes" : "NO", t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4);
+        a2_dump8(dir, k, "plain", pc, n), a2_dump8(dir, k, "ct", oc, n), a2_dump8(dir, k, "tg", ot, n), a2_dump8(dir, k, "valid", ov, n);
+        for (int64_t i = 0; i < n; i++) { const double v = 128 + 40 * x[i]; u8[i] = (uint8_t)(v <= 0 ? 0 : v >= 255 ? 255 : v + .5); }
+        a2_dump8(dir, k, "x", u8, n);   /* (128 + 40 x) */
+        for (int64_t i = 0; i < n; i++) u8[i] = m[i] > 0 ? (uint8_t)(t[i] * 254 + .5) : 255;
+        a2_dump8(dir, k, "tm", u8, n);   /* (target 0..254 where masked in, 255 masked out) */
+        aug2_geo_free(&g), aug2_geo_free(&g2), free(cb);
+    }
+    printf("dumps: %s/cK-{plain,ct,tg,valid,x,tm}.u8.zst (%lld^3 u8, zstd)\n%s\n", dir, (long long)P, fails ? "FAILED" : "all passed");
+    free(pc), free(oc), free(ot), free(of), free(ov), free(u8), free(x);
+    nt_arr_close(ct), nt_arr_close(co), nt_arr_close(tg), nt_arr_close(cf);
+    return fails != 0;
+}
+
 int cmd_aug2test(int argc, char **argv)
 {
+    for (int i = 2; i < argc; i++) if (!strcmp(argv[i], "--items")) return a2_items(argc, argv);
     const char *dump = argc >= 4 && !strcmp(argv[2], "--dump") ? argv[3] : nullptr;
     enum { SF = 256, P = 96 };
     const int64_t shape[3] = {SF, SF, SF}, n = (int64_t)P * P * P, Pd[3] = {P, P, P};
