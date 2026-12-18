@@ -23,6 +23,7 @@ window; reserved-checked), and ITEM-sup.u8.zst, the shell voxels with a human la
 import argparse, glob, json, os, subprocess, sys, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np, tifffile, zarr
+from scipy.ndimage import map_coordinates, uniform_filter
 from numcodecs import Blosc
 
 ap = argparse.ArgumentParser()
@@ -33,6 +34,7 @@ ap.add_argument("--insert", action="store_true")
 ap.add_argument("--ink", default="human", choices=("human", "dg-confident"))
 ap.add_argument("--ink-off", type=float, default=10)
 ap.add_argument("--umb", default="/data/mega/syn/umbP4.json")
+ap.add_argument("--um", type=float, default=2.4, choices=(2.4, 9.362))
 ap.add_argument("--table", default="/data/mega/mega-src/data/reserved.tsv"); ap.add_argument("--segs", default="")
 A = ap.parse_args()
 S3 = "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHercParis4"
@@ -51,6 +53,26 @@ def umb_yx(z):
 os.makedirs(A.out, exist_ok=True)
 LOG = os.path.join(A.out, "reserved.log")
 SRC = "scroll:PHercParis4,labels:vc-ink-human,labels:dg-pseudo,reserved-checked"
+# --um 9.362: items on mega's working grid. A CT window of W9 voxels at 9.362 um (W2 at 2.4 um) goes through M1 (tools/degrade.py,
+# seeded by the item's name); the item is its centre side^3. The other planes are built at 2.4 um on a box around the item and
+# resampled onto the same 9.362 um grid (M1's plain resample: a box filter of the scale's width, then linear at the voxel centres).
+# The shell is [edge - 12, edge + 8] at 2.4 um (about -3..+2 at 9.362 um); the ink map is human labels only (no dg).
+NINE = A.um > 3
+if NINE:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import degrade, zlib
+    DMODEL = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "degmodel-v1.json")))
+    SF = degrade.VS / 2.4
+    W9 = 160 if A.insert else A.side + 16; O9 = (W9 - A.side) // 2
+    W2 = int(np.ceil((W9 - 1) * SF)) + 1
+    PAD = 6; B0 = int(np.floor(O9 * SF)) - PAD; B2 = int(np.ceil((O9 + A.side) * SF)) + PAD - B0
+    SRC = "scroll:PHercParis4,labels:vc-ink-human,reserved-checked,degrade:M1-v1"
+
+
+def rs9(v):   # a B2^3 2.4 um plane (flat) -> side^3 at 9.362 um on the window's grid (float)
+    f = uniform_filter(v.reshape(B2, B2, B2).astype(np.float32), size=int(round(SF)), mode="nearest")
+    g = np.arange(A.side) * SF + (O9 * SF + (SF - 1) / 2 - B0)
+    zz, yy, xx = np.meshgrid(g, g, g, indexing="ij")
+    return map_coordinates(f, [zz, yy, xx], order=1, mode="nearest").reshape(-1)
 
 
 def fetch(u):
@@ -117,7 +139,7 @@ for seg in segs:
     Nn = np.cross(du, dv); Nn /= np.maximum(np.linalg.norm(Nn, axis=-1, keepdims=True), 1e-9)
     # candidate centres: supervised coarse nodes (the label at the node), outside the band with a box's margin
     sup2, ink2 = zarr.open(lab + "supervision.zarr", mode="r")["2"], zarr.open(lab + "inklabels.zarr", mode="r")["2"]
-    rr, cc = np.nonzero(ok); h = A.side // 2
+    rr, cc = np.nonzero(ok); h = (W2 if NINE else A.side) // 2
     zz = Zc[rr, cc]; keep = ((zz + h < BAND[0]) | (zz - h >= BAND[1])) & (zz - h >= 0) & (zz + h < SHAPE[0])
     rr, cc = rr[keep], cc[keep]
     s2 = np.asarray(sup2[:, :]); i2 = np.asarray(ink2[:, :])
@@ -129,11 +151,16 @@ for seg in segs:
         if len(idx): pick += [(int(j), want) for j in rng.choice(idx, size=min(A.n // 2, len(idx)), replace=False)]
     for k, (j, want) in enumerate(pick):
         ctr = P[rr[j], cc[j]]; box = [int(round(ctr[i])) - h for i in range(3)]
-        if not reserved_ok(box): print(f"# {name} {k}: box {box} refused by reserved", file=sys.stderr); continue
+        if NINE:   # (box: the 2.4 um window, all of it reserved-checked; then the planes' box inside it)
+            win = box
+            if not reserved_ok(win, W2): print(f"# {name} {k}: window {win} refused by reserved", file=sys.stderr); continue
+            box = [b + B0 for b in win]
+        elif not reserved_ok(box): print(f"# {name} {k}: box {box} refused by reserved", file=sys.stderr); continue
         box256 = [b - (256 - A.side) // 2 for b in box]
-        if A.insert and not reserved_ok(box256, 256): print(f"# {name} {k}: box {box256} refused by reserved", file=sys.stderr); continue
+        if A.insert and not NINE and not reserved_ok(box256, 256): print(f"# {name} {k}: box {box256} refused by reserved", file=sys.stderr); continue
         # the coarse cells within the box (+ RFAR), densified x20 to label level 0
-        lo, hi = np.array(box) - RFAR - 2, np.array(box) + A.side + RFAR + 2
+        VB = B2 if NINE else A.side
+        lo, hi = np.array(box) - RFAR - 2, np.array(box) + VB + RFAR + 2
         inb = ok & np.all((P >= lo) & (P < hi), -1)
         cr, cc2 = np.nonzero(inb[:-1, :-1] & inb[1:, :-1] & inb[:-1, 1:] & inb[1:, 1:] | inb[:-1, :-1])
         cells = [(a, b) for a, b in zip(cr, cc2) if ok[a, b] and ok[a + 1, b] and ok[a, b + 1] and ok[a + 1, b + 1]]
@@ -166,7 +193,7 @@ for seg in segs:
             lab_i = np.zeros_like(lab_i); lab_i[inb] = fp[dr[inb] - R0, dc[inb] - C0]
             lab_s = np.full_like(lab_s, 255)
         # splat along the normal, the nearest offset winning
-        V = A.side; dist = np.full(V ** 3, 255, np.uint8); nor = np.full((3, V ** 3), 127, np.uint8); hum = np.zeros(V ** 3, np.uint8); hsup = np.zeros(V ** 3, np.uint8)
+        V = VB; dist = np.full(V ** 3, 255, np.uint8); nor = np.full((3, V ** 3), 127, np.uint8); hum = np.zeros(V ** 3, np.uint8); hsup = np.zeros(V ** 3, np.uint8)
         for d in sorted(np.arange(-RFAR, RFAR + 0.25, 0.5), key=lambda v: -abs(v)):
             q = np.rint(pts + d * nrm - np.array(box)).astype(int); s = np.all((q >= 0) & (q < V), 1)
             f = (q[s, 0] * V + q[s, 1]) * V + q[s, 2]
@@ -184,16 +211,36 @@ for seg in segs:
         edge_ok = bool(prof[imax] - prof[imin] >= 15 and len(below))
         edge = float(dd[imax + below[0]]) if edge_ok else A.ink_off
         sd = (di - 128) / 4 - edge
-        M = (dist != 255) & (sd >= -8) & (sd <= 6)
+        M = (dist != 255) & ((sd >= -12) & (sd <= 8) if NINE else (sd >= -8) & (sd <= 6))
         dist = np.where(dist != 255, np.clip(np.rint(128 + 4 * sd), 0, 254), 255).astype(np.uint8)   # (re-zeroed at the edge)
-        dg = read_box(DG, 256, *box, V, True).reshape(-1)
+        dg = np.zeros(V ** 3, np.uint8) if NINE else read_box(DG, 256, *box, V, True).reshape(-1)
         known = M.astype(np.uint8); p = np.where(hsup > 0, hum * 255, dg).astype(np.uint8) * M
-        if A.ink == "dg-confident" and not (A.insert and donor):   # (dg's confident voxels only: ink above 0.5, no ink below 0.1, unknown between)
+        if NINE: known = (M & (hsup > 0)).astype(np.uint8); p = np.where(known > 0, hum * 255, 0).astype(np.uint8)
+        if A.ink == "dg-confident" and not NINE and not (A.insert and donor):   # (dg's confident voxels only: ink above 0.5, no ink below 0.1, unknown between)
             known = (M & ((dg > 127) | (dg < 26))).astype(np.uint8); p = np.where(known > 0, (dg > 127) * 255, 0).astype(np.uint8)
         if A.insert:
             p = np.where(M, hum * 255, 0).astype(np.uint8) if donor else p
+            if NINE and donor: known = M.astype(np.uint8)
+        hsupM = (hsup > 0) & M
+        if NINE:   # (to the 9.362 um grid: the CT through M1 on the whole window, the planes resampled)
             stem = os.path.join(A.out, f"ip-{name}-{k:03d}")
-            for nm_, arr in (("host256", read_box(CT, 128, *box256, 256, False)), ("sup", (hsup > 0) & M)):
+            w9 = degrade.downscale(read_box(CT, 128, *win, W2, False), 2.4, DMODEL, np.random.default_rng(zlib.crc32(stem.encode())))[:W9, :W9, :W9]
+            ct = np.ascontiguousarray(w9[O9:O9 + A.side, O9:O9 + A.side, O9:O9 + A.side]).reshape(-1)
+            Mf = rs9(M); M9 = Mf >= 0.5
+            val = rs9(dist != 255); sdv = np.where(dist != 255, (dist.astype(np.float32) - 128) / 4, 0)
+            sd9 = rs9(sdv) / np.maximum(val, 1e-6) / SF
+            dist = np.where(val >= 0.5, np.clip(np.rint(128 + 4 * sd9), 0, 254), 255).astype(np.uint8)
+            nv = np.stack([rs9((nor[i].astype(np.float32) - 127.5) / 127.5) for i in range(3)]); nv /= np.maximum(np.linalg.norm(nv, axis=0), 1e-6)
+            nor = np.rint((nv + 1) * 127.5).clip(0, 255).astype(np.uint8)
+            kf = rs9(known > 0); pf = rs9(p > 127)
+            known = (M9 & (kf >= 0.5)).astype(np.uint8); p = np.where(known > 0, (pf / np.maximum(kf, 1e-6) > 0.5) * 255, 0).astype(np.uint8)
+            hsupM = M9 & (rs9(hsupM) >= 0.5); M = M9; V = A.side
+            if A.insert:
+                b_ = np.ascontiguousarray(w9).tobytes()
+                subprocess.run(["zstd", "-q", "-f", "-9", f"--stream-size={len(b_)}", "-o", f"{stem}-host9.u8.zst"], input=b_, check=True)
+        if A.insert:
+            stem = os.path.join(A.out, f"ip-{name}-{k:03d}")
+            for nm_, arr in ((("sup", hsupM),) if NINE else (("host256", read_box(CT, 128, *box256, 256, False)), ("sup", hsupM))):
                 b_ = np.ascontiguousarray(arr, np.uint8).tobytes()
                 subprocess.run(["zstd", "-q", "-f", "-9", f"--stream-size={len(b_)}", "-o", f"{stem}-{nm_}.u8.zst"], input=b_, check=True)
         planes = [ct, M.astype(np.uint8), np.full(V ** 3, 127, np.uint8), np.full(V ** 3, 127, np.uint8), dist, nor[0], nor[1], nor[2], known, p]
@@ -202,7 +249,8 @@ for seg in segs:
         raw = hdr + b"".join(x.tobytes() for x in planes)   # (the frame records its size: inkpaint.c reads it)
         subprocess.run(["zstd", "-q", "-f", "-9", f"--stream-size={len(raw)}", "-o", path], input=raw, check=True)
         json.dump({"scroll": "PHercParis4", "scan": SCAN, "box_zyx": box, "side": V, "segment": name, "centre_ink": bool(want),
-                   "shell": "[edge - 8, edge + 6]", "edge": edge, "edge_ok": edge_ok, "profile_contrast": round(float(prof[imax] - prof[imin]), 1), "umbilicus": os.path.basename(A.umb), "style": STYLE, "sources": SRC.split(","), "ink": "dg v3-78k confident (> 0.5 ink, < 0.1 no ink, else unknown)" if A.ink == "dg-confident" else "human label where supervised, else dg v3-78k map",
+                   "shell": "[edge - 12, edge + 8] at 2.4 um" if NINE else "[edge - 8, edge + 6]",
+                   **({"um": degrade.VS, "window_zyx": win, "window_side_2p4": W2, "window9": W9, "item_off9": O9, "degrade": "M1 degmodel-v1"} if NINE else {}), "edge": edge, "edge_ok": edge_ok, "profile_contrast": round(float(prof[imax] - prof[imin]), 1), "umbilicus": os.path.basename(A.umb), "style": STYLE, "sources": SRC.split(","), "ink": "dg v3-78k confident (> 0.5 ink, < 0.1 no ink, else unknown)" if A.ink == "dg-confident" else "human label where supervised, else dg v3-78k map",
                    "phase": "none (127)", "shell_voxels": int(M.sum()), "ink_in_shell": round(float((p[M] > 127).mean()) if M.any() else 0.0, 4), "human_supervised": int((hsup > 0).sum()), "seed": A.seed,
                    **({"insert": bool(donor), "footprint": donor and {"segment": donor[0], "row": donor[2], "col": donor[3]}, "box256_zyx": box256} if A.insert else {})},
                   open(path[:-4] + ".json", "w"), indent=1)
