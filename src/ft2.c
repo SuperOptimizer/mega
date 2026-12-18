@@ -77,6 +77,12 @@ static int f2rows(const char *tsv, f2row **out)
         r->tg = strcmp(tgp, "-") ? nt_arr_open(tgp) : nullptr, r->cf = strcmp(cfp, "-") ? nt_arr_open(cfp) : nullptr;
         if (!r->ct || !r->tg || (strcmp(cop, "-") && !r->co) || (strcmp(cfp, "-") && !r->cf))
             return fprintf(stderr, "mega ft2: %s: open (a target is needed): %s\n", nm, nt_data_error()), fclose(f), -1;
+        /* (no decoded-chunk cache by default: nwc's is 1 GB per handle, and every worker opens every row's arrays - the host grew
+           ~170 MB a step at P256 until killed, 12-18; MEGA_FT2_CACHE_MB sets a cap per handle) */
+        const int64_t cb = getenv("MEGA_FT2_CACHE_MB") ? (int64_t)atoll(getenv("MEGA_FT2_CACHE_MB")) << 20 : 0;
+        nt_arr *hs[4] = {r->ct, r->co, r->tg, r->cf};
+        for (int i = 0; i < 4; i++)
+            if (hs[i]) nt_arr_cache(hs[i], cb);
         nt_arr_shape(r->ct, r->sh);
         long long b[6];
         const int hb = *bx && strcmp(bx, "-") && sscanf(bx, "%lld,%lld,%lld,%lld,%lld,%lld", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6;
