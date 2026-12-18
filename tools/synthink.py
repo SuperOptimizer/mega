@@ -18,7 +18,7 @@ Targets: the host's, with 255 where a >= 0.5 and 0 (no target) where 0.05 < a < 
 Out: OUT/syn-NNN/{vol9.zarr, irtarget.zarr, prep.json (host, sources, footprints, centres)}; on stdout one items line per synthetic
 item plus its paired negative (neg-NNN: the untouched host, same weight). Sources: the host's own + the ink source's + the footprint
 labels + labels:synthetic-ink."""
-import argparse, glob, json, os, subprocess, sys
+import argparse, glob, json, os, re, subprocess, sys
 import numpy as np, zarr
 from numcodecs import Blosc
 from PIL import Image
@@ -28,6 +28,9 @@ ap = argparse.ArgumentParser()
 ap.add_argument("items"); ap.add_argument("allow"); ap.add_argument("out")
 ap.add_argument("--n", type=int, default=40); ap.add_argument("--patches", type=int, default=12); ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--weight", type=float, default=0.5); ap.add_argument("--max-side", type=int, default=420)
+ap.add_argument("--fp", default="lay")   # footprints: lay (PHerc1667's lay bands' labels) | frag (Frag1-4's inklabels.png)
+ap.add_argument("--avoid", default="")    # a scroll (e.g. PHerc1667) no host and no ink source may come from (coordinator 2026-12-17:
+                                          # an honest leave-1667-out test of synthetic ink needs items with nothing of 1667 in them)
 ap.add_argument("--min-k", type=float, default=0.05)   # (sources whose ink is no brighter than the sheet around it are not used: Paris 4's
                                                      # surface-splatted human labels measure k -0.4..-0.6, the label surface off the ink)
 A = ap.parse_args()
@@ -76,14 +79,19 @@ for b in sorted(glob.glob("/data/mega/teach/items/T-*-b*/")):
     v, t = rd(b + "vol9.zarr"), rd(b + "irtarget.zarr")
     add_src(f"teach-{os.path.basename(b[:-1])}", v, t >= 179, t == 1, ["scroll:PHerc1667", "labels:teach1667"])
 os.makedirs(A.out, exist_ok=True); json.dump([c if c else {"name": n_} for n_, c in cached.items()], open(CACHE, "w"), indent=1)
-src = [c for c in src if c["k"] >= A.min_k]
+src = [c for c in src if c["k"] >= A.min_k and not (A.avoid and any(A.avoid in t for t in c["toks"]))]
 assert src, "no ink sources"
 
 # --- footprints: 64^2 letter crops of the 2D labels at 9.362 um ---
 fp = []
-for lp in sorted(glob.glob("/data/unwrap/p1667/ink/lay/w0*/label.png")):
-    L = np.asarray(Image.open(lp)) == 255
-    f = 9.362 / 2.399; h, w = int(L.shape[0] / f), int(L.shape[1] / f)
+if A.fp == "frag":   # (the fragments' ink labels at their scans' voxel size, from fetch.json's zarr name: 54keV_3.24um_.zarr)
+    FPS = [(f"/data/mega/frag/frag{k}/inklabels.png", float(re.search(r"_([0-9.]+)um", json.load(open(f"/data/mega/frag/frag{k}/fetch.json"))["zarr"]).group(1)))
+           for k in (1, 2, 3, 4)]
+    FPTOK = ["scroll:frag-dls", "labels:frag-ir"]
+else: FPS, FPTOK = [(lp, 2.399) for lp in sorted(glob.glob("/data/unwrap/p1667/ink/lay/w0*/label.png"))], ["scroll:PHerc1667"]
+for lp, um_ in FPS:
+    L = np.asarray(Image.open(lp).convert("L")) >= 128 if A.fp == "frag" else np.asarray(Image.open(lp)) == 255
+    f = 9.362 / um_; h, w = int(L.shape[0] / f), int(L.shape[1] / f)
     Ls = np.asarray(Image.fromarray(L.astype(np.uint8) * 255).resize((w, h), Image.BILINEAR)) >= 128
     ys, xs = np.nonzero(Ls)
     for _ in range(400):
@@ -110,6 +118,7 @@ for ln in open(A.items):
     try: shp = zarr.open(f[1], mode="r").shape
     except Exception: continue
     if max(shp) > A.max_side: continue
+    if A.avoid and any(A.avoid in t for t in sc): continue
     hosts.append({"name": f[0], "vol": f[1], "tgt": f[2], "toks": toks, "scroll": sc[0]})
 print(f"# {len(hosts)} candidate hosts", file=sys.stderr)
 
@@ -215,8 +224,8 @@ while n < A.n and tries < A.n * 6:
         zo = zarr.open(f"{od}/{nm_}", mode="w", shape=arr.shape, chunks=(128, 128, 128), dtype="u1", compressor=comp, zarr_format=2); zo[:] = arr
     json.dump({"name": nm, "host": h, "source": s, "patches": cents, "painted_vox": int((a_all >= 0.5).sum()),
                "mean_shift": float((a_all * delta)[a_all >= 0.5].mean())}, open(od + "/prep.json", "w"), indent=1)
-    toks = list(dict.fromkeys(h["toks"] + s["toks"] + ["scroll:PHerc1667", "labels:vc-ink-human", "labels:synthetic-ink"]))
-    # (scroll:PHerc1667: the footprints' scroll, so a leave-one-scroll-out fold drops every item derived from the held-out scroll)
+    toks = list(dict.fromkeys(h["toks"] + s["toks"] + FPTOK + (["labels:vc-ink-human"] if A.fp == "lay" else []) + ["labels:synthetic-ink"]))
+    # (FPTOK: the footprints' scroll and labels, so a leave-one-scroll-out fold drops every item derived from the held-out scroll)
     print(f"{nm}\t{od}/vol9.zarr\t{od}/irtarget.zarr\t-\t{A.weight}\tirt\t{','.join(toks)}", flush=True)
     print(f"neg-{n:03d}\t{h['vol']}\t{h['tgt']}\t-\t{A.weight}\tirt\t{','.join(h['toks'])}", flush=True)
     print(f"# {nm}: host {h['name']} ({h['scroll']}), source {s['name']} (k {s['k']:+.2f}), {len(cents)} patches, "
