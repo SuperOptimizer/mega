@@ -436,17 +436,25 @@ static nt dgraph(float *xa, float *xb, float *xt, float *fg, int viewc, nt proj,
     const int64_t G = T / 8, G3 = G * G * G;
     *Ltok = dtokloss(o.tok, proj, WSM_TOK, G3);
     *Ldv = DDV ? dtokloss(o.tok, proj2, dinovol_tokens(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, xd)), G3) : nullptr;
-    /* heads */
-    nt pb = dup4(nt_sigmoid(bd)), xs = dch(h, U2_SHEET, U2_SHEET + 1);
-    nt bce = nt_mean_all(nt_sub(nt_add(nt_relu(xs), nt_log(nt_adds(nt_exp(nt_neg(nt_abs(xs))), 1))), nt_mul(xs, pb)));
-    nt lq = nt_mean_all(nt_square(nt_sub(dch(h, U2_Q, U2_Q + 5), dup4(Q))));
-    nt ang = nt_muls(dup4(phic), 2 * M_PI), ca = nt_cos(ang), sa = nt_sin(ang);
+    /* heads; MEGA2_SLAB=S: per z-slab of S planes (each slab's mean weighted by its share: the same loss; with nwc's slice fold
+       a slice of h is the slab's own head, so no full-size head, target or gradient exists) */
     nt c0 = nt_reshape(nt_slice(cs, (int64_t[]){0, 0}, (int64_t[]){1, 1}), 5, (int64_t[]){1, 1, 1, 1, 1});
     nt s0 = nt_reshape(nt_slice(cs, (int64_t[]){0, 1}, (int64_t[]){1, 2}), 5, (int64_t[]){1, 1, 1, 1, 1});
-    nt tc = nt_add(nt_mul(ca, c0), nt_mul(sa, s0)), ts = nt_sub(nt_mul(sa, c0), nt_mul(ca, s0));
-    nt lph = nt_mean_all(nt_mul(pb, nt_add(nt_square(nt_sub(dch(h, U2_PHC, U2_PHC + 1), tc)), nt_square(nt_sub(dch(h, U2_PHS, U2_PHS + 1), ts)))));
-    *Lhead = nt_add(nt_add(bce, lq), lph);
-    (void)P;
+    nt pbA = dup4(nt_sigmoid(bd)), QA = dup4(Q), angA = nt_muls(dup4(phic), 2 * M_PI);
+    const int64_t SL = getenv("MEGA2_SLAB") && atoll(getenv("MEGA2_SLAB")) > 0 ? atoll(getenv("MEGA2_SLAB")) : P;
+    *Lhead = nullptr;
+    for (int64_t a = 0; a < P; a += SL) {
+        const int64_t b = a + SL < P ? a + SL : P;
+        nt hs = nt_slice(h, (int64_t[]){0, 0, a, 0, 0}, (int64_t[]){1, nt_dim(h, 1), b, P, P});
+        nt pb = nt_slice(pbA, (int64_t[]){0, 0, a, 0, 0}, (int64_t[]){1, 1, b, P, P}), xs = dch(hs, U2_SHEET, U2_SHEET + 1);
+        nt bce = nt_mean_all(nt_sub(nt_add(nt_relu(xs), nt_log(nt_adds(nt_exp(nt_neg(nt_abs(xs))), 1))), nt_mul(xs, pb)));
+        nt lq = nt_mean_all(nt_square(nt_sub(dch(hs, U2_Q, U2_Q + 5), nt_slice(QA, (int64_t[]){0, 0, a, 0, 0}, (int64_t[]){1, 5, b, P, P}))));
+        nt ang = nt_slice(angA, (int64_t[]){0, 0, a, 0, 0}, (int64_t[]){1, 1, b, P, P}), ca = nt_cos(ang), sa = nt_sin(ang);
+        nt tc = nt_add(nt_mul(ca, c0), nt_mul(sa, s0)), ts = nt_sub(nt_mul(sa, c0), nt_mul(ca, s0));
+        nt lph = nt_mean_all(nt_mul(pb, nt_add(nt_square(nt_sub(dch(hs, U2_PHC, U2_PHC + 1), tc)), nt_square(nt_sub(dch(hs, U2_PHS, U2_PHS + 1), ts)))));
+        nt l = nt_muls(nt_add(nt_add(bce, lq), lph), (double)(b - a) / (double)P);
+        *Lhead = *Lhead ? nt_add(*Lhead, l) : l;
+    }
     nt L = nt_add(*Ltok, nt_muls(*Lhead, wh));
     return DDV ? nt_add(L, nt_muls(*Ldv, wdv)) : L;
 }

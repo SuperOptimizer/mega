@@ -232,8 +232,18 @@ static nt f2graph(const aug2_cfg *c, const f2crop *k)
     aug2_apply(c, k->seed, k->g.on ? &k->g : nullptr, P, &in, &x, &t, &m);
     nt_mega2_out o;
     nt h = unet2_forward(x, &o);
-    nt ink = nt_slice(h, (int64_t[]){0, U2_INK, 0, 0, 0}, (int64_t[]){1, U2_INK + 1, P, P, P});
-    return nt_soft_bce_dice(ink, t, m, 1.0, 1.0);
+    /* MEGA2_SLAB=S: the loss per z-slab of S planes, each slab's mean weighted by its share (nwc's slice fold makes a slice of h
+       the slab's own head: no full-size head, loss or gradient; Dice is then per slab) */
+    const int64_t S = getenv("MEGA2_SLAB") && atoll(getenv("MEGA2_SLAB")) > 0 ? atoll(getenv("MEGA2_SLAB")) : P;
+    nt L = nullptr;
+    for (int64_t a = 0; a < P; a += S) {
+        const int64_t b = a + S < P ? a + S : P;
+        nt ink = nt_slice(h, (int64_t[]){0, U2_INK, a, 0, 0}, (int64_t[]){1, U2_INK + 1, b, P, P});
+        nt ts = nt_slice(t, (int64_t[]){0, 0, a, 0, 0}, (int64_t[]){1, 1, b, P, P}), ms = nt_slice(m, (int64_t[]){0, a, 0, 0}, (int64_t[]){1, b, P, P});
+        nt l = nt_muls(nt_soft_bce_dice(ink, ts, ms, 1.0, 1.0), (double)(b - a) / (double)P);
+        L = L ? nt_add(L, l) : l;
+    }
+    return L;
 }
 int cmd_ft2(int argc, char **argv)
 {
