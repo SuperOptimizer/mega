@@ -4,8 +4,8 @@
    INIT: a `mega distill` checkpoint (d-*.nwc: its m2.* weights; the teachers' and the optimiser's are skipped) or "-" (the init).
    items2 (tsv, a header row "name ..." and '#' lines skipped): name ct coarse tg cf src w enc ("-" for none; coarse "-": the x4 box
    mean of ct; w the row's sampling weight; enc irt | prob, prob when missing; a 9th column box z0,y0,x0,z1,y1,x1 (or "-"): crops only inside it). A crop: a row by w, a place at random (16 tries for
-   >= 30 % foreground and, irt rows, >= 10 % labelled), aug2's deform (geo_p G) sampled on the CPU by the workers (nt_sample3 on the GPU after mega's nwc pin
-   bump), then aug2_apply in the step (intensity, RandConv, illumination, inversion, blank boxes, the 32 flips); the input normalised
+   >= 30 % foreground and, irt rows, >= 10 % labelled), aug2's deform (geo_p G) sampled in the step by nwc's nt_sample3 from the source box the workers read
+   (--gpu-sample 0: on the CPU by the workers), then aug2_apply in the step (intensity, RandConv, illumination, inversion, blank boxes, the 32 flips); the input normalised
    as unet2_norm (the crop's foreground z-score). Loss: nt_soft_bce_dice of the ink head (U2_INK) against the target over aug2's
    mask. AdamW (wd 0.05), linear warm-up then a cosine to the min lr. OUTDIR/f-<step>.nwc every N steps and at the end (last.nwc,
    resumed when present). Held-out scoring is the ink harness's on the checkpoints (G4: frag5 frag6 p4h 0814 w029 ink9). */
@@ -30,13 +30,14 @@ typedef struct {
     double w;
     int irt;
 } f2row;
-typedef struct { uint8_t *ct, *tg, *cf, *va; double norm[4], lab; int irt; uint64_t seed; int row; } f2crop;
+typedef struct { uint8_t *ct, *tg, *cf, *va; double norm[4], lab; int irt; uint64_t seed; int row; aug2_geo g; int64_t d[3]; } f2crop;   /* (g.on with va null: the source box [d], sampled on the GPU) */
 static f2row *FR;
 static int NFR;
 static char FTSV[1024];
 static int64_t FP = 256;
 static aug2_cfg FC;
 static uint64_t FSEED = 1;
+static int FGPU = 1;   /* (--gpu-sample: the deform sampled in the step by nt_sample3; 0: on the CPU by the workers) */
 enum { FQ = 4 };
 static f2crop FQB[FQ];
 static int fqn, fqh;
@@ -152,8 +153,24 @@ static int f2make(f2row *R, int nr, double wsum, uint64_t idx, f2crop *o)
     }
     aug2_geo g;
     if (aug2_geo_make(&FC, sd, &C, q, P, w->sh, &g)) return free(pc), free(cb), -1;
-    o->ct = malloc((size_t)n), o->tg = malloc((size_t)n), o->va = malloc((size_t)n), o->cf = w->cf ? malloc((size_t)n) : nullptr;
     int bad = 0;
+    o->g = (aug2_geo){0};
+    if (g.on && FGPU) {   /* (the source box and the lattice go to the step) */
+        for (int a = 0; a < 3; a++) o->d[a] = g.hi[a] - g.lo[a];
+        const size_t nb = (size_t)(o->d[0] * o->d[1] * o->d[2]);
+        o->ct = malloc(nb), o->tg = malloc(nb), o->cf = w->cf ? malloc(nb) : nullptr, o->va = nullptr;
+        bad = !o->ct || !o->tg || f2read(w->ct, g.lo, g.hi, o->ct) || f2read(w->tg, g.lo, g.hi, o->tg) || (w->cf && f2read(w->cf, g.lo, g.hi, o->cf));
+        free(cb), free(pc);
+        if (bad) return aug2_geo_free(&g), free(o->ct), free(o->tg), free(o->cf), -1;
+        int64_t h[256], nl = 0;
+        aug2_geo_hist(&g, o->ct, P, h);
+        f2norm(h, o->norm);
+        for (size_t i = 0; i < nb; i += 8) nl += (w->irt ? o->tg[i] != 0 : 1) && (!o->cf || o->cf[i]);
+        o->lab = (double)nl * 8 / (double)nb, o->irt = w->irt, o->seed = sd, o->row = ri, o->g = g;
+        return 0;
+    }
+    for (int a = 0; a < 3; a++) o->d[a] = P;
+    o->ct = malloc((size_t)n), o->tg = malloc((size_t)n), o->va = malloc((size_t)n), o->cf = w->cf ? malloc((size_t)n) : nullptr;
     if (g.on) {
         const size_t nb = (size_t)((g.hi[0] - g.lo[0]) * (g.hi[1] - g.lo[1]) * (g.hi[2] - g.lo[2]));
         uint8_t *bc = malloc(nb), *bt = malloc(nb), *bf = w->cf ? malloc(nb) : nullptr;
@@ -208,11 +225,11 @@ static double f2now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t
 /* the step's graph: aug2_apply -> the student -> the ink loss */
 static nt f2graph(const aug2_cfg *c, const f2crop *k)
 {
-    const int64_t P = FP, Pd[3] = {P, P, P};
+    const int64_t P = FP, *Pd = k->d;
     aug2_in in = {.ct = nt_input(NT_U8, 3, Pd, k->ct), .tg = nt_input(NT_U8, 3, Pd, k->tg), .cf = k->cf ? nt_input(NT_U8, 3, Pd, k->cf) : nullptr,
-                  .valid = nt_input(NT_U8, 3, Pd, k->va), .irt = k->irt, .norm = {k->norm[0], k->norm[1], k->norm[2], k->norm[3]}};
+                  .valid = k->va ? nt_input(NT_U8, 3, Pd, k->va) : nullptr, .irt = k->irt, .norm = {k->norm[0], k->norm[1], k->norm[2], k->norm[3]}};
     nt x, t, m;
-    aug2_apply(c, k->seed, nullptr, P, &in, &x, &t, &m);
+    aug2_apply(c, k->seed, k->g.on ? &k->g : nullptr, P, &in, &x, &t, &m);
     nt_mega2_out o;
     nt h = unet2_forward(x, &o);
     nt ink = nt_slice(h, (int64_t[]){0, U2_INK, 0, 0, 0}, (int64_t[]){1, U2_INK + 1, P, P, P});
@@ -220,7 +237,7 @@ static nt f2graph(const aug2_cfg *c, const f2crop *k)
 }
 int cmd_ft2(int argc, char **argv)
 {
-    if (argc < 4) return fprintf(stderr, "usage: mega ft2 INIT|- OUTDIR --items TSV [--p P] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--workers W] [--seed S] [--geo G] [--aug I,R,L,V,B] [--save N]\n"), 2;
+    if (argc < 4) return fprintf(stderr, "usage: mega ft2 INIT|- OUTDIR --items TSV [--p P] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--workers W] [--seed S] [--geo G] [--aug I,R,L,V,B] [--save N] [--gpu-sample 0|1]\n"), 2;
     const char *init = argv[2], *out = argv[3];
     int steps = 20000, warm = 500, nw = 4, save = 2000;
     double lr0 = 1e-4, lr1 = 1e-6;
@@ -240,6 +257,7 @@ int cmd_ft2(int argc, char **argv)
         else if (!strcmp(a, "--seed")) FSEED = strtoull(v, nullptr, 10);
         else if (!strcmp(a, "--geo")) FC.geo_p = (float)atof(v);
         else if (!strcmp(a, "--save")) save = atoi(v);
+        else if (!strcmp(a, "--gpu-sample")) FGPU = atoi(v);
         else if (!strcmp(a, "--aug")) {
             FC.int_p = FC.rc_p = FC.il_p = FC.inv_p = FC.blank_p = 0;
             sscanf(v, "%f,%f,%f,%f,%f", &FC.int_p, &FC.rc_p, &FC.il_p, &FC.inv_p, &FC.blank_p);
@@ -255,7 +273,7 @@ int cmd_ft2(int argc, char **argv)
     if (system(d)) return 1;
     const int64_t P = FP, n = P * P * P;
     /* the parameters (a first build on a blank crop), then INIT's weights before the optimiser's state exists */
-    f2crop z = {.ct = calloc((size_t)n, 1), .tg = calloc((size_t)n, 1), .va = malloc((size_t)n), .norm = {0, 255, 0, 1}};
+    f2crop z = {.ct = calloc((size_t)n, 1), .tg = calloc((size_t)n, 1), .va = malloc((size_t)n), .norm = {0, 255, 0, 1}, .d = {P, P, P}};
     memset(z.va, 255, (size_t)n);
     nt_step_begin();
     (void)f2graph(&FC, &z);
@@ -290,7 +308,7 @@ int cmd_ft2(int argc, char **argv)
         nt_opt_step(&opt, g);
         nt_out(L, lv);
         nt_step_end();
-        free(k.ct), free(k.tg), free(k.va), free(k.cf);
+        free(k.ct), free(k.tg), free(k.va), free(k.cf), aug2_geo_free(&k.g);
         if (isfinite(lv[0])) sl += lv[0], slab += k.lab, ns++;
         if ((it + 1) % 50 == 0) {
             printf("step %d: loss %.4f lr %.3g labelled %.3f | %.0f ms/step (wait %.0f)\n", it + 1, sl / fmax(ns, 1), opt.lr, slab / fmax(ns, 1), (f2now() - t0) * 20, tw * 20);
