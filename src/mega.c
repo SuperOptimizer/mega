@@ -204,7 +204,8 @@ typedef struct {
     nt_arr *za;
     int64_t S, org[3], ntl, (*t)[7];   /* (idx iz iy ix oz oy ox) */
     uint8_t *u[WSL];
-    float lx[WSL][256];
+    float lx[WSL][256], *x[WSL], *fg[WSL];   /* (x, fg: MEGA_WSM_U8=0, the f32 input and mask made here as the serial loop makes them) */
+    int f32;
     int64_t ti[WSL];
     int st[WSL];   /* 0 free, 1 a tile, 2 an empty tile, 3 a read error */
     pthread_mutex_t mu;
@@ -227,7 +228,15 @@ static void *wsm_reader(void *arg)
             int64_t h[256] = {0};
             const uint8_t *u = R->u[s];
             for (int64_t i = 0; i < S3; i++) h[u[i]]++;
-            if (h[0] < S3) {
+            if (h[0] < S3 && R->f32) {   /* (the serial loop's sums, in its order: its bits on any nwc) */
+                st = 1;
+                double m = 0, q = 0;
+                for (int64_t i = 0; i < S3; i++) m += u[i] / 255.0;
+                m /= (double)S3;
+                for (int64_t i = 0; i < S3; i++) q += (u[i] / 255.0 - m) * (u[i] / 255.0 - m);
+                const double sd = fmax(sqrt(q / (double)(S3 - 1)), 1.0);
+                for (int64_t i = 0; i < S3; i++) R->x[s][i] = (float)((u[i] / 255.0 - m) / sd), R->fg[s][i] = u[i] != 0;
+            } else if (h[0] < S3) {
                 st = 1;
                 int64_t a = 0, b = 0;   /* (sum v, sum v^2: exact) */
                 for (int v = 1; v < 256; v++) a += h[v] * v, b += h[v] * v * v;
@@ -320,7 +329,12 @@ static int cmd_wsm(int argc, char **argv)
                     int64_t *t = R.t[R.ntl++];
                     t[0] = idx, t[1] = iz, t[2] = iy, t[3] = ix, t[4] = og[0][iz], t[5] = og[1][iy], t[6] = og[2][ix];
                 }
-        for (int s = 0; s < WSL; s++) R.u[s] = nt_host_alloc((size_t)S3);
+        const char *e8 = getenv("MEGA_WSM_U8");
+        R.f32 = e8 && !strcmp(e8, "0");   /* (an older nwc maps the u8 tile through the tables with other bits than its f32 input: job 865) */
+        for (int s = 0; s < WSL; s++) {
+            R.u[s] = nt_host_alloc((size_t)S3);
+            if (R.f32) R.x[s] = nt_host_alloc(sizeof(float) * (size_t)S3), R.fg[s] = nt_host_alloc(sizeof(float) * (size_t)S3);
+        }
         float lfg[256];
         for (int v = 0; v < 256; v++) lfg[v] = v != 0;
         /* the outputs: two sets (the step in flight's and the one delivered) */
@@ -384,10 +398,15 @@ static int cmd_wsm(int argc, char **argv)
             }
             const int b = (int)(nrun & 1);
             nt_step_begin();
-            nt x8 = nt_input_ref(NT_U8, 5, (int64_t[]){1, 1, S, S, S}, R.u[s]), xi = nt_cast(x8, NT_I32);
+            const int64_t sh5[5] = {1, 1, S, S, S};
+            nt xin, fgt, bd, Q, ph96, dph, phic, ct;
+            if (R.f32) xin = nt_input_ref(NT_F32, 5, sh5, R.x[s]), fgt = nt_input_ref(NT_F32, 5, sh5, R.fg[s]);
+            else {
+                nt xi = nt_cast(nt_input_ref(NT_U8, 5, sh5, R.u[s]), NT_I32);
+                xin = nt_gather(nt_input(NT_F32, 1, (int64_t[]){256}, R.lx[s]), xi), fgt = nt_gather(nt_input(NT_F32, 1, (int64_t[]){256}, lfg), xi);
+            }
             nt h[RESENC_MAXH];
-            resenc_forward(&RESENC_DINO_GUIDED, nt_gather(nt_input(NT_F32, 1, (int64_t[]){256}, R.lx[s]), xi), h);
-            nt fgt = nt_gather(nt_input(NT_F32, 1, (int64_t[]){256}, lfg), xi), bd, Q, ph96, dph, phic, ct;
+            resenc_forward(&RESENC_DINO_GUIDED, xin, h);
             mega_wsm_heads(fgt, &bd, &Q, &ph96, &dph, &phic, &ct);
             if (!loaded) {
                 if (wsm_load_torch(argv[2])) return 1;
