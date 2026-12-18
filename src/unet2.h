@@ -7,8 +7,8 @@
 #include "nt.h"
 #include "nt_mega2.h"
 
-/* the head channels (plan.md): ink logit, sheet (recto) logit, normal (3), winding phase (cos, sin), one spare */
-enum { U2_INK, U2_SHEET, U2_NRM, U2_PHC = 5, U2_PHS, U2_SPARE, U2_NOUT };
+/* the head channels: ink logit, sheet logit (WSM's band), WSM's Q (5), winding phase (cos, sin) */
+enum { U2_INK, U2_SHEET, U2_Q, U2_PHC = 7, U2_PHS, U2_NOUT };
 /* the configuration: nt_mega2_defaults with U2_NOUT outputs, then MEGA2_BLOCKS (attention blocks) */
 const nt_mega2_cfg *unet2_cfg(void);
 /* x [N][1][P^3] (unet2_norm's), P a multiple of 32; o: heads [N][U2_NOUT][P^3], tok [N][T][384], f0, lv[] */

@@ -45,3 +45,442 @@ int cmd_unet2(int argc, char **argv)
     nt_free_all();
     return 0;
 }
+
+/* ======== mega distill: S1 (docs/plan.md): the student distilled from WSM v2 on fine (~2.4 um) crops ========
+   mega distill WSM.pt.zst OUTDIR [--p P (256)] [--steps N (20000)] [--lr LR (3e-4)] [--workers W (4)] [--block BH (512)]
+                [--reuse R (16)] [--sources TSV (data/sslsources.tsv)] [--seed S] [--log BOXES.log] [--wh WH (1)] [--eval E (500)]
+   Samples: a fine scan's crop (sslsources fine=1: level 0, or level 1 of a 1.129 um scan) cut from a block of BH^3 (fetched from
+   the open-data bucket chunk by chunk, every block checked by build/reserved -r and logged first; R crops a block):
+     view a: the crop trilinear on the 4x grid of a 9.362 um grid, P^3 (~2.34 um voxels)
+     view b: view a mean-pooled 4^3 (T = P / 4 voxels of 9.362 um a side), then M1's gaussian + noise (data/degmodel-v1.json) to u8
+     view c: view b trilinear x4 (in the graph; sr4 later)
+   The teacher, frozen: WSM v2 (resenc.c, MEGA_BASE wsm2) on view b: its patch tokens (T/8 a side = the student's level 5, P/32)
+   and its band / Q / phase heads (T^3, trilinear x4 to P^3). The student on view a (even steps) or c (odd): loss = 1 - the mean
+   cosine of its level-5 tokens (a 384 -> 480 projection, m2.dproj) to the teacher's + WH x (BCE of the sheet head to sigmoid(band)
+   + MSE of the 5 Q heads to Q + the band-weighted MSE of the phase heads (cos, sin) to WSM's demodulated phase). Scrolls
+   PHerc0814 / PHerc1667 (the ink harness's) are never trained on: every E steps, E/50 of their samples give the held-out loss
+   and token cosine. OUTDIR/d-<step>.nwc every 2000 steps and at the end (weights + optimiser; the teacher's are in it too). */
+#include <pthread.h>
+#include <stdatomic.h>
+#include <unistd.h>
+#include <libgen.h>
+#include "resenc.h"
+
+typedef struct {
+    char name[96], scroll[48], scan[32], url[512];
+    int hl, held;
+    double hum;
+    int64_t shp[3], zmax, zex0, zex1;
+    int32_t *cand;   /* level-5 papyrus points (z y x) */
+    int64_t ncand;
+} dsrc;
+typedef struct { uint8_t *a, *b; int held; } dsamp;
+static dsrc *DS;
+static int NDS;
+static int64_t DP = 256, DT = 64, DBH = 512;
+static int DR = 16;
+static char DRES[1200], DLOG[1200];
+static pthread_mutex_t dmu = PTHREAD_MUTEX_INITIALIZER, dlogmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t dcv = PTHREAD_COND_INITIALIZER, dcv2 = PTHREAD_COND_INITIALIZER;
+enum { DQ = 6 };
+static dsamp DQB[2][DQ];   /* (ring per split: 0 train, 1 held) */
+static int dqn[2], dqh[2];
+static atomic_int dstop;
+static atomic_llong dbytes, dblocks;
+
+static uint64_t dxs(uint64_t *s) { *s ^= *s << 13, *s ^= *s >> 7, *s ^= *s << 17; return *s; }
+/* chunk (k) of level url (raw 128^3 u8) into dst; 0 absent (zeros), 1 read, -1 failed */
+static int dchunk(const char *url, const int64_t k[3], uint8_t *dst)
+{
+    char cmd[1400];
+    snprintf(cmd, sizeof cmd, "curl -s --retry 3 -w '%%{http_code}' -o - '%s/%lld/%lld/%lld'", url, (long long)k[0], (long long)k[1], (long long)k[2]);
+    for (int t = 0; t < 4; t++) {
+        FILE *f = popen(cmd, "r");
+        if (!f) continue;
+        static const size_t N = 128 * 128 * 128;
+        uint8_t *buf = malloc(N + 8);
+        const size_t got = fread(buf, 1, N + 8, f);
+        pclose(f);
+        if (got == 3 && (!memcmp(buf, "404", 3) || !memcmp(buf, "403", 3))) return free(buf), memset(dst, 0, N), 0;
+        if (got == N + 3 && !memcmp(buf + N, "200", 3)) return memcpy(dst, buf, N), free(buf), 1;
+        free(buf);
+    }
+    return -1;
+}
+typedef struct { const char *url; int64_t (*ks)[3]; int nk; atomic_int next; uint8_t *v; int64_t o[3], n; atomic_int bad; } dfetch;
+static void *dfetch_w(void *arg)
+{
+    dfetch *f = arg;
+    uint8_t *c = malloc(128 * 128 * 128);
+    for (int i; (i = atomic_fetch_add(&f->next, 1)) < f->nk;) {
+        const int64_t *k = f->ks[i];
+        const int r = dchunk(f->url, k, c);
+        if (r < 0) { atomic_store(&f->bad, 1); continue; }
+        dbytes += r ? 128 * 128 * 128 : 0;
+        for (int64_t z = 0; z < 128; z++)
+            for (int64_t y = 0; y < 128; y++) {
+                const int64_t gz = k[0] * 128 + z - f->o[0], gy = k[1] * 128 + y - f->o[1], gx = k[2] * 128 - f->o[2];
+                if (gz < 0 || gz >= f->n || gy < 0 || gy >= f->n) continue;
+                for (int64_t x = 0; x < 128; x++)
+                    if (gx + x >= 0 && gx + x < f->n) f->v[(gz * f->n + gy) * f->n + gx + x] = c[(z * 128 + y) * 128 + x];
+            }
+    }
+    free(c);
+    return nullptr;
+}
+/* the n^3 box at o of a level (aligned or not), 8 curl threads; 0, or -1 */
+static int dbox(const char *url, const int64_t o[3], int64_t n, uint8_t *v)
+{
+    dfetch f = {.url = url, .v = v, .n = n};
+    memcpy(f.o, o, sizeof f.o);
+    const int64_t a0 = o[0] / 128, a1 = (o[0] + n - 1) / 128, b0 = o[1] / 128, b1 = (o[1] + n - 1) / 128, c0 = o[2] / 128, c1 = (o[2] + n - 1) / 128;
+    f.ks = malloc(sizeof *f.ks * (size_t)((a1 - a0 + 1) * (b1 - b0 + 1) * (c1 - c0 + 1)));
+    for (int64_t a = a0; a <= a1; a++)
+        for (int64_t b = b0; b <= b1; b++)
+            for (int64_t c = c0; c <= c1; c++) f.ks[f.nk][0] = a, f.ks[f.nk][1] = b, f.ks[f.nk][2] = c, f.nk++;
+    memset(v, 0, (size_t)(n * n * n));
+    pthread_t th[8];
+    for (int i = 0; i < 8; i++) pthread_create(&th[i], nullptr, dfetch_w, &f);
+    for (int i = 0; i < 8; i++) pthread_join(th[i], nullptr);
+    free(f.ks);
+    return atomic_load(&f.bad) ? -1 : 0;
+}
+static int djson_shape(const char *url, int64_t shp[3])
+{
+    char cmd[1200], buf[4096];
+    snprintf(cmd, sizeof cmd, "curl -sf --retry 3 '%s/.zarray'", url);
+    FILE *f = popen(cmd, "r");
+    if (!f) return -1;
+    const size_t n = fread(buf, 1, sizeof buf - 1, f);
+    pclose(f);
+    buf[n] = 0;
+    const char *p = strstr(buf, "\"shape\"");
+    if (!p || !(p = strchr(p, '['))) return -1;
+    return sscanf(p, "[ %lld , %lld , %lld", (long long *)&shp[0], (long long *)&shp[1], (long long *)&shp[2]) == 3 ? 0 : -1;
+}
+/* reserved -r on a level-0 box, logged; 1 ok */
+static int dreserved_ok(const dsrc *s, const int64_t b0[3], const int64_t b1[3])
+{
+    char cmd[2600];
+    snprintf(cmd, sizeof cmd, "echo '%s %s %lld %lld %lld %lld %lld %lld' | '%s' -r -l '%s' - > /dev/null 2>&1", s->scroll, s->scan, (long long)b0[0], (long long)b0[1],
+             (long long)b0[2], (long long)b1[0], (long long)b1[1], (long long)b1[2], DRES, DLOG);
+    pthread_mutex_lock(&dlogmu);
+    const int r = system(cmd);
+    pthread_mutex_unlock(&dlogmu);
+    return r == 0;
+}
+static int dsources(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return fprintf(stderr, "mega distill: cannot read %s\n", path), -1;
+    char ln[4096];
+    while (fgets(ln, sizeof ln, f)) {
+        if (ln[0] == '#') continue;
+        char *fld[16] = {0}, *sv = nullptr;
+        int k = 0;
+        for (char *t = strtok_r(ln, "\t\n", &sv); t && k < 16; t = strtok_r(nullptr, "\t\n", &sv)) fld[k++] = t;
+        if (k < 13 || strcmp(fld[12], "1") || atof(fld[3]) < 1.0) continue;
+        DS = realloc(DS, sizeof *DS * (size_t)(NDS + 1));
+        dsrc *s = &DS[NDS];
+        memset(s, 0, sizeof *s);
+        snprintf(s->name, sizeof s->name, "%s", fld[0]), snprintf(s->scroll, sizeof s->scroll, "%s", fld[1]), snprintf(s->scan, sizeof s->scan, "%s", fld[2]);
+        const double um = atof(fld[3]);
+        s->hl = um > 2.0 ? 0 : 1, s->hum = um * (1 << s->hl);
+        snprintf(s->url, sizeof s->url, "%s/%d", fld[6], s->hl);
+        s->zmax = atoll(fld[9]), s->zex0 = atoll(fld[10]), s->zex1 = atoll(fld[11]);
+        s->held = !strcmp(s->scroll, "PHerc0814") || !strcmp(s->scroll, "PHerc1667");
+        if (djson_shape(s->url, s->shp)) { fprintf(stderr, "mega distill: %s: no .zarray, skipped\n", s->url); continue; }
+        /* level-5 papyrus points: 12 random non-empty level-5 chunks below zmax, voxels over the median of their foreground */
+        char u5[600];
+        snprintf(u5, sizeof u5, "%s/5", fld[6]);
+        int64_t s5[3];
+        if (djson_shape(u5, s5)) continue;
+        const int64_t zl = s5[0] < s->zmax / 32 ? s5[0] : s->zmax / 32, nc[3] = {(zl + 127) / 128, (s5[1] + 127) / 128, (s5[2] + 127) / 128};
+        uint64_t r = 0x5ca1ab1eull + (uint64_t)NDS * 7919;
+        uint8_t *c = malloc(128 * 128 * 128);
+        int got = 0;
+        int64_t hist[256] = {0}, nfg = 0;
+        int64_t (*keep)[3] = malloc(sizeof *keep * 12);
+        uint8_t **kv = malloc(sizeof *kv * 12);
+        for (int t = 0; t < 120 && got < 12 && nc[0] > 0; t++) {
+            const int64_t k[3] = {(int64_t)(dxs(&r) % (uint64_t)nc[0]), (int64_t)(dxs(&r) % (uint64_t)nc[1]), (int64_t)(dxs(&r) % (uint64_t)nc[2])};
+            if (dchunk(u5, k, c) != 1) continue;
+            int64_t nz = 0;
+            for (int64_t i = 0; i < 128 * 128 * 128; i++) nz += c[i] != 0;
+            if (nz < 128 * 128 * 128 / 5) continue;
+            for (int64_t i = 0; i < 128 * 128 * 128; i++) if (c[i]) hist[c[i]]++, nfg++;
+            memcpy(keep[got], k, sizeof k), kv[got] = malloc(128 * 128 * 128), memcpy(kv[got], c, 128 * 128 * 128), got++;
+        }
+        int med = 1;
+        for (int64_t acc = 0; med < 255 && (acc += hist[med]) < nfg / 2; med++) {}
+        for (int g = 0; g < got; g++)
+            for (int64_t i = 0; i < 128 * 128 * 128; i++) {
+                const int64_t z = keep[g][0] * 128 + i / (128 * 128);
+                if (kv[g][i] > med && z < zl) {
+                    if (!(s->ncand & 1023)) s->cand = realloc(s->cand, sizeof *s->cand * 3 * (size_t)(s->ncand + 1024));
+                    s->cand[3 * s->ncand] = (int32_t)z, s->cand[3 * s->ncand + 1] = (int32_t)(keep[g][1] * 128 + i / 128 % 128),
+                    s->cand[3 * s->ncand + 2] = (int32_t)(keep[g][2] * 128 + i % 128), s->ncand++;
+                }
+            }
+        for (int g = 0; g < got; g++) free(kv[g]);
+        free(kv), free(keep), free(c);
+        if (s->ncand < 100) { fprintf(stderr, "mega distill: %s: no papyrus at level 5, skipped\n", s->name); continue; }
+        printf("mega distill: source %s (%s, %.3f um, level %d): %lld candidates\n", s->name, s->held ? "held" : "train", s->hum, s->hl, (long long)s->ncand);
+        fflush(stdout);
+        NDS++;
+    }
+    fclose(f);
+    return NDS;
+}
+/* a block: a random papyrus point of a source of the split, the block aligned to chunks around it, z within the readable range;
+   reserved-checked, then fetched */
+static int dblock(int held, uint64_t *r, int *si, int64_t o[3], uint8_t *v)
+{
+    for (int t = 0; t < 200; t++) {
+        const int i = (int)(dxs(r) % (uint64_t)NDS);
+        const dsrc *s = &DS[i];
+        if (s->held != held) continue;
+        const int64_t L0 = 1 << s->hl, f5 = 32 / L0;
+        const int32_t *c = s->cand + 3 * (int64_t)(dxs(r) % (uint64_t)s->ncand);
+        for (int a = 0; a < 3; a++) {
+            int64_t p = (int64_t)c[a] * f5 - DBH / 2;
+            p = p < 0 ? 0 : p > s->shp[a] - DBH ? s->shp[a] - DBH : p;
+            o[a] = p / 128 * 128;
+        }
+        if (o[0] < 0 || o[1] < 0 || o[2] < 0) continue;
+        const int64_t b0[3] = {o[0] * L0, o[1] * L0, o[2] * L0}, b1[3] = {(o[0] + DBH) * L0, (o[1] + DBH) * L0, (o[2] + DBH) * L0};
+        if (b1[0] > s->zmax || (s->zex1 > 0 && b1[0] > s->zex0 && b0[0] < s->zex1)) continue;
+        if (!dreserved_ok(s, b0, b1)) continue;
+        if (dbox(s->url, o, DBH, v)) continue;
+        int64_t nz = 0;
+        for (int64_t k = 0; k < DBH * DBH * DBH; k += 97) nz += v[k] != 0;
+        if (nz * 97 < DBH * DBH * DBH / 3) continue;
+        *si = i;
+        dblocks++;
+        return 0;
+    }
+    return -1;
+}
+/* views a (P^3 u8) and b (T^3 u8) of a crop of block v at a random place; -1 when b is mostly masked */
+static int dviews(const uint8_t *v, double hum, uint64_t *r, uint8_t *a, uint8_t *b, float *af, float *bf, float *tmp)
+{
+    const double s = 9.362 / hum, sp = s / 4;   /* (block voxels a view-a voxel) */
+    const int64_t H = (int64_t)ceil((double)DT * s) + 2, P = DP, T = DT;
+    if (H > DBH) return -1;
+    const double org[3] = {(double)(dxs(r) % (uint64_t)(DBH - H + 1)), (double)(dxs(r) % (uint64_t)(DBH - H + 1)), (double)(dxs(r) % (uint64_t)(DBH - H + 1))};
+    const double z0[3] = {0, 0, 0};
+    feed_resample(v, DBH, 1.0, z0, org, sp, P, af);   /* (block-voxel units: point k at org + (k + 1/2) sp - 1/2) */
+    int64_t nz = 0;
+    for (int64_t z = 0; z < T; z++)
+        for (int64_t y = 0; y < T; y++)
+            for (int64_t x = 0; x < T; x++) {
+                double m = 0;
+                for (int dz = 0; dz < 4; dz++)
+                    for (int dy = 0; dy < 4; dy++) {
+                        const float *q = af + ((4 * z + dz) * P + 4 * y + dy) * P + 4 * x;
+                        m += q[0] + q[1] + q[2] + q[3];
+                    }
+                bf[(z * T + y) * T + x] = (float)(m / 64), nz += m > 32;
+            }
+    if (nz < T * T * T * 6 / 10) return -1;
+    for (int64_t i = 0; i < P * P * P; i++) a[i] = (uint8_t)(af[i] < 0 ? 0 : af[i] > 255 ? 255 : lrintf(af[i]));
+    feed_degrade(bf, T, r, b, tmp);
+    return 0;
+}
+static void *dworker(void *arg)
+{
+    const int id = (int)(intptr_t)arg, held = id == 0;   /* (worker 0 serves the held-out split) */
+    uint64_t r = 0x9e3779b97f4a7c15ull * (uint64_t)(id + 1) + 12345;
+    uint8_t *v = malloc((size_t)(DBH * DBH * DBH));
+    float *af = malloc(sizeof *af * (size_t)(DP * DP * DP)), *bf = malloc(sizeof *bf * (size_t)(DT * DT * DT)), *tmp = malloc(sizeof *tmp * (size_t)DBH);
+    int si = -1, uses = 0;
+    while (!atomic_load(&dstop)) {
+        if (si < 0 || uses >= DR) {
+            if (dblock(held, &r, &si, (int64_t[3]){0}, v)) { fprintf(stderr, "mega distill: worker %d: no block\n", id); sleep(5); continue; }
+            uses = 0;
+        }
+        uint8_t *a = malloc((size_t)(DP * DP * DP)), *b = malloc((size_t)(DT * DT * DT));
+        int ok = -1;
+        for (int t = 0; t < 8 && ok; t++) ok = dviews(v, DS[si].hum, &r, a, b, af, bf, tmp);
+        uses++;
+        if (ok) { free(a), free(b), uses = DR; continue; }
+        pthread_mutex_lock(&dmu);
+        while (dqn[held] == DQ && !atomic_load(&dstop)) pthread_cond_wait(&dcv2, &dmu);
+        DQB[held][(dqh[held] + dqn[held]++) % DQ] = (dsamp){a, b, held};
+        pthread_cond_broadcast(&dcv);
+        pthread_mutex_unlock(&dmu);
+    }
+    free(v), free(af), free(bf), free(tmp);
+    return nullptr;
+}
+static dsamp dtake(int held)
+{
+    pthread_mutex_lock(&dmu);
+    while (!dqn[held]) pthread_cond_wait(&dcv, &dmu);
+    dsamp s = DQB[held][dqh[held]];
+    dqh[held] = (dqh[held] + 1) % DQ, dqn[held]--;
+    pthread_cond_broadcast(&dcv2);
+    pthread_mutex_unlock(&dmu);
+    return s;
+}
+static nt dch(nt x, int64_t lo, int64_t hi)   /* channels lo..hi of [N][C][...] */
+{
+    int64_t st[5] = {0, lo, 0, 0, 0}, sp[5];
+    for (int i = 0; i < 5; i++) sp[i] = nt_dim(x, i);
+    sp[1] = hi;
+    return nt_slice(x, st, sp);
+}
+static nt dup4(nt x) { return nt_upsample_linear(x, (int64_t[]){4 * nt_dim(x, 2), 4 * nt_dim(x, 3), 4 * nt_dim(x, 4)}, 0); }
+/* the step's graph: the student on view a (va) or c (from vb), the teacher on vb; *Ltok / *Lhead; the loss */
+static nt dgraph(float *xa, float *xb, float *xt, float *fg, int viewc, nt proj, double wh, nt *Ltok, nt *Lhead)
+{
+    const int64_t P = DP, T = DT;
+    nt x = viewc ? dup4(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, xb)) : nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, P, P, P}, xa);
+    nt_mega2_out o;
+    nt h = unet2_forward(x, &o);
+    nt th[RESENC_MAXH], bd, Q, ph96, dph, phic, cs;
+    resenc_forward(&RESENC_DINO_GUIDED, nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, xt), th);
+    mega_wsm_heads(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, fg), &bd, &Q, &ph96, &dph, &phic, &cs);
+    /* tokens: student [1][G^3][384] x proj -> [1][G^3][480]; teacher WSM_TOK [1][480][G][G][G] */
+    const int64_t G = T / 8, G3 = G * G * G;
+    nt sp = nt_matmul(o.tok, proj), tt = nt_transpose(nt_reshape(WSM_TOK, 3, (int64_t[]){1, 480, G3}), 1, 2);
+    nt dot = nt_sum(nt_mul(sp, tt), 1u << 2, 0), ns = nt_sum(nt_square(sp), 1u << 2, 0), nt2 = nt_sum(nt_square(tt), 1u << 2, 0);
+    nt cosv = nt_mul(dot, nt_rsqrt(nt_adds(nt_mul(ns, nt2), 1e-12)));
+    *Ltok = nt_adds(nt_neg(nt_mean_all(cosv)), 1);
+    /* heads */
+    nt pb = dup4(nt_sigmoid(bd)), xs = dch(h, U2_SHEET, U2_SHEET + 1);
+    nt bce = nt_mean_all(nt_sub(nt_add(nt_relu(xs), nt_log(nt_adds(nt_exp(nt_neg(nt_abs(xs))), 1))), nt_mul(xs, pb)));
+    nt lq = nt_mean_all(nt_square(nt_sub(dch(h, U2_Q, U2_Q + 5), dup4(Q))));
+    nt ang = nt_muls(dup4(phic), 2 * M_PI), ca = nt_cos(ang), sa = nt_sin(ang);
+    nt c0 = nt_reshape(nt_slice(cs, (int64_t[]){0, 0}, (int64_t[]){1, 1}), 5, (int64_t[]){1, 1, 1, 1, 1});
+    nt s0 = nt_reshape(nt_slice(cs, (int64_t[]){0, 1}, (int64_t[]){1, 2}), 5, (int64_t[]){1, 1, 1, 1, 1});
+    nt tc = nt_add(nt_mul(ca, c0), nt_mul(sa, s0)), ts = nt_sub(nt_mul(sa, c0), nt_mul(ca, s0));
+    nt lph = nt_mean_all(nt_mul(pb, nt_add(nt_square(nt_sub(dch(h, U2_PHC, U2_PHC + 1), tc)), nt_square(nt_sub(dch(h, U2_PHS, U2_PHS + 1), ts)))));
+    *Lhead = nt_add(nt_add(bce, lq), lph);
+    (void)P;
+    return nt_add(*Ltok, nt_muls(*Lhead, wh));
+}
+int cmd_distill(int argc, char **argv)
+{
+    if (argc < 4) return fprintf(stderr, "usage: mega distill WSM.pt.zst OUTDIR [--p P] [--steps N] [--lr LR] [--workers W] [--block BH] [--reuse R] [--sources TSV] [--log LOG] [--wh WH] [--eval E]\n"), 2;
+    const char *wsm = argv[2], *out = argv[3], *srcs = "data/sslsources.tsv";
+    int steps = 20000, nw = 4, ev = 500;
+    double lr = 3e-4, wh = 1;
+    uint64_t seed = 1;
+    snprintf(DLOG, sizeof DLOG, "%s/boxes.log", out);
+    for (int i = 4; i < argc; i++) {
+        const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : nullptr;
+        if (!v) return fprintf(stderr, "mega distill: %s needs a value\n", a), 2;
+        if (!strcmp(a, "--p")) DP = atoll(v);
+        else if (!strcmp(a, "--steps")) steps = atoi(v);
+        else if (!strcmp(a, "--lr")) lr = atof(v);
+        else if (!strcmp(a, "--workers")) nw = atoi(v);
+        else if (!strcmp(a, "--block")) DBH = atoll(v);
+        else if (!strcmp(a, "--reuse")) DR = atoi(v);
+        else if (!strcmp(a, "--sources")) srcs = v;
+        else if (!strcmp(a, "--log")) snprintf(DLOG, sizeof DLOG, "%s", v);
+        else if (!strcmp(a, "--wh")) wh = atof(v);
+        else if (!strcmp(a, "--eval")) ev = atoi(v);
+        else if (!strcmp(a, "--seed")) seed = strtoull(v, nullptr, 10);
+        else return fprintf(stderr, "mega distill: unknown %s\n", a), 2;
+        i++;
+    }
+    if (DP % 32 || DBH % 128 || nw < 2) return fprintf(stderr, "mega distill: --p a multiple of 32, --block of 128, --workers >= 2\n"), 2;
+    DT = DP / 4;
+    char d[1200];
+    snprintf(d, sizeof d, "%s", argv[0]);
+    snprintf(DRES, sizeof DRES, "%s/reserved", dirname(d));
+    if (access(DRES, X_OK)) return fprintf(stderr, "mega distill: %s: not found (make build/reserved)\n", DRES), 1;
+    snprintf(d, sizeof d, "mkdir -p '%s'", out);
+    if (system(d)) return 1;
+    if (feed_deg_init("data/degmodel-v1.json", seed)) return 1;
+    if (dsources(srcs) <= 0) return fprintf(stderr, "mega distill: no sources\n"), 1;
+    setenv("MEGA_BASE", "wsm2", 1);
+    mega_set_base(wsm);
+    const int64_t P = DP, T = DT, P3 = P * P * P, T3 = T * T * T;
+    float *xa = nt_host_alloc(sizeof(float) * (size_t)P3), *xb = nt_host_alloc(sizeof(float) * (size_t)T3), *xt = nt_host_alloc(sizeof(float) * (size_t)T3),
+          *fg = nt_host_alloc(sizeof(float) * (size_t)T3), *lv = nt_host_alloc(sizeof(float) * 3);
+    memset(xa, 0, sizeof(float) * (size_t)P3), memset(xb, 0, sizeof(float) * (size_t)T3), memset(xt, 0, sizeof(float) * (size_t)T3);
+    for (int64_t i = 0; i < T3; i++) fg[i] = 1;
+    /* the parameters: student, projection, teacher (loaded after this first build) */
+    nt_step_begin();
+    nt proj = nt_param("m2.dproj.w", 2, (int64_t[]){384, 480});
+    nt_init_normal(proj, 1 / sqrt(384.0), seed + 77);
+    nt lt, lh;
+    (void)dgraph(xa, xb, xt, fg, 0, proj, wh, &lt, &lh);
+    nt_step_end();
+    if (wsm_load_torch(wsm)) return 1;
+    const int np0 = unet2_params(nullptr, nullptr), np = np0 + 1;
+    nt *p = malloc(sizeof *p * (size_t)np), *g = malloc(sizeof *g * (size_t)np);
+    unet2_params(p, nullptr), p[np0] = proj;
+    nt_opt opt = {0};
+    nt_opt_init(&opt, NT_ADAMW, np, p);
+    opt.lr = lr, opt.wd = 0.05;
+    snprintf(d, sizeof d, "%s/last.nwc", out);
+    if (!access(d, R_OK) && nt_load_opt(d, &opt)) return fprintf(stderr, "mega distill: %s: cannot resume\n", d), 1;
+    if (wsm_load_torch(wsm)) return 1;   /* (the teacher's values again: a resumed file holds them too, as they were) */
+    printf("mega distill: P %lld (teacher %lld^3 at 9.362 um, %lld^3 tokens), %.2fM student parameters, %d sources, lr %.3g, wh %.2f, %d steps from %lld\n",
+           (long long)P, (long long)T, (long long)(T / 8), (double)unet2_count() / 1e6, NDS, lr, wh, steps, (long long)opt.t);
+    fflush(stdout);
+    pthread_t *th = malloc(sizeof *th * (size_t)nw);
+    for (int i = 0; i < nw; i++) pthread_create(&th[i], nullptr, dworker, (void *)(intptr_t)i);
+    double t0 = now(), sl[2] = {0}, tw = 0;
+    int ns = 0;
+    for (int it = (int)opt.t; it < steps; it++) {
+        const double tq = now();
+        dsamp s = dtake(0);
+        tw += now() - tq;
+        unet2_norm(s.a, P3, xa), unet2_norm(s.b, T3, xb), wsm_norm(s.b, T3, xt);
+        for (int64_t i = 0; i < T3; i++) fg[i] = s.b[i] != 0;
+        const double w = it < 1000 ? (it + 1) / 1000.0 : 1, f = (double)(it > 1000 ? it - 1000 : 0) / fmax(steps - 1000, 1);
+        opt.lr = lr * w * (0.02 + 0.98 * 0.5 * (1 + cos(M_PI * f)));
+        nt_step_begin();
+        nt L = dgraph(xa, xb, xt, fg, it & 1, proj, wh, &lt, &lh);
+        nt_grad(L, np, p, g);
+        nt_opt_step(&opt, g);
+        nt_out(lt, lv), nt_out(lh, lv + 1);
+        nt_step_end();
+        free(s.a), free(s.b);
+        if (isfinite(lv[0]) && isfinite(lv[1])) sl[0] += lv[0], sl[1] += lv[1], ns++;
+        if ((it + 1) % 50 == 0) {
+            printf("step %d: tok %.4f head %.4f lr %.3g | %.0f ms/step (wait %.0f) | %lld blocks %.1f GB\n", it + 1, sl[0] / fmax(ns, 1), sl[1] / fmax(ns, 1), opt.lr,
+                   (now() - t0) * 20, tw * 20, (long long)dblocks, (double)dbytes / 1e9);
+            fflush(stdout);
+            sl[0] = sl[1] = 0, ns = 0, t0 = now(), tw = 0;
+        }
+        if ((it + 1) % ev == 0 || it + 1 == steps) {   /* the held-out scrolls: forward only (the step's graph without its update) */
+            double ht[2] = {0}, hh[2] = {0};
+            const int nh = ev / 50 > 2 ? ev / 50 : 2;
+            for (int k = 0; k < nh; k++) {
+                dsamp q = dtake(1);
+                unet2_norm(q.a, P3, xa), unet2_norm(q.b, T3, xb), wsm_norm(q.b, T3, xt);
+                for (int64_t i = 0; i < T3; i++) fg[i] = q.b[i] != 0;
+                for (int vc = 0; vc < 2; vc++) {
+                    nt_step_begin();
+                    (void)dgraph(xa, xb, xt, fg, vc, proj, wh, &lt, &lh);
+                    nt_out(lt, lv), nt_out(lh, lv + 1);
+                    nt_step_end();
+                    ht[vc] += lv[0], hh[vc] += lv[1];
+                }
+                free(q.a), free(q.b);
+            }
+            printf("held at step %d (%d samples): view a: token cosine %.4f head %.4f | view c: token cosine %.4f head %.4f\n", it + 1, nh, 1 - ht[0] / nh,
+                   hh[0] / nh, 1 - ht[1] / nh, hh[1] / nh);
+            fflush(stdout);
+            t0 = now();
+        }
+        if ((it + 1) % 2000 == 0 || it + 1 == steps) {
+            char pth[1300];
+            snprintf(pth, sizeof pth, "%s/d-%08d.nwc", out, it + 1);
+            if (nt_save_opt(pth, &opt)) return fprintf(stderr, "mega distill: cannot write %s\n", pth), 1;
+            snprintf(d, sizeof d, "ln -sf 'd-%08d.nwc' '%s/last.nwc'", it + 1, out);
+            if (system(d)) {}
+        }
+    }
+    atomic_store(&dstop, 1);
+    pthread_mutex_lock(&dmu), pthread_cond_broadcast(&dcv2), pthread_mutex_unlock(&dmu);
+    for (int i = 0; i < nw; i++) pthread_join(th[i], nullptr);
+    nt_opt_free(&opt);
+    nt_free_all();
+    return 0;
+}

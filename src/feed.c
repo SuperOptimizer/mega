@@ -866,3 +866,12 @@ int cmd_feed(int argc, char **argv)
     if (logf_) fclose(logf_);
     return 0;
 }
+
+/* ---- M1's degradation for other commands (mega distill): the noise model of MODEL (data/degmodel-v1.json), the trilinear resample
+   of a u8 cube, and the gaussian + noise to u8 of a float cube of 9.362 um voxels (tmp: n floats) ---- */
+int feed_deg_init(const char *model, uint64_t seed) { SEED = seed; return load_deg(model); }
+void feed_resample(const uint8_t *v, int64_t m, double vum, const double v_um[3], const double c_um[3], double sp, int64_t n, float *out)
+{
+    resample(v, m, vum, v_um, c_um, sp, n, out);
+}
+void feed_degrade(float *v, int64_t n, uint64_t *rng, uint8_t *out, float *tmp) { to_u8(v, n, 1, rng, out, tmp); }

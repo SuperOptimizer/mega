@@ -1614,6 +1614,7 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "ft")) return cmd_ft(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "aug2test")) return cmd_aug2test(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "unet2")) return cmd_unet2(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "distill")) return cmd_distill(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "diloco")) return cmd_diloco(argc, argv);
     fprintf(stderr, "usage: mega cmp|box|bench|pair ... (see src/mega.c)\n");
     return 2;

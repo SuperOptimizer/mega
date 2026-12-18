@@ -25,6 +25,10 @@ void teacher_run(const char *ckpt, const float *x, int64_t T, float *out);
 int cmd_pair(int argc, char **argv);
 int cmd_unet2(int argc, char **argv);   /* src/distill.c */
 int cmd_feed(int argc, char **argv);
+int feed_deg_init(const char *model, uint64_t seed);   /* M1's degradation (feed.c), for distill */
+void feed_resample(const uint8_t *v, int64_t m, double vum, const double v_um[3], const double c_um[3], double sp, int64_t n, float *out);
+void feed_degrade(float *v, int64_t n, uint64_t *rng, uint8_t *out, float *tmp);
+int cmd_distill(int argc, char **argv);   /* src/distill.c */
 /* writes DIR/NAME; zstd-compressed when NAME ends .zst */
 int wfile(const char *dir, const char *name, const void *b, size_t n);
 /* status.c: the status page's JSONL lines (see there) */
