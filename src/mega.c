@@ -578,7 +578,7 @@ static int cmd_bench(int argc, char **argv)
    (--until N: stop, with a checkpoint, at global step N; the schedules still span --steps: a long run in slices)
    (--aug-crush P: with probability P a crop is a crushed-scroll view (SuperOptimizer/augmentations' deform, third_party/augmentations:
    gaps between sheets collapsed column by column from the CT, in-plane squash, bends, a kink, plus an elastic field with its default
-   probability 0.5; milder than ufsm's: squash x1.1..1.5, void ratio 0.25..0.7), about the crop's centre and its sheet normal (the
+   probability --aug-crush-elastic E, default 0.5; milder than ufsm's: squash x1.1..1.5, void ratio 0.25..0.7), about the crop's centre and its sheet normal (the
    CT's structure tensor). CT pulled trilinear, target and confidence nearest, all at the same source points; a crop is kept when
    90 % of it comes from inside the item (up to 4 seeds, else the plain crop); the rest gets no loss)
    ITEMS.tsv (tab-separated, # comments): name, vol9 zarr (u8 CT at ~9.4 um), target zarr (u8), confidence zarr or -, weight, encoding:
@@ -662,7 +662,7 @@ static int64_t ft_newest(const char *dir, char *path, size_t pn)
 typedef struct {
     ftitem *it;
     int ni, B;
-    double wsum, augi, augrc, augdeg, augv, augl, augb, augcr;
+    double wsum, augi, augrc, augdeg, augv, augl, augb, augcr, augcre;
     int64_t S;
     struct crslot *crs;   /* --aug-crush: a ring of crn crushed crops, made ahead by crw worker threads (crop k from crseed and k) */
     int crn, crw, crstop;
@@ -857,7 +857,7 @@ static int ft_read_box(nt_arr *A, const int64_t shape[3], const int64_t lo[3], c
 /* --aug-crush: the crop at q (S^3) of item I through a deform into out[4] (CT, target, valid, confidence). Up to 4 seeds (from seed) are tried; a
    seed is kept when >= 90 % of a coarse grid of its pulls (every 8 voxels) lands inside the item, checked before any target is
    read. 1 when none qualified (or too little CT structure): the caller reads the crop plainly; -1 on a read or alloc failure */
-static int ft_crush(int64_t S, ftitem *I, const int64_t q[3], uint64_t *seed, uint8_t *const out[4], int64_t dk)
+static int ft_crush(int64_t S, ftitem *I, const int64_t q[3], uint64_t *seed, uint8_t *const out[4], int64_t dk, double elp)
 {
     const int64_t P = S + 32;
     const double c[3] = {(double)q[0] + 0.5 * (double)(S - 1), (double)q[1] + 0.5 * (double)(S - 1), (double)q[2] + 0.5 * (double)(S - 1)};
@@ -871,7 +871,7 @@ static int ft_crush(int64_t S, ftitem *I, const int64_t q[3], uint64_t *seed, ui
     const aug_vol V1 = {b1, {d1[0], d1[1], d1[2]}, {(double)lo[0], (double)lo[1], (double)lo[2]}, 0};
     aug_ct ctx = aug_ct_for(&V1, c, (int)P);
     deform_cfg cfg = deform_cfg_default();   /* (milder than ufsm's: mega's items hold ~64 voxels around a crop) */
-    cfg.crush_p = 1, cfg.crush.klo = 1.1f, cfg.crush.khi = 1.5f, cfg.crush.jlo = 0.25f, cfg.crush.jhi = 0.7f;
+    cfg.crush_p = 1, cfg.elastic_p = (float)elp, cfg.crush.klo = 1.1f, cfg.crush.khi = 1.5f, cfg.crush.jlo = 0.25f, cfg.crush.jhi = 0.7f;
     deform D;
     int ok = 0;
     for (int tr = 0; tr < 4 && !ok; tr++) {
@@ -970,7 +970,7 @@ static void *ft_crworker(void *arg)
             int64_t q[3];
             const int it = ft_pick(F, &sd, q);
             uint64_t cs = rng(&sd);
-            const int e = ft_crush(F->S, &F->it[it], q, &cs, sl->b, k);
+            const int e = ft_crush(F->S, &F->it[it], q, &cs, sl->b, k, F->augcre);
             if (e < 0) { ok = -1; break; }
             if (e == 0) ok = 1, sl->item = it, memcpy(sl->q, q, sizeof q);
         }
@@ -1230,7 +1230,7 @@ static int cmd_ft(int argc, char **argv)
     const char *ckpt = argv[2], *out = argv[4];
     int64_t S = 192, steps = 20000, warm = 500, until = -1;
     int B = 1;
-    double lr0 = 1e-4, lr1 = 1e-6, ckmin = 30, augi = 0, augrc = 0, augdeg = 0, bbm = 0.1, dlm = 0.3, upw = 1, upg = 0.5, augv = 0, augl = 0, augb = 0, lsm = 0, augcr = 0;
+    double lr0 = 1e-4, lr1 = 1e-6, ckmin = 30, augi = 0, augrc = 0, augdeg = 0, bbm = 0.1, dlm = 0.3, upw = 1, upg = 0.5, augv = 0, augl = 0, augb = 0, lsm = 0, augcr = 0, augcre = 0.5;
     const char *upf = nullptr;
     int upk = 2;
     uint64_t seed = 0x9E3779B97F4A7C15ull;
@@ -1253,6 +1253,7 @@ static int cmd_ft(int argc, char **argv)
         else if (!strcmp(a, "--aug-illum")) augl = atof(v);
         else if (!strcmp(a, "--aug-blank")) augb = atof(v);
         else if (!strcmp(a, "--aug-crush")) augcr = atof(v);
+        else if (!strcmp(a, "--aug-crush-elastic")) augcre = atof(v);
         else if (!strcmp(a, "--label-smooth")) lsm = atof(v);
         else if (!strcmp(a, "--upres")) upf = v;
         else if (!strcmp(a, "--up-every")) upk = atoi(v);
@@ -1318,7 +1319,7 @@ static int cmd_ft(int argc, char **argv)
                 mega_wsm() ? (bbm != 1 ? ", backbone lr x the --lr-backbone factor" : "") : "");
     }
     const int64_t n = S * S * S, nb = (int64_t)B * n;
-    ftfill F = {.it = it, .ni = ni, .B = B, .wsum = wsum, .augi = augi, .augrc = augrc, .augdeg = augdeg, .augv = augv, .augl = augl, .augb = augb, .augcr = augcr, .S = S, .tmp = malloc(sizeof(float) * (size_t)n),
+    ftfill F = {.it = it, .ni = ni, .B = B, .wsum = wsum, .augi = augi, .augrc = augrc, .augdeg = augdeg, .augv = augv, .augl = augl, .augb = augb, .augcr = augcr, .augcre = augcre, .S = S, .tmp = malloc(sizeof(float) * (size_t)n),
                 .nz = malloc(sizeof(float) * (size_t)n), .u = malloc((size_t)n),
                 .uc = malloc((size_t)n)};
     if (augcr > 0) {   /* (MEGA_CRUSH_WORKERS, default 8: each crop takes ~1-4 s on one core, mostly the crush columns) */
@@ -1331,8 +1332,8 @@ static int cmd_ft(int argc, char **argv)
                 if (!(F.crs[i].b[j] = malloc((size_t)n))) return fprintf(stderr, "mega ft: --aug-crush: out of memory\n"), 1;
         pthread_mutex_init(&F.crmu, nullptr), pthread_cond_init(&F.crcv, nullptr);
         for (int i = 0; i < F.crw; i++) pthread_create(&F.crth[i], nullptr, ft_crworker, &F);
-        fprintf(stderr, "mega ft: --aug-crush %g (augmentations' deform: crush p 1 (squash 1.1..1.5, void 0.25..0.7), elastic p 0.5; lat 2;"
-                " kept at >= 90 %% inside the item; %d workers)\n", augcr, F.crw);
+        fprintf(stderr, "mega ft: --aug-crush %g (augmentations' deform: crush p 1 (squash 1.1..1.5, void 0.25..0.7), elastic p %g; lat 2;"
+                " kept at >= 90 %% inside the item; %d workers)\n", augcr, augcre, F.crw);
     }
     for (int s2 = 0; s2 < 2; s2++)
         F.x[s2] = malloc(sizeof(float) * (size_t)nb), F.t[s2] = malloc(sizeof(float) * (size_t)nb), F.m[s2] = malloc(sizeof(float) * (size_t)nb);
