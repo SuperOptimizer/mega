@@ -20,7 +20,12 @@ MODEL = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 def fetch_box(url, d, o, e, c=128):   # (tools/p4prep.py's)
     import urllib.request
     os.makedirs(d, exist_ok=True)
-    if not os.path.exists(d + "/.zarray"): open(d + "/.zarray", "wb").write(urllib.request.urlopen(url + "/.zarray").read())
+    if not os.path.exists(d + "/.zarray") or os.path.getsize(d + "/.zarray") < 2:   # (an empty .zarray once: retried)
+        for t in range(5):
+            b = urllib.request.urlopen(url + "/.zarray").read()
+            if len(b) > 2: open(d + "/.zarray", "wb").write(b); break
+            import time; time.sleep(10)
+        else: raise RuntimeError(f"{url}/.zarray came back empty")
     ks = [f"{a}/{b}/{c_}" for a in range(o[0] // c, (o[0] + e - 1) // c + 1) for b in range(o[1] // c, (o[1] + e - 1) // c + 1)
           for c_ in range(o[2] // c, (o[2] + e - 1) // c + 1)]
     todo = [k for k in ks if not os.path.exists(f"{d}/{k}")]
