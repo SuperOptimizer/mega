@@ -44,6 +44,8 @@ extern nt WSM_Y24, WSM_Y48, WSM_Y96;   /* mega_wsm_dec's levels: y_24 [B][256][S
 extern int MEGA_NO_INK;   /* wsmb: resenc_forward stops after the backbone (heads[0] null) */
 nt mega_wsm_dec(void);    /* WSM's CleanTrilinearDecoder on the last forward's backbone -> [B][32][S^3] */
 void mega_wsm_heads(nt fg, nt *band, nt *Q, nt *phi96, nt *dphi, nt *phic, nt *cs);   /* WSM's band, Q, phase and pooled-phasor heads (resenc.c) */
-const char *mega_base_name(void);              /* dg, wsm2 or wsmb */
+const char *mega_base_name(void);
+nt dinovol_tokens(nt x);   /* DinoVol's normed patch tokens [B][480][S/8^3] (parameters dv.*; x mad_norm's) */
+void mad_norm(const uint8_t *u, int64_t n, float *dst);   /* robust: clip p1..p99, minus the median, over 1.4826 MAD */              /* dg, wsm2 or wsmb */
 nt mega_uphr(nt feat, const int32_t *zyx);    /* the up-res head on a 64^3 window of the stride-1 features -> [B][1][256^3] */
 #endif

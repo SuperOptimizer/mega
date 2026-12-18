@@ -18,12 +18,14 @@ static nt find(const char *name)
         if (!strcmp(REG[i].name, name)) return REG[i].p;
     return nullptr;
 }
+static char WPFX[16];   /* (a name prefix for every parameter made: \"dv.\" while dinovol_tokens builds its copy of the backbone) */
 static nt P(int rank, const int64_t *sh, double std, const char *fmt, ...)   /* std > 0: normal; < 0: constant -std; 0: zero */
 {
     char nm[256];
+    const int lp = snprintf(nm, sizeof nm, "%s", WPFX);
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(nm, sizeof nm, fmt, ap);
+    vsnprintf(nm + lp, sizeof nm - (size_t)lp, fmt, ap);
     va_end(ap);
     nt p = find(nm);
     if (p) {
@@ -252,7 +254,7 @@ void wsm_norm(const uint8_t *u, int64_t n, float *dst)
     const double is = 1 / (sd > 1 ? sd : 1);
     for (int64_t i = 0; i < n; i++) dst[i] = (float)((u[i] - mu) * is);
 }
-static void mad_norm(const uint8_t *u, int64_t n, float *dst)   /* MEGA_NORM=mad: ink_9um's robust_mad */
+void mad_norm(const uint8_t *u, int64_t n, float *dst)   /* MEGA_NORM=mad: ink_9um's robust_mad (and DinoVol's robust normalisation) */
 {
     int64_t c[256] = {0};
     for (int64_t i = 0; i < n; i++) c[u[i]]++;
@@ -479,6 +481,7 @@ nt mega_uphr(nt feat, const int32_t *zyx)
 }
 nt WSM_FEAT, WSM_TOK, WSM_SK0, WSM_SK1, WSM_SK2, WSM_X, WSM_Y24, WSM_Y48, WSM_Y96;
 int MEGA_NO_INK;   /* wsmb: the forward stops at the backbone (an up-res step) */
+static int W_TOKONLY;   /* (dinovol_tokens: the forward stops at the patch tokens) */
 nt mega_wsm_dec(void);
 /* the last forward's 192^3 decoder features and normed patch tokens (the check) */
 static nt wsm_forward(nt x, nt *heads)
@@ -507,6 +510,7 @@ static nt wsm_forward(nt x, nt *heads)
     t = wln(t, "backbone.norm");
     nt tok = WSM_TOK = nt_reshape(nt_transpose(wsl(t, 1, W_NPRE, W_NPRE + T), 1, 2), 5, (int64_t[]){B, W_EMB, g, g, g});
     WSM_SK0 = sk[0], WSM_SK1 = sk[1], WSM_SK2 = sk[2], WSM_X = x;
+    if (W_TOKONLY) return heads[0] = nullptr;
     if (BASE == 2 && MEGA_NO_INK) return heads[0] = nullptr;
     if (BASE == 2) {   /* megadv's arm B decoder (mega docs/plan.md): tokens + the stride-8 stage, 1^3 to 256; up 2x (ConvTranspose 2^3),
                           concat the stage there, 2 x (conv3 + InstanceNorm + LeakyReLU 0.01) at 128 64 32; the ink head 1^3 */
@@ -597,4 +601,20 @@ void mega_wsm_heads(nt fg, nt *band, nt *Q, nt *phi96, nt *dphi, nt *phic, nt *c
     nt kn = wspline(nt_muls(nt_tanh(wconv(u0, "heads.phasor.out_proj", 1, 1, 1, 1)), 0.55));
     nt d96 = *dphi = nt_upsample_linear(kn, (int64_t[]){S / 2, S / 2, S / 2}, 0);
     *phic = nt_add(u, wup2(d96));
+}
+
+/* DinoVol (g256 compassrope qknorm, the WSM v2 backbone's architecture) as a second teacher: the backbone again with every parameter
+   named dv.<name> (a file of dv.-prefixed names: tools/dvprefix.py), x mad_norm's; its normed patch tokens [B][480][S/8^3]. The
+   WSM_* globals of the last WSM forward are kept. */
+nt dinovol_tokens(nt x)
+{
+    const nt sv[6] = {WSM_FEAT, WSM_TOK, WSM_SK0, WSM_SK1, WSM_SK2, WSM_X};
+    snprintf(WPFX, sizeof WPFX, "dv.");
+    W_TOKONLY = 1;
+    nt h[1];
+    (void)wsm_forward(x, h);
+    const nt tok = WSM_TOK;
+    W_TOKONLY = 0, WPFX[0] = 0;
+    WSM_FEAT = sv[0], WSM_TOK = sv[1], WSM_SK0 = sv[2], WSM_SK1 = sv[3], WSM_SK2 = sv[4], WSM_X = sv[5];
+    return tok;
 }

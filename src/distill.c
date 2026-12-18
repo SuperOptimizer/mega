@@ -63,7 +63,9 @@ int cmd_unet2(int argc, char **argv)
    and token cosine. --aug I,R,L,V,B (0.5,0.3,0.3,0,0; "0" all off): aug2's intensity / RandConv / illumination / inversion /
    blank-box probabilities on the student's input only (the teacher sees view b clean; no flips, no deform yet: the deform comes with
    nwc's nt_sample3), view a at 2.4 um (RandConv dilation 4..8, gain nodes every 256) and view c before its x4 at 9.362 um (1..2, 64);
-   the held-out loss is unaugmented. OUTDIR/d-<step>.nwc every 2000 steps and at the end (weights + optimiser; the teacher's are in it too). */
+   the held-out loss is unaugmented. --dv FILE (tools/dvprefix.py's DinoVol g256 compassrope, dv.* names): DinoVol as a second
+   frozen teacher on view b (mad_norm'd): + WDV (--wdv, 1) x (1 - the token cosine through a second projection, m2.dproj2).
+   OUTDIR/d-<step>.nwc every 2000 steps and at the end (weights + optimiser; the teacher's are in it too). */
 #include <pthread.h>
 #include <stdatomic.h>
 #include <unistd.h>
@@ -85,6 +87,7 @@ static int NDS;
 static int64_t DP = 256, DT = 64, DBH = 512;
 static int DR = 16;
 static char DRES[1200], DLOG[1200], DCACHE[1200];
+static int DDV;   /* (--dv: DinoVol the second teacher) */
 static void *dcand_w(void *arg);
 static void dthin(dsrc *s, const char *cp);
 static pthread_mutex_t dmu = PTHREAD_MUTEX_INITIALIZER, dlogmu = PTHREAD_MUTEX_INITIALIZER;
@@ -399,10 +402,17 @@ static void dnorm(const uint8_t *u, int64_t n, double p[4])
     const double nn = fg ? (double)k : (double)n, mu = (fg ? s : sa) / nn, sd = fmax(sqrt(fmax((fg ? q : qa) / nn - mu * mu, 0)), 1e-6);
     p[0] = 0, p[1] = 255, p[2] = mu, p[3] = 1 / sd;
 }
+/* 1 - the mean cosine of the student's tokens (o.tok [1][G^3][384] x proj -> 480) to a teacher's [1][480][G][G][G] */
+static nt dtokloss(nt stok, nt proj, nt ttok, int64_t G3)
+{
+    nt sp = nt_matmul(stok, proj), tt = nt_transpose(nt_reshape(ttok, 3, (int64_t[]){1, 480, G3}), 1, 2);
+    nt dot = nt_sum(nt_mul(sp, tt), 1u << 2, 0), ns = nt_sum(nt_square(sp), 1u << 2, 0), nt2 = nt_sum(nt_square(tt), 1u << 2, 0);
+    return nt_adds(nt_neg(nt_mean_all(nt_mul(dot, nt_rsqrt(nt_adds(nt_mul(ns, nt2), 1e-12))))), 1);
+}
 /* the step's graph: the student on view a (va) or c (from vb), the teacher on vb; *Ltok / *Lhead; the loss. ac (null: none):
    aug2 on the student's input (ac[0] view a, ac[1] view c), from ua / ub (the views' u8) with seed aseed */
 static nt dgraph(float *xa, float *xb, float *xt, float *fg, int viewc, nt proj, double wh, nt *Ltok, nt *Lhead, const aug2_cfg *ac,
-                 uint64_t aseed, const uint8_t *ua, const uint8_t *ub)
+                 uint64_t aseed, const uint8_t *ua, const uint8_t *ub, float *xd, nt proj2, double wdv, nt *Ldv)
 {
     const int64_t P = DP, T = DT;
     nt x;
@@ -424,10 +434,8 @@ static nt dgraph(float *xa, float *xb, float *xt, float *fg, int viewc, nt proj,
     mega_wsm_heads(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, fg), &bd, &Q, &ph96, &dph, &phic, &cs);
     /* tokens: student [1][G^3][384] x proj -> [1][G^3][480]; teacher WSM_TOK [1][480][G][G][G] */
     const int64_t G = T / 8, G3 = G * G * G;
-    nt sp = nt_matmul(o.tok, proj), tt = nt_transpose(nt_reshape(WSM_TOK, 3, (int64_t[]){1, 480, G3}), 1, 2);
-    nt dot = nt_sum(nt_mul(sp, tt), 1u << 2, 0), ns = nt_sum(nt_square(sp), 1u << 2, 0), nt2 = nt_sum(nt_square(tt), 1u << 2, 0);
-    nt cosv = nt_mul(dot, nt_rsqrt(nt_adds(nt_mul(ns, nt2), 1e-12)));
-    *Ltok = nt_adds(nt_neg(nt_mean_all(cosv)), 1);
+    *Ltok = dtokloss(o.tok, proj, WSM_TOK, G3);
+    *Ldv = DDV ? dtokloss(o.tok, proj2, dinovol_tokens(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, xd)), G3) : nullptr;
     /* heads */
     nt pb = dup4(nt_sigmoid(bd)), xs = dch(h, U2_SHEET, U2_SHEET + 1);
     nt bce = nt_mean_all(nt_sub(nt_add(nt_relu(xs), nt_log(nt_adds(nt_exp(nt_neg(nt_abs(xs))), 1))), nt_mul(xs, pb)));
@@ -439,15 +447,30 @@ static nt dgraph(float *xa, float *xb, float *xt, float *fg, int viewc, nt proj,
     nt lph = nt_mean_all(nt_mul(pb, nt_add(nt_square(nt_sub(dch(h, U2_PHC, U2_PHC + 1), tc)), nt_square(nt_sub(dch(h, U2_PHS, U2_PHS + 1), ts)))));
     *Lhead = nt_add(nt_add(bce, lq), lph);
     (void)P;
-    return nt_add(*Ltok, nt_muls(*Lhead, wh));
+    nt L = nt_add(*Ltok, nt_muls(*Lhead, wh));
+    return DDV ? nt_add(L, nt_muls(*Ldv, wdv)) : L;
+}
+/* DinoVol's dv.* parameters from tools/dvprefix.py's file (null: none); 0, -1 */
+static int dload(const char *f)
+{
+    if (!f) return 0;
+    const int n = resenc_params(nullptr, nullptr);
+    const char **nm = malloc(sizeof *nm * (size_t)n);
+    resenc_params(nullptr, nm);
+    int want = 0;
+    for (int i = 0; i < n; i++) want += !strncmp(nm[i], "dv.", 3);
+    free(nm);
+    const int a = nt_load_pt(f, "teacher", nullptr);
+    if (a != want) return fprintf(stderr, "mega distill: %s: %d tensors loaded, DinoVol has %d\n", f, a, want), -1;
+    return 0;
 }
 int cmd_distill(int argc, char **argv)
 {
-    if (argc < 4) return fprintf(stderr, "usage: mega distill WSM.pt.zst OUTDIR [--p P] [--steps N] [--lr LR] [--workers W] [--block BH] [--reuse R] [--sources TSV] [--log LOG] [--wh WH] [--eval E] [--aug I,R,L,V,B]\n"), 2;
-    const char *wsm = argv[2], *out = argv[3], *srcs = "data/sslsources.tsv";
+    if (argc < 4) return fprintf(stderr, "usage: mega distill WSM.pt.zst OUTDIR [--p P] [--steps N] [--lr LR] [--workers W] [--block BH] [--reuse R] [--sources TSV] [--log LOG] [--wh WH] [--eval E] [--aug I,R,L,V,B] [--dv DV.pt.zst] [--wdv W]\n"), 2;
+    const char *wsm = argv[2], *out = argv[3], *srcs = "data/sslsources.tsv", *dvf = nullptr;
     int steps = 20000, nw = 4, ev = 500, prep = 0;
     snprintf(DCACHE, sizeof DCACHE, "%s/cache", argv[3]);
-    double lr = 3e-4, wh = 1;
+    double lr = 3e-4, wh = 1, wdv = 1;
     uint64_t seed = 1;
     aug2_cfg ac[2] = {aug2_cfg_default(), aug2_cfg_default()};
     ac[0].int_p = .5f, ac[0].rc_p = .3f, ac[0].il_p = .3f;
@@ -468,6 +491,8 @@ int cmd_distill(int argc, char **argv)
         else if (!strcmp(a, "--seed")) seed = strtoull(v, nullptr, 10);
         else if (!strcmp(a, "--cache")) snprintf(DCACHE, sizeof DCACHE, "%s", v);
         else if (!strcmp(a, "--prep")) prep = atoi(v);
+        else if (!strcmp(a, "--dv")) dvf = v, DDV = 1;
+        else if (!strcmp(a, "--wdv")) wdv = atof(v);
         else if (!strcmp(a, "--aug")) {
             ac[0].int_p = ac[0].rc_p = ac[0].il_p = ac[0].inv_p = ac[0].blank_p = 0;
             sscanf(v, "%f,%f,%f,%f,%f", &ac[0].int_p, &ac[0].rc_p, &ac[0].il_p, &ac[0].inv_p, &ac[0].blank_p);
@@ -493,74 +518,82 @@ int cmd_distill(int argc, char **argv)
     mega_set_base(wsm);
     const int64_t P = DP, T = DT, P3 = P * P * P, T3 = T * T * T;
     float *xa = nt_host_alloc(sizeof(float) * (size_t)P3), *xb = nt_host_alloc(sizeof(float) * (size_t)T3), *xt = nt_host_alloc(sizeof(float) * (size_t)T3),
-          *fg = nt_host_alloc(sizeof(float) * (size_t)T3), *lv = nt_host_alloc(sizeof(float) * 3);
+          *fg = nt_host_alloc(sizeof(float) * (size_t)T3), *lv = nt_host_alloc(sizeof(float) * 3), *xd = nt_host_alloc(sizeof(float) * (size_t)T3);
     memset(xa, 0, sizeof(float) * (size_t)P3), memset(xb, 0, sizeof(float) * (size_t)T3), memset(xt, 0, sizeof(float) * (size_t)T3);
+    memset(xd, 0, sizeof(float) * (size_t)T3);
     for (int64_t i = 0; i < T3; i++) fg[i] = 1;
     /* the parameters: student, projection, teacher (loaded after this first build) */
     nt_step_begin();
     nt proj = nt_param("m2.dproj.w", 2, (int64_t[]){384, 480});
     nt_init_normal(proj, 1 / sqrt(384.0), seed + 77);
-    nt lt, lh;
-    (void)dgraph(xa, xb, xt, fg, 0, proj, wh, &lt, &lh, nullptr, 0, nullptr, nullptr);
+    nt proj2 = nullptr;
+    if (DDV) proj2 = nt_param("m2.dproj2.w", 2, (int64_t[]){384, 480}), nt_init_normal(proj2, 1 / sqrt(384.0), seed + 78);
+    nt lt, lh, ld;
+    (void)dgraph(xa, xb, xt, fg, 0, proj, wh, &lt, &lh, nullptr, 0, nullptr, nullptr, xd, proj2, wdv, &ld);
     nt_step_end();
-    if (wsm_load_torch(wsm)) return 1;
-    const int np0 = unet2_params(nullptr, nullptr), np = np0 + 1;
+    if (wsm_load_torch(wsm) || dload(dvf)) return 1;
+    const int np0 = unet2_params(nullptr, nullptr), np = np0 + 1 + DDV;
     nt *p = malloc(sizeof *p * (size_t)np), *g = malloc(sizeof *g * (size_t)np);
     unet2_params(p, nullptr), p[np0] = proj;
+    if (DDV) p[np0 + 1] = proj2;
     nt_opt opt = {0};
     nt_opt_init(&opt, NT_ADAMW, np, p);
     opt.lr = lr, opt.wd = 0.05;
     snprintf(d, sizeof d, "%s/last.nwc", out);
     if (!access(d, R_OK) && nt_load_opt(d, &opt)) return fprintf(stderr, "mega distill: %s: cannot resume\n", d), 1;
-    if (wsm_load_torch(wsm)) return 1;   /* (the teacher's values again: a resumed file holds them too, as they were) */
+    if (wsm_load_torch(wsm) || dload(dvf)) return 1;   /* (the teachers' values again: a resumed file holds them too, as they were) */
     printf("mega distill: P %lld (teacher %lld^3 at 9.362 um, %lld^3 tokens), %.2fM student parameters, %d sources, lr %.3g, wh %.2f, %d steps from %lld, "
            "aug %.2f,%.2f,%.2f,%.2f,%.2f\n", (long long)P, (long long)T, (long long)(T / 8), (double)unet2_count() / 1e6, NDS, lr, wh, steps, (long long)opt.t,
            ac[0].int_p, ac[0].rc_p, ac[0].il_p, ac[0].inv_p, ac[0].blank_p);
     fflush(stdout);
     pthread_t *th = malloc(sizeof *th * (size_t)nw);
     for (int i = 0; i < nw; i++) pthread_create(&th[i], nullptr, dworker, (void *)(intptr_t)i);
-    double t0 = now(), sl[2] = {0}, tw = 0;
+    double t0 = now(), sl[3] = {0}, tw = 0;
     int ns = 0;
     for (int it = (int)opt.t; it < steps; it++) {
         const double tq = now();
         dsamp s = dtake(0);
         tw += now() - tq;
         unet2_norm(s.a, P3, xa), unet2_norm(s.b, T3, xb), wsm_norm(s.b, T3, xt);
+        if (DDV) mad_norm(s.b, T3, xd);
         for (int64_t i = 0; i < T3; i++) fg[i] = s.b[i] != 0;
         const double w = it < 1000 ? (it + 1) / 1000.0 : 1, f = (double)(it > 1000 ? it - 1000 : 0) / fmax(steps - 1000, 1);
         opt.lr = lr * w * (0.02 + 0.98 * 0.5 * (1 + cos(M_PI * f)));
         nt_step_begin();
-        nt L = dgraph(xa, xb, xt, fg, it & 1, proj, wh, &lt, &lh, aon ? ac : nullptr, seed * 0x9e3779b97f4a7c15ull + (uint64_t)it, s.a, s.b);
+        nt L = dgraph(xa, xb, xt, fg, it & 1, proj, wh, &lt, &lh, aon ? ac : nullptr, seed * 0x9e3779b97f4a7c15ull + (uint64_t)it, s.a, s.b, xd, proj2, wdv, &ld);
         nt_grad(L, np, p, g);
         nt_opt_step(&opt, g);
         nt_out(lt, lv), nt_out(lh, lv + 1);
+        if (DDV) nt_out(ld, lv + 2);
         nt_step_end();
         free(s.a), free(s.b);
-        if (isfinite(lv[0]) && isfinite(lv[1])) sl[0] += lv[0], sl[1] += lv[1], ns++;
+        if (isfinite(lv[0]) && isfinite(lv[1]) && (!DDV || isfinite(lv[2]))) sl[0] += lv[0], sl[1] += lv[1], sl[2] += DDV ? lv[2] : 0, ns++;
         if ((it + 1) % 50 == 0) {
-            printf("step %d: tok %.4f head %.4f lr %.3g | %.0f ms/step (wait %.0f) | %lld blocks %.1f GB\n", it + 1, sl[0] / fmax(ns, 1), sl[1] / fmax(ns, 1), opt.lr,
-                   (now() - t0) * 20, tw * 20, (long long)dblocks, (double)dbytes / 1e9);
+            printf("step %d: tok %.4f head %.4f dv %.4f lr %.3g | %.0f ms/step (wait %.0f) | %lld blocks %.1f GB\n", it + 1, sl[0] / fmax(ns, 1), sl[1] / fmax(ns, 1),
+                   sl[2] / fmax(ns, 1), opt.lr, (now() - t0) * 20, tw * 20, (long long)dblocks, (double)dbytes / 1e9);
             fflush(stdout);
-            sl[0] = sl[1] = 0, ns = 0, t0 = now(), tw = 0;
+            sl[0] = sl[1] = sl[2] = 0, ns = 0, t0 = now(), tw = 0;
         }
         if ((it + 1) % ev == 0 || it + 1 == steps) {   /* the held-out scrolls: forward only (the step's graph without its update) */
-            double ht[2] = {0}, hh[2] = {0};
+            double ht[2] = {0}, hh[2] = {0}, hd[2] = {0};
             const int nh = ev / 50 > 2 ? ev / 50 : 2;
             for (int k = 0; k < nh; k++) {
                 dsamp q = dtake(1);
                 unet2_norm(q.a, P3, xa), unet2_norm(q.b, T3, xb), wsm_norm(q.b, T3, xt);
+                if (DDV) mad_norm(q.b, T3, xd);
                 for (int64_t i = 0; i < T3; i++) fg[i] = q.b[i] != 0;
                 for (int vc = 0; vc < 2; vc++) {
                     nt_step_begin();
-                    (void)dgraph(xa, xb, xt, fg, vc, proj, wh, &lt, &lh, nullptr, 0, nullptr, nullptr);
+                    (void)dgraph(xa, xb, xt, fg, vc, proj, wh, &lt, &lh, nullptr, 0, nullptr, nullptr, xd, proj2, wdv, &ld);
                     nt_out(lt, lv), nt_out(lh, lv + 1);
+                    if (DDV) nt_out(ld, lv + 2);
                     nt_step_end();
-                    ht[vc] += lv[0], hh[vc] += lv[1];
+                    ht[vc] += lv[0], hh[vc] += lv[1], hd[vc] += DDV ? lv[2] : 1;
                 }
                 free(q.a), free(q.b);
             }
-            printf("held at step %d (%d samples): view a: token cosine %.4f head %.4f | view c: token cosine %.4f head %.4f\n", it + 1, nh, 1 - ht[0] / nh,
-                   hh[0] / nh, 1 - ht[1] / nh, hh[1] / nh);
+            printf("held at step %d (%d samples): view a: token cosine %.4f head %.4f dv cosine %.4f | view c: token cosine %.4f head %.4f dv cosine %.4f\n",
+                   it + 1, nh, 1 - ht[0] / nh, hh[0] / nh, 1 - hd[0] / nh, 1 - ht[1] / nh, hh[1] / nh, 1 - hd[1] / nh);
             fflush(stdout);
             t0 = now();
         }
