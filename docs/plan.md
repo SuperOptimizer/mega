@@ -131,10 +131,20 @@
 
 **Money:** G1–G3 are about $15–30, and the S1 full run about $40–80, depending on the RTX 6000 Pro rate. This needs the credit top-up first; credit is $18 now.
 
-## Precision accept rules (approved 12-18)
-Every low-precision line (fp8, MX-fp4 or another stored format, in training or inference) is judged against the same line in bf16.
-The precision agent runs the checks. Tools on forlindesk2 in /data/nwc-vast/a7da-cj: phcmp.py, wsmcmp.py, wsmov.sh, inkauc.c, fqjob.sh.
-
+## Precision accept rules (approved 12-18; trade-offs, not hard gates, per the user 12-18)
+The user: "i dont want hard and fast naive accuracy gates" and "if we can benefit from lower dtypes through better rounding or
+modifying the network slightly or whatever we can do that". So the thresholds below are reference points, not pass/fail bars:
+nothing is rejected on one short run. For every low-precision line (fp8 / MX-fp4 / NVFP4 / stored formats, training or inference,
+and network changes that make low precision work: normalisation before quantised tensors, bounded activations, scale migration,
+32-aligned widths, weight standardisation, learned per-channel scales, QAT / fp8-warmup / fp8-cooldown schedules, SR everywhere
+gradients are low precision) the precision agent reports, against the same line in bf16:
+- the loss curve and whether the gap shrinks or grows (runs of 1000+ steps where it matters);
+- where the error comes from (the layer class: level 0-1 convs, deep convs, bottleneck attention / SwiGLU, heads);
+- the downstream metric that matters: harness ink AUC after a real fine-tune; sheet agreement for winding;
+- the VRAM (bytes per voxel) and step time it buys;
+and a trade-off table with a recommendation. A line that costs a little accuracy for large VRAM or speed may still be the choice,
+with a recovery (SR, Hadamard, NVFP4, a short higher-precision cooldown, a network change) where one helps.
+Reference points (the user's ink rule stays the bar for the submitted model):
 **(a) Final model (S2/S4 ink), the user's rule:** k 2 AUC within 0.003 of bf16 on p4h and frag6. frag5, 0814 and w029 are reported but not gated.
 - Training lines: the mean paired delta over seeds s8-s10 is at least -0.003, and no single seed is below -0.007.
 - Inference lines: one checkpoint, deterministic, one comparison.
