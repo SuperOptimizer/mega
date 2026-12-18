@@ -131,6 +131,41 @@
 
 **Money:** G1–G3 are about $15–30, and the S1 full run about $40–80, depending on the RTX 6000 Pro rate. This needs the credit top-up first; credit is $18 now.
 
+## Precision accept rules (approved 12-18)
+Every low-precision line (fp8, MX-fp4 or another stored format, in training or inference) is judged against the same line in bf16.
+The precision agent runs the checks. Tools on forlindesk2 in /data/nwc-vast/a7da-cj: phcmp.py, wsmcmp.py, wsmov.sh, inkauc.c, fqjob.sh.
+
+**(a) Final model (S2/S4 ink), the user's rule:** k 2 AUC within 0.003 of bf16 on p4h and frag6. frag5, 0814 and w029 are reported but not gated.
+- Training lines: the mean paired delta over seeds s8-s10 is at least -0.003, and no single seed is below -0.007.
+- Inference lines: one checkpoint, deterministic, one comparison.
+- Input path: 9 um -> sr4 -> mega2, scored exactly as the harness scores.
+- The first level-0/1 ink check runs two lines side by side: 88888 everywhere, and 88888 with the level-0 output and skip in bf16.
+
+**(b) S1 distillation.**
+- Training lines: a short P512 run with the same steps and seed as the bf16 run. Pass if:
+  - the mean teacher-feature cosine on held-out boxes (student level-5 projected tokens against DinoVol and WSM) is within 0.005 of bf16's;
+  - the distillation loss over the last 100 steps is within 1% of bf16's.
+- Inference lines: per-token cosine to the bf16 student's level-5 features, median >= 0.995 and p5 >= 0.98.
+- Winding heads, downstream:
+  - `uw sync` on the PHerc0332 umbilicus box (L1 org 6080,2580,2630, 344 x 3040^2), at the same tiling;
+  - the phase compared up to a global sign and an integer gauge (phcmp.py);
+  - pass: at most 0.5% of voxels in another integer turn, and median |frac diff| <= 0.02.
+    For scale: WSM d192 gave 0% and 0.009; all8 gave 9.2%, a fail.
+  - Also sheetcmp2's surface terms on the heads: p95 <= 0.35 voxel and >= 99% within 1 voxel.
+  - A tiling change (overlap) is judged against a shifted-tiling control at the same overlap, not against 0.
+
+**(c) sr4,** against f32 sr4 on held-out pairs.
+- PSNR within 0.1 dB, edge-voxel PSNR within 0.1 dB.
+- The sheet-edge profile, if `scrollsr eval` gains it: the 10-90% rise width across sheets within 0.1 voxel and the peak contrast within 1%.
+- Then the SR rule downstream: harness ink AUC within 0.003 of f32-sr4 on p4h and frag6.
+
+**Starting per-class plan** (train / infer; refined by the checks above):
+- level 0-1 convs: 88888, with MX-fp4/fp8 activation storage plus recompute / fp8.
+- levels 2-4 convs: 88888 / fp8.
+- level-5 attention and SwiGLU: bf16 attention with fp8 SwiGLU GEMMs / fp8 attention only if WSM's d192a passes the winding rule.
+- heads: bf16.
+- sr4: fp8 once it passes (c).
+
 ## Verification
 - **nwc:** CPU tests for the mega2 forward and backward against a double reference (ufsm's test_attn and test_hybrid_identity pattern). The memory dry-build prints bytes per voxel and is checked against the targets. The gate passes.
 - **sr4:** held-out pair metrics, plus a fly-through video of one fragment, 9 µm against sr4 against real 2.4 µm.
