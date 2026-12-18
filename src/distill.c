@@ -334,6 +334,9 @@ static int dblock(int held, uint64_t *r, int *si, int64_t o[3], uint8_t *v)
         if (o[0] < 0 || o[1] < 0 || o[2] < 0) continue;
         const int64_t b0[3] = {o[0] * L0, o[1] * L0, o[2] * L0}, b1[3] = {(o[0] + DBH) * L0, (o[1] + DBH) * L0, (o[2] + DBH) * L0};
         if (b1[0] > s->zmax || (s->zex1 > 0 && b1[0] > s->zex0 && b0[0] < s->zex1)) continue;
+        /* (and the p4h ink-eval box's z, 64512-65024 of that scan, with tools/p4native.py's 512 guard: sslsources' zex is the
+           harness band only, so distill could read p4h's CT - found 12-18) */
+        if (strstr(s->name, "PHercParis4-20260411134726") && b1[0] > 64512 - 512 && b0[0] < 65024 + 512) continue;
         if (!dreserved_ok(s, b0, b1)) continue;
         if (dbox(s->url, o, DBH, v)) continue;
         int64_t nz = 0;
