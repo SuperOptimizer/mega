@@ -190,6 +190,20 @@ static nt a2_pad_edge(nt x, int64_t e)
 static nt a2_f(nt b) { return nt_cast(b, NT_F32); }
 static nt a2_mean(nt x) { return nt_mean(x, 0x1f, 1); }
 
+#if __has_include("nt_sample3.h")
+#include "nt_sample3.h"
+/* the deformed crop on the GPU (nwc's nt_sample3, aug_lattice_box's semantics): CT trilinear (fill 0), target / confidence nearest,
+   valid = the nearest source voxel inside the box; all f32 [1][1][P][P][P]. The lattice is already in box voxels (relative to g->lo). */
+static void a2_sample(const aug2_geo *g, int64_t P, const aug2_in *in, nt *ct, nt *tg, nt *cf, nt *valid)
+{
+    const int64_t od[3] = {P, P, P}, sh[5] = {1, 1, P, P, P};
+    nt L = nt_input(NT_F32, 4, (int64_t[]){3, g->nk[0], g->nk[1], g->nk[2]}, g->lat), mk;
+    *ct = nt_reshape(nt_sample3(in->ct, L, od, NT_S3_LINEAR, 0, nullptr), 5, sh);
+    *tg = nt_reshape(nt_sample3(in->tg, L, od, NT_S3_NEAREST, 0, &mk), 5, sh);
+    *valid = nt_reshape(mk, 5, sh);
+    *cf = in->cf ? nt_reshape(nt_sample3(in->cf, L, od, NT_S3_NEAREST, 0, nullptr), 5, sh) : nullptr;
+}
+#else
 /* the deformed crop on the GPU: CT trilinear (zeros outside the box, aug_vol_linear's fill 0), target / confidence nearest, valid
    (the nearest source voxel inside the box), all f32 [1][1][P][P][P]. (The swap-in point for nwc's fused sampler.) */
 static void a2_sample(const aug2_geo *g, int64_t P, const aug2_in *in, nt *ct, nt *tg, nt *cf, nt *valid)
@@ -219,6 +233,7 @@ static void a2_sample(const aug2_geo *g, int64_t P, const aug2_in *in, nt *ct, n
     *tg = nt_mul(a2_f(nt_gather(nt_reshape(in->tg, 1, &nb), idx)), ok);
     *cf = in->cf ? nt_mul(a2_f(nt_gather(nt_reshape(in->cf, 1, &nb), idx)), ok) : nullptr;
 }
+#endif
 
 void aug2_apply(const aug2_cfg *c, uint64_t seed, const aug2_geo *g, int64_t P, const aug2_in *in, nt *xo, nt *to, nt *mo)
 {

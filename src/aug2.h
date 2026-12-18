@@ -2,9 +2,9 @@
    on the item's coarse layer, x s coarser, applied as s * pull(u / s): ufsm's 9 um-sized deformations on 2.4 um voxels) as a
    coarse lattice of exact source coordinates; aug2_apply then samples the CT (trilinear) and labels (nearest) through it and adds
    the intensity augmentations as nt ops, so they run on the GPU inside the step. Every random draw comes from the crop's seed:
-   the same seed gives the same crop on any backend and thread count. The sampling runs on the CPU (aug2_geo_sample: ~3 core-s
-   for a P512 crop's CT and labels) until nwc has a fused sampler: a2_sample in aug2.c (nt ops: grid_sample + gather) is the GPU
-   path, correct but it materialises the [3][P^3] coordinate field (1.6 GB at P512).
+   the same seed gives the same crop on any backend and thread count. Sampling: on the GPU with g passed to aug2_apply (nwc's
+   nt_sample3, when the pinned nwc has it: no coordinate field in memory; else nt grid_sample + gather, which materialises the
+   [3][P^3] field, 1.6 GB at P512), or on the CPU (aug2_geo_sample: ~2 core-s for a P512 crop's CT, target and valid).
 
    The feeder, per crop (seed from the run's seed and the crop's index):
      aug2_coarse_box -> read the item's coarse layer there (zeros outside the item) -> aug2_geo_make, its aug_vol's o = the box's
