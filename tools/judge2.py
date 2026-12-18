@@ -34,7 +34,12 @@ def fetch_box(url, d, o, e, c=128):   # (tools/p4prep.py's)
                          stdin=subprocess.PIPE, text=True)
     p.communicate("\n".join(todo))
 
-def rd(p): return np.frombuffer(subprocess.run(["zstd", "-dqc", p], capture_output=True, check=True).stdout, np.uint8).reshape(128, 128, 128)
+def rd(p):   # (a 68-slice read once, judge2-777, the file whole afterwards: retried)
+    for t in range(3):
+        b = subprocess.run(["zstd", "-dqc", p], capture_output=True).stdout
+        if len(b) == 128 ** 3: return np.frombuffer(b, np.uint8).reshape(128, 128, 128)
+        import time; time.sleep(5)
+    raise RuntimeError(f"{p}: {len(b)} bytes, not 128^3")
 
 def wz(p, v):
     from numcodecs import Blosc
