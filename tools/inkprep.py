@@ -30,6 +30,7 @@ ap.add_argument("labels"); ap.add_argument("out")
 ap.add_argument("--n", type=int, default=40); ap.add_argument("--side", type=int, default=96); ap.add_argument("--shell", type=float, default=8)
 ap.add_argument("--seed", type=int, default=0); ap.add_argument("--reserved", default="/data/mega/mega-src/build/reserved")
 ap.add_argument("--insert", action="store_true")
+ap.add_argument("--ink", default="human", choices=("human", "dg-confident"))
 ap.add_argument("--ink-off", type=float, default=10)
 ap.add_argument("--umb", default="/data/mega/syn/umbP4.json")
 ap.add_argument("--table", default="/data/mega/mega-src/data/reserved.tsv"); ap.add_argument("--segs", default="")
@@ -187,6 +188,8 @@ for seg in segs:
         dist = np.where(dist != 255, np.clip(np.rint(128 + 4 * sd), 0, 254), 255).astype(np.uint8)   # (re-zeroed at the edge)
         dg = read_box(DG, 256, *box, V, True).reshape(-1)
         known = M.astype(np.uint8); p = np.where(hsup > 0, hum * 255, dg).astype(np.uint8) * M
+        if A.ink == "dg-confident" and not (A.insert and donor):   # (dg's confident voxels only: ink above 0.5, no ink below 0.1, unknown between)
+            known = (M & ((dg > 127) | (dg < 26))).astype(np.uint8); p = np.where(known > 0, (dg > 127) * 255, 0).astype(np.uint8)
         if A.insert:
             p = np.where(M, hum * 255, 0).astype(np.uint8) if donor else p
             stem = os.path.join(A.out, f"ip-{name}-{k:03d}")
@@ -199,7 +202,7 @@ for seg in segs:
         raw = hdr + b"".join(x.tobytes() for x in planes)   # (the frame records its size: inkpaint.c reads it)
         subprocess.run(["zstd", "-q", "-f", "-9", f"--stream-size={len(raw)}", "-o", path], input=raw, check=True)
         json.dump({"scroll": "PHercParis4", "scan": SCAN, "box_zyx": box, "side": V, "segment": name, "centre_ink": bool(want),
-                   "shell": "[edge - 8, edge + 6]", "edge": edge, "edge_ok": edge_ok, "profile_contrast": round(float(prof[imax] - prof[imin]), 1), "umbilicus": os.path.basename(A.umb), "style": STYLE, "sources": SRC.split(","), "ink": "human label where supervised, else dg v3-78k map",
+                   "shell": "[edge - 8, edge + 6]", "edge": edge, "edge_ok": edge_ok, "profile_contrast": round(float(prof[imax] - prof[imin]), 1), "umbilicus": os.path.basename(A.umb), "style": STYLE, "sources": SRC.split(","), "ink": "dg v3-78k confident (> 0.5 ink, < 0.1 no ink, else unknown)" if A.ink == "dg-confident" else "human label where supervised, else dg v3-78k map",
                    "phase": "none (127)", "shell_voxels": int(M.sum()), "ink_in_shell": round(float((p[M] > 127).mean()) if M.any() else 0.0, 4), "human_supervised": int((hsup > 0).sum()), "seed": A.seed,
                    **({"insert": bool(donor), "footprint": donor and {"segment": donor[0], "row": donor[2], "col": donor[3]}, "box256_zyx": box256} if A.insert else {})},
                   open(path[:-4] + ".json", "w"), indent=1)
