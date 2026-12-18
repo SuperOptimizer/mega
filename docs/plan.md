@@ -176,6 +176,23 @@ Reference points (the user's ink rule stays the bar for the submitted model):
 - heads: bf16.
 - sr4: fp8 once it passes (c).
 
+## Low-precision robustness (design requirement, user 12-18)
+mega2 must be robust to low-precision types by design; this is not a later optimisation. The user allows small network changes
+for it, and wants trade-offs rather than hard, naive accuracy gates. Training defaults to the lowest precision that holds up on
+the downstream metrics: the rules above are the yardstick, read as a trade-off table and not as pass/fail.
+- **Arms** (a385 runs them against bf16; the compiler agent puts each behind an nt_mega2 config flag, so one binary runs every arm):
+  - norm before stored or quantised tensors, skips and concats;
+  - bounded activations (clipped SiLU / PACT); the last 1^3 head conv stays linear (MSE on Q / phase, logits on ink / sheet);
+  - SmoothQuant scale migration on the level-5 GEMMs;
+  - level-0 width 16 -> 32 (costs VRAM at P512: priced with the VRAM agent's B/voxel; alternative: 16 stored fp4/fp8);
+  - weight standardisation; learned per-channel scales before quantisation (m2.* parameters, so they carry from S1 into ft2);
+  - schedules: fp8 warm-up then fp4, or fp4 then an fp8 cool-down (per stage, not on S1's critical path).
+- **Report per arm:** distill held token cosine for WSM and DinoVol (--dv) plus head loss; step time and B/voxel; then ft2 ink AUC.
+- **Timeline:** architecture arms are decided by Dec 23 so S1 P512 starts Dec 24-25 (G3 Dec 29); the winners are folded into
+  nt_mega2, `mega distill` and `mega ft2` defaults, and everything after S1 trains at the chosen precision.
+- **So far (a385, P256 short runs):** fp8 everywhere (q3) +0.7% loss vs bf16; mx4 activations everywhere +9.4%; fp8 or fp4 stored
+  DG gradients neutral. Job 903: fp4 storage at levels 0-1, fp4 at levels 0-2, with and without stochastic rounding.
+
 ## Verification
 - **nwc:** CPU tests for the mega2 forward and backward against a double reference (ufsm's test_attn and test_hybrid_identity pattern). The memory dry-build prints bytes per voxel and is checked against the targets. The gate passes.
 - **sr4:** held-out pair metrics, plus a fly-through video of one fragment, 9 µm against sr4 against real 2.4 µm.
