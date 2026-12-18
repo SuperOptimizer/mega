@@ -382,7 +382,7 @@ static void a2_dump8(const char *dir, int k, const char *nm, const uint8_t *u, i
 static int a2_items(int argc, char **argv)
 {
     const char *tsv = nullptr, *dir = nullptr;
-    int row = 0, ncrop = 4, irt = 0, haveq = 0, k0 = 0;
+    int row = 0, ncrop = 4, irt = -1, haveq = 0, k0 = 0;
     int64_t P = 256, qq[3] = {0, 0, 0};
     uint64_t seed = 1;
     aug2_cfg c = aug2_cfg_default();
@@ -405,14 +405,19 @@ static int a2_items(int argc, char **argv)
     if (!tsv || !dir) return fprintf(stderr, "mega aug2test --items: needs --items TSV and --dump DIR\n"), 2;
     FILE *f = fopen(tsv, "r");
     if (!f) return fprintf(stderr, "mega aug2test: cannot open %s\n", tsv), 1;
-    char line[8192], nm[512] = "", ctp[2048] = "", cop[2048] = "", tgp[2048] = "", cfp[2048] = "";
+    char line[8192], nm[512] = "", ctp[2048] = "", cop[2048] = "", tgp[2048] = "", cfp[2048] = "", srcs[1024] = "", ws[64] = "", enc[32] = "";
     int r = -1;
     while (fgets(line, sizeof line, f)) {
         if (line[0] == '#' || !strncmp(line, "name\t", 5) || line[0] == '\n') continue;
-        if (++r == row) { sscanf(line, "%511[^\t]\t%2047[^\t]\t%2047[^\t]\t%2047[^\t]\t%2047[^\t\n]", nm, ctp, cop, tgp, cfp); break; }
+        if (++r == row) {
+            sscanf(line, "%511[^\t]\t%2047[^\t]\t%2047[^\t]\t%2047[^\t]\t%2047[^\t\n]\t%1023[^\t\n]\t%63[^\t\n]\t%31[^\t\n]", nm, ctp, cop, tgp, cfp, srcs, ws, enc);
+            break;
+        }
     }
     fclose(f);
     if (r != row || !*cfp) return fprintf(stderr, "mega aug2test: %s has no row %d with 5+ columns\n", tsv, row), 1;
+    if (*enc && strcmp(enc, "irt") && strcmp(enc, "prob")) return fprintf(stderr, "mega aug2test: %s: enc %s (irt | prob)\n", nm, enc), 1;
+    if (irt < 0) irt = !strcmp(enc, "irt");   /* (the 8th column, enc: irt | prob, prob when missing; --irt overrides) */
     nt_arr *ct = nt_arr_open(ctp), *co = strcmp(cop, "-") ? nt_arr_open(cop) : nullptr, *tg = strcmp(tgp, "-") ? nt_arr_open(tgp) : nullptr,
            *cf = strcmp(cfp, "-") ? nt_arr_open(cfp) : nullptr;
     if (!ct || (strcmp(cop, "-") && !co) || (strcmp(tgp, "-") && !tg) || (strcmp(cfp, "-") && !cf))
@@ -426,7 +431,7 @@ static int a2_items(int argc, char **argv)
             if (llabs(cs[a] * (int64_t)c.s - sh[a]) > (int64_t)c.s) return fprintf(stderr, "mega aug2test: %s: coarse shape %lld is not ct's %lld / %g\n", nm, (long long)cs[a], (long long)sh[a], c.s), 1;
     }
     for (int a = 0; a < 3; a++) if (sh[a] < P) return fprintf(stderr, "mega aug2test: %s is smaller than P %lld\n", nm, (long long)P), 1;
-    printf("aug2test --items %s row %d (%s): ct %lld %lld %lld, coarse %s, P %lld\n", tsv, row, nm, (long long)sh[0], (long long)sh[1], (long long)sh[2], co ? "stored" : "made (x4 box mean)", (long long)P);
+    printf("aug2test --items %s row %d (%s, %s): ct %lld %lld %lld, coarse %s, P %lld\n", tsv, row, nm, irt ? "irt" : "prob", (long long)sh[0], (long long)sh[1], (long long)sh[2], co ? "stored" : "made (x4 box mean)", (long long)P);
     const int64_t n = P * P * P, Pd[3] = {P, P, P};
     uint8_t *pc = malloc((size_t)n), *oc = malloc((size_t)n), *ot = malloc((size_t)n), *of = malloc((size_t)n), *ov = malloc((size_t)n), *u8 = malloc((size_t)n);
     float *x = malloc(sizeof *x * (size_t)n * 3), *t = x + n, *m = t + n;

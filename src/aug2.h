@@ -7,7 +7,8 @@
    path, correct but it materialises the [3][P^3] coordinate field (1.6 GB at P512).
 
    The feeder, per crop (seed from the run's seed and the crop's index):
-     aug2_coarse_box -> read the item's coarse layer there (zeros outside the item) -> aug2_geo_make
+     aug2_coarse_box -> read the item's coarse layer there (zeros outside the item) -> aug2_geo_make, its aug_vol's o = the box's
+       lo + (s - 1) / (2 s) per axis (coarse voxel j averages fine [s j, s j + s): OME level 2's and sr4's grid)
      on:  read the item's CT / target / confidence over [g.lo, g.hi) -> aug2_geo_sample (the CPU path, now): the P^3 crop and
           its valid mask, then as if read plainly (the GPU path: g passed to aug2_apply, aug2_geo_hist the histogram)
      off: read the plain P^3 crop at q
