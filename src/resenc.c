@@ -286,6 +286,40 @@ void net_norm(const uint8_t *u, int64_t n, float *dst)
     if (mega_wsm()) wsm_norm(u, n, dst);
     else resenc_norm_pct(u, n, dst, 1.0, 99.0);
 }
+/* net_norm as an affine of a clamp, from the crop's histogram (cnt[256], n voxels): x = (clamp(u, p[0], p[1]) - p[2]) p[3] (mega2's
+   augmentations normalise on the GPU) */
+void net_norm_hist(const int64_t cnt[256], int64_t n, double p[4])
+{
+    static int mad = -1;
+    if (mad < 0) { const char *e = getenv("MEGA_NORM"); mad = e && !strcmp(e, "mad"); }
+    if (mad) {
+        int p1 = 0, p99 = 255, med = 0;
+        int64_t a = 0;
+        for (int v = 0; v < 256; v++) {
+            if (a <= n / 100 && a + cnt[v] > n / 100) p1 = v;
+            if (a <= n / 2 && a + cnt[v] > n / 2) med = v;
+            if (a <= n - n / 100 - 1 && a + cnt[v] > n - n / 100 - 1) p99 = v;
+            a += cnt[v];
+        }
+        int64_t d[256] = {0};
+        for (int v = 0; v < 256; v++) d[abs(v - med)] += cnt[v];
+        int md = 0;
+        a = 0;
+        for (int v = 0; v < 256; v++) {
+            if (a <= n / 2 && a + d[v] > n / 2) { md = v; break; }
+            a += d[v];
+        }
+        p[0] = p1, p[1] = p99, p[2] = med, p[3] = 1 / fmax(1.4826 * md, 1);
+    } else if (mega_wsm()) {
+        double s1 = 0, s2 = 0;
+        for (int v = 0; v < 256; v++) s1 += (double)cnt[v] * v, s2 += (double)cnt[v] * v * v;
+        const double mu = s1 / (double)n, var = n > 1 ? (s2 - (double)n * mu * mu) / (double)(n - 1) : 0, sd = sqrt(var > 0 ? var : 0);
+        p[0] = 0, p[1] = 255, p[2] = mu, p[3] = 1 / (sd > 1 ? sd : 1);
+    } else {
+        const double lo = hpct(cnt, n, 1.0), hi = hpct(cnt, n, 99.0), s = hi - lo;
+        p[0] = lo, p[1] = hi, p[2] = lo, p[3] = s >= 1e-6 ? 1 / s : 0;
+    }
+}
 int wsm_group(int i)   /* 1 backbone.*, 2 decoder.* (WSM's pretrained decoder), 0 the rest (new) */
 {
     if (i < 0 || i >= NREG) return 0;

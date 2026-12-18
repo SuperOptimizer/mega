@@ -11,7 +11,7 @@ CFLAGS = -static -std=c23 -Wall -Wextra -Wconversion -Werror -O2 -march=native -
 LIBS = -L$(CUDA)/lib64 -L$(EXT)/lib -lcudart -lblosc -lzstd -llz4 -lz -lm -lpthread
 NWCLIB = $(NWC)/build/libnwc.a
 AUG = third_party/augmentations
-SRC = src/resenc.c src/pair.c src/status.c src/feed.c src/infer.c src/diloco.c src/allow.c $(AUG)/src/crush.c $(AUG)/src/deform.c $(AUG)/src/volume.c
+SRC = src/resenc.c src/pair.c src/status.c src/feed.c src/infer.c src/diloco.c src/allow.c src/aug2.c $(AUG)/src/crush.c $(AUG)/src/deform.c $(AUG)/src/volume.c
 
 all: $(B)/reserved $(B)/mega $(B)/uw
 

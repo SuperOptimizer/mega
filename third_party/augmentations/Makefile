@@ -21,8 +21,11 @@ $(B)/augtest: tests/test.c $(B)/libaug.a
 	$(MCC) -static $(CFLAGS) $< $(B)/libaug.a -lm -lpthread -o $@
 test: $(B)/augtest
 	$(B)/augtest
+$(B)/augbench: tools/bench.c $(B)/libaug.a
+	$(MCC) -static $(CFLAGS) $< $(B)/libaug.a -lm -lpthread -o $@
+bench: $(B)/augbench
 $(B): ; mkdir -p $@
 -include $(OBJ:.o=.d)
 endif
 clean: ; rm -rf $(B)
-.PHONY: all test clean
+.PHONY: all test bench clean

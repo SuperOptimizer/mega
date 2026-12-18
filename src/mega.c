@@ -35,6 +35,7 @@
 #include "resenc.h"
 #include "mega.h"
 #include "aug/volume.h"
+#include "aug2.h"
 
 double now(void)
 {
@@ -1611,6 +1612,7 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "wsm")) return cmd_wsm(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "upinfer")) return cmd_upinfer(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "ft")) return cmd_ft(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "aug2test")) return cmd_aug2test(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "diloco")) return cmd_diloco(argc, argv);
     fprintf(stderr, "usage: mega cmp|box|bench|pair ... (see src/mega.c)\n");
     return 2;

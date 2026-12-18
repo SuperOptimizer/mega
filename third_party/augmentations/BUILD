@@ -8,5 +8,7 @@ c_library(name = "aug", out = "libaug.a", cc = MCC, srcs = ["src/crush.c", "src/
           inputs = glob(["include/aug/*.h"]), copts = CFLAGS)
 c_binary(name = "augtest", cc = MCC, srcs = ["tests/test.c"], deps = [":aug"], inputs = glob(["include/aug/*.h"]),
          copts = ["-static"] + CFLAGS, linkopts = ["-lm", "-lpthread"])
+c_binary(name = "augbench", cc = MCC, srcs = ["tools/bench.c"], deps = [":aug"], inputs = glob(["include/aug/*.h"]),
+         copts = ["-static"] + CFLAGS, linkopts = ["-lm", "-lpthread"])
 filegroup(name = "default", srcs = [":aug"])
 test(name = "test", cmd = [":augtest"])

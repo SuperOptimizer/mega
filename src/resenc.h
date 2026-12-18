@@ -35,6 +35,7 @@ void resenc_norm_pct(const uint8_t *src, int64_t n, float *dst, double lower, do
 void mega_set_base(const char *ckpt);
 int mega_wsm(void);
 void net_norm(const uint8_t *u, int64_t n, float *dst);   /* the base's input normalisation of a crop */
+void net_norm_hist(const int64_t cnt[256], int64_t n, double p[4]);   /* net_norm as x = (clamp(u, p0, p1) - p2) p3, from the histogram */
 void wsm_norm(const uint8_t *u, int64_t n, float *dst);   /* standardise(): (v - mean) / max(std, 1) */
 int wsm_load_torch(const char *ckpt);                     /* tools/wsmextract.py's file into everything but heads.ink */
 int wsm_group(int i);   /* parameter i (resenc_params' order): 1 backbone.*, 2 decoder.* (WSM's), 0 new */

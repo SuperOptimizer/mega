@@ -2,4 +2,4 @@
 #   name  url  sha  path      (the tree at path is exactly `git archive` of url at sha)
 # nwc stays a submodule (third_party/nwc). Bump: git -C ../augmentations archive SHA | tar -x -C third_party/augmentations
 # (after emptying it), then this row. The pin must equal nwc's own row for the same dep once nwc pins it.
-augmentations https://github.com/SuperOptimizer/augmentations 5e31efdcf144a0d80ee38d6ce03c412ae3ae3af2 third_party/augmentations
+augmentations https://github.com/SuperOptimizer/augmentations 73fb4b7e00360ef49749b40c61cc77a3cd017ae7 third_party/augmentations
