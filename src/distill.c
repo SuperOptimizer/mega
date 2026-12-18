@@ -200,6 +200,9 @@ static int dsources(const char *path)
         int k = 0;
         for (char *t = strtok_r(ln, "\t\n", &sv); t && k < 16; t = strtok_r(nullptr, "\t\n", &sv)) fld[k++] = t;
         if (k < 13 || strcmp(fld[12], "1") || atof(fld[3]) < 1.0) continue;
+        /* (the p4h / harness rule protects Paris 4's physical region, so every scan imaging it: the other Paris 4 scans are out
+           wholly until they are registered to 20260411134726 - then their registered z ranges instead; main, 12-18) */
+        if (!strncmp(fld[0], "PHercParis4-", 12) && strcmp(fld[0], "PHercParis4-20260411134726")) continue;
         DS = realloc(DS, sizeof *DS * (size_t)(NDS + 1));
         dsrc *s = &DS[NDS];
         memset(s, 0, sizeof *s);
