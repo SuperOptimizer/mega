@@ -2,7 +2,7 @@
 # losovast.sh ITEMS TAG [FOLD...]: tools/loso.sh's folds on vast instances (coordinator 2026-12-17: gpu1 is for training and the
 # deciding val; LOSO folds go to vast, 5060 Ti, up to 3 at a time), one coord perf job a fold (tools/losojob.sh). The data comes from HF
 # packs (tools/losopack.sh: run it first for ITEMS' new arrays); the token goes only as the coord secret hf (ssh stdin, mode 600).
-# Scores appended to /data/mega/loso/TAG.txt as loso.sh's; ends "LOSO TAG DONE". Needs the mega commit with tools/losojob.sh pushed.
+# PAR: folds at a time (default 3). Scores appended to /data/mega/loso/TAG.txt as loso.sh's; ends "LOSO TAG DONE". Needs the mega commit with tools/losojob.sh pushed.
 set -u
 I=$1 TAG=$2; shift 2; FOLDS=${*:-F1667 FP4 F0139 H1667}
 V=/data/mega/loso/vast R=/data/mega/loso SHA=${SHA:-}
@@ -19,5 +19,5 @@ run() {
   grep -E "^$TAG-$F (w029-ink9|p4h|dense|ink9-0814) " log | tee -a $R/$TAG.txt
   grep -q "LOSOJOB DONE" log || echo "losovast: $TAG-$F job $id failed: $(tail -3 log | tr '\n' ' ')"
 }
-n=0; for F in $FOLDS; do run $F & n=$((n + 1)); [ $((n % 3)) -eq 0 ] && wait; sleep 5; done; wait
+n=0; for F in $FOLDS; do run $F & n=$((n + 1)); [ $((n % ${PAR:-3})) -eq 0 ] && wait; sleep 5; done; wait
 echo "LOSO $TAG DONE"
