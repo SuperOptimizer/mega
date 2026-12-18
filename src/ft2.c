@@ -30,7 +30,7 @@ typedef struct {
     double w;
     int irt;
 } f2row;
-typedef struct { uint8_t *ct, *tg, *cf, *va; double norm[4], lab; int irt; uint64_t seed; int row; aug2_geo g; int64_t d[3]; } f2crop;   /* (g.on with va null: the source box [d], sampled on the GPU) */
+typedef struct { uint8_t *ct, *tg, *cf, *va; double norm[4], lab; int irt; uint64_t seed; int row; aug2_geo g; int64_t d[3], off[3]; } f2crop;   /* (g.on with va null: the source box [d], sampled on the GPU) */
 static f2row *FR;
 static int NFR;
 static char FTSV[1024];
@@ -38,6 +38,12 @@ static int64_t FP = 256;
 static aug2_cfg FC;
 static uint64_t FSEED = 1;
 static int FGPU = 1;   /* (--gpu-sample: the deform sampled in the step by nt_sample3; 0: on the CPU by the workers) */
+/* the GPU-sample path's source box, one shape for the run: FD^3 (FD = max_box P + 2, to 16), the box at off[] in it, zeros around.
+   A source box of its own size each step made each step a new program (new plan, kernels, device buffers kept): 77k live device
+   allocations, OOM at ~step 200 at P256, 2.3 s/step (vast 956 / 960, 12-18). off[a] puts the box at the far end of an axis where it
+   ends at the item's end, so a sample past the item still falls outside the buffer and stays invalid (the old box's mask). */
+static int64_t FD;
+static uint8_t *FPAD[3];
 enum { FQ = 4 };
 static f2crop FQB[FQ];
 static int fqn, fqh;
@@ -165,6 +171,16 @@ static int f2make(f2row *R, int nr, double wsum, uint64_t idx, f2crop *o)
         int64_t h[256], nl = 0;
         aug2_geo_hist(&g, o->ct, P, h);
         f2norm(h, o->norm);
+        const int64_t nn = g.nk[0] * g.nk[1] * g.nk[2];
+        for (int a = 0; a < 3; a++) {
+            float mn = 0;
+            for (int64_t i = 0; i < nn; i++) mn = fminf(mn, g.lat[a * nn + i]);
+            /* (both ends of the item inside the box with samples below it: the far end is not used - those samples past the item's
+               end, if any, then read the zeros as valid; a box over the whole axis, rare) */
+            o->off[a] = g.hi[a] == w->sh[a] && !(g.lo[a] == 0 && mn < 0) ? FD - o->d[a] : 0;
+            if (o->d[a] > FD) { aug2_geo_free(&g), free(o->ct), free(o->tg), free(o->cf); return -1; }
+            for (int64_t i = 0; i < nn; i++) g.lat[a * nn + i] += (float)o->off[a];
+        }
         for (size_t i = 0; i < nb; i += 8) nl += (w->irt ? o->tg[i] != 0 : 1) && (!o->cf || o->cf[i]);
         o->lab = (double)nl * 8 / (double)nb, o->irt = w->irt, o->seed = sd, o->row = ri, o->g = g;
         return 0;
@@ -222,14 +238,37 @@ static f2crop f2take(void)
     return c;
 }
 static double f2now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
-/* the step's graph: aug2_apply -> the student -> the ink loss */
+/* the step's graph */
+static nt f2loss(const aug2_cfg *c, const f2crop *k, const aug2_in *in);
+/* a GPU-sample crop's box into FPAD[i] (FD^3, at k->off, zeros around) */
+static void f2pad(const uint8_t *src, const f2crop *k, uint8_t *dst)
+{
+    const int64_t D = FD, *d = k->d, *o = k->off;
+    memset(dst, 0, (size_t)(D * D * D));
+    for (int64_t z = 0; z < d[0]; z++)
+        for (int64_t y = 0; y < d[1]; y++) memcpy(dst + ((z + o[0]) * D + y + o[1]) * D + o[2], src + (z * d[1] + y) * d[2], (size_t)d[2]);
+}
 static nt f2graph(const aug2_cfg *c, const f2crop *k)
 {
     const int64_t P = FP, *Pd = k->d;
+    if (k->g.on && FGPU && k->ct) {
+        const int64_t Dd[3] = {FD, FD, FD};
+        f2pad(k->ct, k, FPAD[0]), f2pad(k->tg, k, FPAD[1]);
+        if (k->cf) f2pad(k->cf, k, FPAD[2]);
+        aug2_in in = {.ct = nt_input_ref(NT_U8, 3, Dd, FPAD[0]), .tg = nt_input_ref(NT_U8, 3, Dd, FPAD[1]), .cf = k->cf ? nt_input_ref(NT_U8, 3, Dd, FPAD[2]) : nullptr,
+                      .valid = nullptr, .irt = k->irt, .norm = {k->norm[0], k->norm[1], k->norm[2], k->norm[3]}};
+        return f2loss(c, k, &in);
+    }
     aug2_in in = {.ct = nt_input(NT_U8, 3, Pd, k->ct), .tg = nt_input(NT_U8, 3, Pd, k->tg), .cf = k->cf ? nt_input(NT_U8, 3, Pd, k->cf) : nullptr,
                   .valid = k->va ? nt_input(NT_U8, 3, Pd, k->va) : nullptr, .irt = k->irt, .norm = {k->norm[0], k->norm[1], k->norm[2], k->norm[3]}};
+    return f2loss(c, k, &in);
+}
+/* aug2_apply -> the student -> the ink loss */
+static nt f2loss(const aug2_cfg *c, const f2crop *k, const aug2_in *in)
+{
+    const int64_t P = FP;
     nt x, t, m;
-    aug2_apply(c, k->seed, k->g.on ? &k->g : nullptr, P, &in, &x, &t, &m);
+    aug2_apply(c, k->seed, k->g.on ? &k->g : nullptr, P, in, &x, &t, &m);
     nt_mega2_out o;
     nt h = unet2_forward(x, &o);
     /* MEGA2_SLAB=S: the loss per z-slab of S planes, each slab's mean weighted by its share (nwc's slice fold makes a slice of h
@@ -278,6 +317,9 @@ int cmd_ft2(int argc, char **argv)
     f2row *R;
     const int nr = f2rows(FTSV, &R);
     if (nr <= 0) return fprintf(stderr, "mega ft2: no rows in %s\n", FTSV), 1;
+    FD = ((int64_t)ceil(FC.max_box * (double)FP) + 2 + 15) / 16 * 16;
+    if (FGPU && FC.geo_p > 0)
+        for (int i = 0; i < 3; i++) FPAD[i] = nt_host_alloc((size_t)(FD * FD * FD));
     char d[1300];
     snprintf(d, sizeof d, "mkdir -p '%s'", out);
     if (system(d)) return 1;
@@ -340,4 +382,77 @@ int cmd_ft2(int argc, char **argv)
     nt_opt_free(&opt);
     nt_free_all();
     return 0;
+}
+/* ---- mega ft2test --items TSV [--p 64] [--n 8] [--seed S]: the GPU-sample path's fixed source box (FD^3, the box at off, the
+   lattice shifted) against the box at its own size (the lattice as made): aug2_apply's x, t, m equal on N deformed crops; and every
+   padded step the same input shape (one program for the run). CPU backend is enough (nt_sample3 runs there too). ---- */
+static void f2t_run(const f2crop *k, const aug2_geo *g, const aug2_in *in, float *x, float *t, float *m)
+{
+    nt_step_begin();
+    nt X, T, M;
+    aug2_apply(&FC, k->seed, g, FP, in, &X, &T, &M);
+    nt_out(X, x), nt_out(T, t), nt_out(M, m);
+    nt_step_end();
+}
+int cmd_ft2test(int argc, char **argv)
+{
+    int n = 8;
+    FP = 64, FTSV[0] = 0;
+    for (int i = 2; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--items")) snprintf(FTSV, sizeof FTSV, "%s", argv[i + 1]);
+        else if (!strcmp(argv[i], "--p")) FP = atoll(argv[i + 1]);
+        else if (!strcmp(argv[i], "--n")) n = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--seed")) FSEED = strtoull(argv[i + 1], nullptr, 10);
+        else return fprintf(stderr, "usage: mega ft2test --items TSV [--p 64] [--n 8] [--seed S]\n"), 2;
+    }
+    if (!*FTSV) return fprintf(stderr, "mega ft2test: --items TSV\n"), 2;
+    FC = aug2_cfg_default();
+    FC.geo_p = 1, FC.int_p = .5f, FC.rc_p = .3f, FC.il_p = .3f, FC.blank_p = .1f, FGPU = 1;
+    FD = ((int64_t)ceil(FC.max_box * (double)FP) + 2 + 15) / 16 * 16;
+    for (int i = 0; i < 3; i++) FPAD[i] = nt_host_alloc((size_t)(FD * FD * FD));
+    f2row *R;
+    const int nr = f2rows(FTSV, &R);
+    if (nr <= 0) return fprintf(stderr, "mega ft2test: no rows in %s\n", FTSV), 1;
+    double ws = 0;
+    for (int i = 0; i < nr; i++) ws += R[i].w;
+    const int64_t P = FP, P3 = P * P * P;
+    float *b[6];
+    for (int i = 0; i < 6; i++) b[i] = malloc(sizeof(float) * (size_t)P3);
+    int bad = 0, done = 0, edge = 0;
+    for (uint64_t idx = 0; done < n && idx < (uint64_t)n * 20; idx++) {
+        f2crop k;
+        if (f2make(R, nr, ws, idx, &k)) continue;
+        if (!k.g.on) { free(k.ct), free(k.tg), free(k.va), free(k.cf); continue; }
+        /* (a) the box as it is, the lattice back at the box's origin */
+        aug2_geo g0 = k.g;
+        const int64_t nn = g0.nk[0] * g0.nk[1] * g0.nk[2];
+        g0.lat = malloc(sizeof(float) * 3 * (size_t)nn);
+        for (int a = 0; a < 3; a++)
+            for (int64_t i = 0; i < nn; i++) g0.lat[a * nn + i] = k.g.lat[a * nn + i] - (float)k.off[a];
+        aug2_in ia = {.ct = nt_input(NT_U8, 3, k.d, k.ct), .tg = nt_input(NT_U8, 3, k.d, k.tg), .cf = k.cf ? nt_input(NT_U8, 3, k.d, k.cf) : nullptr,
+                      .irt = k.irt, .norm = {k.norm[0], k.norm[1], k.norm[2], k.norm[3]}};
+        f2t_run(&k, &g0, &ia, b[0], b[1], b[2]);
+        /* (b) the step's way: FD^3 at off */
+        const int64_t Dd[3] = {FD, FD, FD};
+        f2pad(k.ct, &k, FPAD[0]), f2pad(k.tg, &k, FPAD[1]);
+        if (k.cf) f2pad(k.cf, &k, FPAD[2]);
+        aug2_in ib = {.ct = nt_input_ref(NT_U8, 3, Dd, FPAD[0]), .tg = nt_input_ref(NT_U8, 3, Dd, FPAD[1]), .cf = k.cf ? nt_input_ref(NT_U8, 3, Dd, FPAD[2]) : nullptr,
+                      .irt = k.irt, .norm = {k.norm[0], k.norm[1], k.norm[2], k.norm[3]}};
+        f2t_run(&k, &k.g, &ib, b[3], b[4], b[5]);
+        double dm[3] = {0};
+        for (int j = 0; j < 3; j++)
+            for (int64_t i = 0; i < P3; i++) dm[j] = fmax(dm[j], fabs((double)b[j][i] - (double)b[3 + j][i]));
+        const int e = k.off[0] || k.off[1] || k.off[2];
+        edge += e;
+        printf("crop %d (row %d, box %lld %lld %lld, off %lld %lld %lld): max |diff| x %.3g t %.3g m %.3g\n", done, k.row, (long long)k.d[0], (long long)k.d[1],
+               (long long)k.d[2], (long long)k.off[0], (long long)k.off[1], (long long)k.off[2], dm[0], dm[1], dm[2]);
+        bad |= dm[0] > 1e-5 || dm[1] > 0 || dm[2] > 0;
+        free(g0.lat), free(k.ct), free(k.tg), free(k.cf), aug2_geo_free(&k.g);
+        done++;
+    }
+    for (int i = 0; i < 6; i++) free(b[i]);
+    printf("mega ft2test: %d deformed crops (%d at an item's end), source box %lld^3 for every one: %s\n", done, edge, (long long)FD,
+           bad || done < n ? "FAILED" : "all equal");
+    nt_free_all();
+    return bad || done < n;
 }
