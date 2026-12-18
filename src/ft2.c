@@ -379,6 +379,7 @@ int cmd_ft2(int argc, char **argv)
     double lr0 = 1e-4, lr1 = 1e-6;
     FC = aug2_cfg_default();
     FC.geo_p = .5f, FC.int_p = .5f, FC.rc_p = .3f, FC.il_p = .3f, FC.blank_p = .1f;
+    FC.max_box = 1.4;   /* (the GPU-sample source box FD^3 sized by it: 1.6 -> 1.4 is ~0.6 GB at P512; ft2test's deformed boxes were <= 1.2 P) */
     FTSV[0] = 0;
     for (int i = 4; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : nullptr;
@@ -395,6 +396,7 @@ int cmd_ft2(int argc, char **argv)
         else if (!strcmp(a, "--save")) save = atoi(v);
         else if (!strcmp(a, "--gpu-sample")) FGPU = atoi(v);
         else if (!strcmp(a, "--val")) vtsv = v;
+        else if (!strcmp(a, "--max-box")) FC.max_box = atof(v);
         else if (!strcmp(a, "--val-every")) vevery = atoi(v);
         else if (!strcmp(a, "--val-n")) vn = atoi(v);
         else if (!strcmp(a, "--aug")) {

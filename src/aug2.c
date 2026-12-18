@@ -199,9 +199,11 @@ static void a2_sample(const aug2_geo *g, int64_t P, const aug2_in *in, nt *ct, n
     const int64_t od[3] = {P, P, P}, sh[5] = {1, 1, P, P, P};
     nt L = nt_input(NT_F32, 4, (int64_t[]){3, g->nk[0], g->nk[1], g->nk[2]}, g->lat), mk;
     *ct = nt_reshape(nt_sample3(in->ct, L, od, NT_S3_LINEAR, 0, nullptr), 5, sh);
-    *tg = nt_reshape(nt_sample3(in->tg, L, od, NT_S3_NEAREST, 0, &mk), 5, sh);
-    *valid = nt_reshape(mk, 5, sh);
-    *cf = in->cf ? nt_reshape(nt_sample3(in->cf, L, od, NT_S3_NEAREST, 0, nullptr), 5, sh) : nullptr;
+    /* (the nearest samples and the mask are whole bytes: kept as u8, a quarter of f32 when the plan stores them - P512's geo program,
+       the VRAM agent 12-18) */
+    *tg = a2_f(nt_cast(nt_reshape(nt_sample3(in->tg, L, od, NT_S3_NEAREST, 0, &mk), 5, sh), NT_U8));
+    *valid = a2_f(nt_cast(nt_reshape(mk, 5, sh), NT_U8));
+    *cf = in->cf ? a2_f(nt_cast(nt_reshape(nt_sample3(in->cf, L, od, NT_S3_NEAREST, 0, nullptr), 5, sh), NT_U8)) : nullptr;
 }
 #else
 /* the deformed crop on the GPU: CT trilinear (zeros outside the box, aug_vol_linear's fill 0), target / confidence nearest, valid
