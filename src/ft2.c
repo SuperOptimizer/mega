@@ -307,6 +307,7 @@ int cmd_ft2(int argc, char **argv)
     float *lv = nt_host_alloc(sizeof(float));
     double t0 = f2now(), sl = 0, tw = 0, slab = 0;
     int ns = 0;
+    const int dry = getenv("MCUDA_DRY") && *getenv("MCUDA_DRY") && strcmp(getenv("MCUDA_DRY"), "0");
     for (int it = (int)opt.t; it < steps; it++) {
         const double tq = f2now();
         f2crop k = f2take();
@@ -325,7 +326,7 @@ int cmd_ft2(int argc, char **argv)
             fflush(stdout);
             sl = slab = 0, ns = 0, tw = 0, t0 = f2now();
         }
-        if ((it + 1) % save == 0 || it + 1 == steps) {
+        if (((it + 1) % save == 0 || it + 1 == steps) && !dry) {   /* (no checkpoint from gpurun's dry pass: the real run would resume from it and train nothing) */
             char pth[1400];
             snprintf(pth, sizeof pth, "%s/f-%08d.nwc", out, it + 1);
             if (nt_save_opt(pth, &opt)) return fprintf(stderr, "mega ft2: cannot write %s\n", pth), 1;

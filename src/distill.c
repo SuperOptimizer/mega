@@ -421,12 +421,50 @@ static nt dtokloss(nt stok, nt proj, nt ttok, int64_t G3)
 }
 /* the step's graph: the student on view a (va) or c (from vb), the teacher on vb; *Ltok / *Lhead; the loss. ac (null: none):
    aug2 on the student's input (ac[0] view a, ac[1] view c), from ua / ub (the views' u8) with seed aseed */
+/* the frozen teachers' outputs (and with MEGA2_AUGSPLIT=1 aug2's input view), made by their own program (dprep) before the
+   student's step and kept on the device in states the step reads: the teachers' activations and aug2's stay out of the student
+   step's plan (distill P512 planned 15 GB with them in it, 2026-12-18). Small (the tokens and the T^3 head targets, ~8 MB at T 64)
+   but for the aug view (P^3 floats; saved in the checkpoints too: hence behind a flag) */
+static nt DS_TOK, DS_DV, DS_BD, DS_Q, DS_PHIC, DS_CS, DS_XA, DS_XC;
+static int DAUGSPLIT = -1;
+static void dkeep(nt *st, const char *name, nt v)
+{
+    if (!*st) {
+        int64_t sh[8];
+        for (int i = 0; i < nt_rank(v); i++) sh[i] = nt_dim(v, i);
+        *st = nt_state(name, nt_rank(v), sh);
+    }
+    nt_assign(*st, nt_detach(v));
+}
+/* the teachers on vb (xt WSM's normalisation, xd DinoVol's, fg the foreground) and, with ac and the aug split, aug2 on the student's
+   view (viewc: c from ub, else a from ua; seed aseed); its own program: the caller brackets it with nt_step_begin / end */
+static void dprep(float *xt, float *fg, float *xd, int viewc, const aug2_cfg *ac, uint64_t aseed, const uint8_t *ua, const uint8_t *ub)
+{
+    const int64_t P = DP, T = DT;
+    nt th[RESENC_MAXH], bd, Q, ph96, dph, phic, cs;
+    resenc_forward(&RESENC_DINO_GUIDED, nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, xt), th);
+    mega_wsm_heads(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, fg), &bd, &Q, &ph96, &dph, &phic, &cs);
+    dkeep(&DS_TOK, "dst.tok", WSM_TOK), dkeep(&DS_BD, "dst.bd", bd), dkeep(&DS_Q, "dst.q", Q), dkeep(&DS_PHIC, "dst.phic", phic), dkeep(&DS_CS, "dst.cs", cs);
+    if (DDV) dkeep(&DS_DV, "dst.dv", dinovol_tokens(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, xd)));
+    if (ac && DAUGSPLIT) {
+        const int64_t S = viewc ? T : P;
+        const uint8_t *u = viewc ? ub : ua;
+        aug2_in in = {.irt = 0};
+        dnorm(u, S * S * S, in.norm);
+        in.ct = in.tg = nt_input(NT_U8, 3, (int64_t[]){S, S, S}, u);
+        nt xx, t_, m_;
+        aug2_apply(&ac[viewc], aseed, nullptr, S, &in, &xx, &t_, &m_);
+        dkeep(viewc ? &DS_XC : &DS_XA, viewc ? "dst.xc" : "dst.xa", xx);
+    }
+}
 static nt dgraph(float *xa, float *xb, float *xt, float *fg, int viewc, nt proj, double wh, nt *Ltok, nt *Lhead, const aug2_cfg *ac,
                  uint64_t aseed, const uint8_t *ua, const uint8_t *ub, float *xd, nt proj2, double wdv, nt *Ldv)
 {
+    (void)xt, (void)fg, (void)xd;
     const int64_t P = DP, T = DT;
     nt x;
-    if (ac) {
+    if (ac && DAUGSPLIT) x = viewc ? dup4(DS_XC) : DS_XA;
+    else if (ac) {
         const int64_t S = viewc ? T : P;
         const uint8_t *u = viewc ? ub : ua;
         aug2_in in = {.irt = 0};
@@ -439,13 +477,11 @@ static nt dgraph(float *xa, float *xb, float *xt, float *fg, int viewc, nt proj,
         x = viewc ? dup4(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, xb)) : nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, P, P, P}, xa);
     nt_mega2_out o;
     nt h = unet2_forward(x, &o);
-    nt th[RESENC_MAXH], bd, Q, ph96, dph, phic, cs;
-    resenc_forward(&RESENC_DINO_GUIDED, nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, xt), th);
-    mega_wsm_heads(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, fg), &bd, &Q, &ph96, &dph, &phic, &cs);
-    /* tokens: student [1][G^3][384] x proj -> [1][G^3][480]; teacher WSM_TOK [1][480][G][G][G] */
+    nt bd = DS_BD, Q = DS_Q, phic = DS_PHIC, cs = DS_CS;
+    /* tokens: student [1][G^3][384] x proj -> [1][G^3][480]; teacher WSM_TOK [1][480][G][G][G] (kept: DS_TOK) */
     const int64_t G = T / 8, G3 = G * G * G;
-    *Ltok = dtokloss(o.tok, proj, WSM_TOK, G3);
-    *Ldv = DDV ? dtokloss(o.tok, proj2, dinovol_tokens(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, xd)), G3) : nullptr;
+    *Ltok = dtokloss(o.tok, proj, DS_TOK, G3);
+    *Ldv = DDV ? dtokloss(o.tok, proj2, DS_DV, G3) : nullptr;
     /* heads; MEGA2_SLAB=S: per z-slab of S planes (each slab's mean weighted by its share: the same loss; with nwc's slice fold
        a slice of h is the slab's own head, so no full-size head, target or gradient exists) */
     nt c0 = nt_reshape(nt_slice(cs, (int64_t[]){0, 0}, (int64_t[]){1, 1}), 5, (int64_t[]){1, 1, 1, 1, 1});
@@ -547,6 +583,12 @@ int cmd_distill(int argc, char **argv)
     nt proj2 = nullptr;
     if (DDV) proj2 = nt_param("m2.dproj2.w", 2, (int64_t[]){384, 480}), nt_init_normal(proj2, 1 / sqrt(384.0), seed + 78);
     nt lt, lh, ld;
+    nt_step_end();
+    if (DAUGSPLIT < 0) DAUGSPLIT = getenv("MEGA2_AUGSPLIT") && atoi(getenv("MEGA2_AUGSPLIT"));
+    nt_step_begin();   /* (the teachers' parameters and the kept outputs' states; the aug view's at its first use) */
+    dprep(xt, fg, xd, 0, nullptr, 0, nullptr, nullptr);
+    nt_step_end();
+    nt_step_begin();
     (void)dgraph(xa, xb, xt, fg, 0, proj, wh, &lt, &lh, nullptr, 0, nullptr, nullptr, xd, proj2, wdv, &ld);
     nt_step_end();
     if (wsm_load_torch(wsm) || dload(dvf)) return 1;
@@ -568,6 +610,7 @@ int cmd_distill(int argc, char **argv)
     for (int i = 0; i < nw; i++) pthread_create(&th[i], nullptr, dworker, (void *)(intptr_t)i);
     double t0 = now(), sl[3] = {0}, tw = 0;
     int ns = 0;
+    const int dry = getenv("MCUDA_DRY") && *getenv("MCUDA_DRY") && strcmp(getenv("MCUDA_DRY"), "0");
     for (int it = (int)opt.t; it < steps; it++) {
         const double tq = now();
         dsamp s = dtake(0);
@@ -577,8 +620,12 @@ int cmd_distill(int argc, char **argv)
         for (int64_t i = 0; i < T3; i++) fg[i] = s.b[i] != 0;
         const double w = it < 1000 ? (it + 1) / 1000.0 : 1, f = (double)(it > 1000 ? it - 1000 : 0) / fmax(steps - 1000, 1);
         opt.lr = lr * w * (0.02 + 0.98 * 0.5 * (1 + cos(M_PI * f)));
+        const uint64_t aseed = seed * 0x9e3779b97f4a7c15ull + (uint64_t)it;
         nt_step_begin();
-        nt L = dgraph(xa, xb, xt, fg, it & 1, proj, wh, &lt, &lh, aon ? ac : nullptr, seed * 0x9e3779b97f4a7c15ull + (uint64_t)it, s.a, s.b, xd, proj2, wdv, &ld);
+        dprep(xt, fg, xd, it & 1, aon ? ac : nullptr, aseed, s.a, s.b);
+        nt_step_end();
+        nt_step_begin();
+        nt L = dgraph(xa, xb, xt, fg, it & 1, proj, wh, &lt, &lh, aon ? ac : nullptr, aseed, s.a, s.b, xd, proj2, wdv, &ld);
         nt_grad(L, np, p, g);
         nt_opt_step(&opt, g);
         nt_out(lt, lv), nt_out(lh, lv + 1);
@@ -600,6 +647,9 @@ int cmd_distill(int argc, char **argv)
                 unet2_norm(q.a, P3, xa), unet2_norm(q.b, T3, xb), wsm_norm(q.b, T3, xt);
                 if (DDV) mad_norm(q.b, T3, xd);
                 for (int64_t i = 0; i < T3; i++) fg[i] = q.b[i] != 0;
+                nt_step_begin();
+                dprep(xt, fg, xd, 0, nullptr, 0, nullptr, nullptr);
+                nt_step_end();
                 for (int vc = 0; vc < 2; vc++) {
                     nt_step_begin();
                     (void)dgraph(xa, xb, xt, fg, vc, proj, wh, &lt, &lh, nullptr, 0, nullptr, nullptr, xd, proj2, wdv, &ld);
@@ -615,7 +665,7 @@ int cmd_distill(int argc, char **argv)
             fflush(stdout);
             t0 = now();
         }
-        if ((it + 1) % 2000 == 0 || it + 1 == steps) {
+        if (((it + 1) % 2000 == 0 || it + 1 == steps) && !dry) {   /* (no checkpoint from gpurun's dry pass: the real run would resume from it and train nothing) */
             char pth[1300];
             snprintf(pth, sizeof pth, "%s/d-%08d.nwc", out, it + 1);
             if (nt_save_opt(pth, &opt)) return fprintf(stderr, "mega distill: cannot write %s\n", pth), 1;
