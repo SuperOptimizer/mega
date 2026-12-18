@@ -1,0 +1,212 @@
+"""sr4pairs.py: sr4's training pairs (mega2 S0, docs/plan.md): a 9 um-like input of 64^3 voxels and its 2.4 um target on the 4x grid
+(256^3, the input's voxel split 4 ways a side), two kinds:
+
+  deg   real ~2.4 um crops (allowed fine scans, data/sslsources.tsv fine=1) through M1's degradation (tools/degrade.py downscale,
+        data/degmodel-v1.json) to 9.362 um; the target is the crop resampled (trilinear) onto the 9.362 / 4 um grid of that input.
+  real  the registered 9 / 2.4 um bulk regions (tools/regions.py's table): `mega pair --teacher none` (CT only, CPU) through
+        tools/bulkpairs.sh writes ct9 (384^3 fixed voxels) and K sub-windows of 64^3 fixed voxels with the moving scan's CT on the 4x
+        grid; each sub-window becomes a pair (input: ct9's sub-window, real 8.64 or 9.362 um; target: subNN_ct2).
+
+Split: every pair of a held-out scroll (HELD: PHerc0814 and PHerc1667, the ink harness's scrolls, so sr4's held-out numbers and the ink
+harness both stay clean) is 'held', the rest 'train'. Every box read is checked by build/reserved -r (the prize's rule) and logged to
+OUT/boxes.log before it is fetched; the Paris 4 harness band (sslsources zex) and each scan's zmax are excluded when sampling.
+
+  sr4pairs.py deg OUT [--per-scan N (40)] [--seed S (1)] [--scans S1,S2,...] [--workers W (6)]
+  sr4pairs.py real OUT BULKDIR        (BULKDIR: tools/bulkpairs.sh's output, run with C=none GPURUN='nice -n 19')
+  sr4pairs.py index OUT               (OUT/index.tsv: name split kind scroll scan lr_um hr_um, one line a pair)
+
+A pair: OUT/<kind>/<name>/lr.u8.zst (64^3), hr.u8.zst (256^3) (zstd frames of u8, C order z y x) and meta.json (its boxes, um, seed).
+Run on forlindesk2 under nice 19, from the mega checkout (build/reserved). Never reads a reserved box: the check runs before the fetch."""
+import json, math, os, subprocess, sys
+import numpy as np
+from concurrent.futures import ThreadPoolExecutor
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import degrade
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+HELD = {"PHerc0814", "PHerc1667"}
+N_LR, F = 64, 4
+TRANSFORMS = "/data/mega/transforms"
+
+def zst_write(path, a):
+    from numcodecs import Zstd
+    with open(path + ".part", "wb") as f:
+        f.write(Zstd(level=9).encode(np.ascontiguousarray(a, dtype=np.uint8)))
+    os.replace(path + ".part", path)
+
+def zst_read(path, shape):
+    from numcodecs import Zstd
+    return np.frombuffer(Zstd().decode(open(path, "rb").read()), np.uint8).reshape(shape)
+
+def reserved_ok(lines, log):
+    """lines: 'SCROLL SCAN Z0 Y0 X0 Z1 Y1 X1' (level-0 voxels of SCAN); True when none is reserved (build/reserved -r)"""
+    r = subprocess.run([os.path.join(ROOT, "build/reserved"), "-r", "-t", os.path.join(ROOT, "data/reserved.tsv"), "-l", log, "-"],
+                       input="\n".join(lines) + "\n", text=True, capture_output=True)
+    if r.returncode == 2: raise RuntimeError("reserved: " + r.stderr.strip())
+    return r.returncode == 0
+
+def fetch_box(url, z0, y0, x0, n, c=128):
+    """the u8 box [z0, z0 + n)^3 (n per axis: a tuple) of the raw-chunked (compressor null) zarr v2 array at url; absent chunks 0"""
+    out = np.zeros(n, np.uint8)
+    o = (z0, y0, x0)
+    ks = [(a, b, d) for a in range(z0 // c, (z0 + n[0] - 1) // c + 1) for b in range(y0 // c, (y0 + n[1] - 1) // c + 1)
+          for d in range(x0 // c, (x0 + n[2] - 1) // c + 1)]
+    def one(k):
+        for t in range(4):
+            r = subprocess.run(["curl", "-s", "--retry", "3", "-w", "%{http_code}", "-o", "-", f"{url}/{k[0]}/{k[1]}/{k[2]}"], capture_output=True)
+            code, body = r.stdout[-3:], r.stdout[:-3]
+            if code in (b"404", b"403"): return k, None
+            if code == b"200" and len(body) == c ** 3: return k, np.frombuffer(body, np.uint8).reshape(c, c, c)
+        raise RuntimeError(f"fetch {url}/{k}: http {code} {len(body)} bytes")
+    with ThreadPoolExecutor(8) as ex:
+        for k, a in ex.map(one, ks):
+            if a is None: continue
+            lo = [max(k[i] * c, o[i]) for i in range(3)]; hi = [min(k[i] * c + c, o[i] + n[i]) for i in range(3)]
+            out[lo[0] - o[0]:hi[0] - o[0], lo[1] - o[1]:hi[1] - o[1], lo[2] - o[2]:hi[2] - o[2]] = \
+                a[lo[0] - k[0] * c:hi[0] - k[0] * c, lo[1] - k[1] * c:hi[1] - k[1] * c, lo[2] - k[2] * c:hi[2] - k[2] * c]
+    return out
+
+def fine_grid(hr, s):
+    """hr (an HR crop) resampled at the 4x grid of its degraded input: fine point k at HR coordinate (k + 1/2) s / 4 - 1/2"""
+    from scipy.ndimage import map_coordinates
+    g = (np.arange(N_LR * F) + 0.5) * s / F - 0.5
+    zz, yy, xx = np.meshgrid(g, g, g, indexing="ij")
+    return np.clip(np.rint(map_coordinates(hr.astype(np.float32), [zz, yy, xx], order=1, mode="nearest")), 0, 255).astype(np.uint8)
+
+def sources(only):
+    rows = []
+    for ln in open(os.path.join(ROOT, "data/sslsources.tsv")):
+        if ln.startswith("#"): continue
+        f = ln.rstrip("\n").split("\t")
+        name, scroll, scan, um, url, zmax, zex0, zex1, fine = f[0], f[1], f[2], float(f[3]), f[6], int(f[9]), int(f[10]), int(f[11]), f[12]
+        if fine != "1" or um < 1.0: continue        # (the 0.5 um scans: skipped)
+        if only and name not in only and scroll not in only: continue
+        hl = 0 if um > 2.0 else 1                    # HR level: level 0, or level 1 of a 1.129 um scan (2.258 um)
+        rows.append(dict(name=name, scroll=scroll, scan=scan, um=um, url=url, zmax=zmax, zex=(zex0, zex1), hl=hl))
+    return rows
+
+def level5_candidates(S, rng, want=16, c=128):
+    """papyrus-ish level-5 voxels (over the median of the foreground) of `want` random non-empty level-5 chunks of the scan (S3,
+    raw chunks; ~2 MB each), z below zmax: the crop centres' pool"""
+    u = f"{S['url']}/5"
+    sh = json.loads(subprocess.run(["curl", "-sf", u + "/.zarray"], capture_output=True, check=True).stdout)["shape"]
+    zl = min(sh[0], S["zmax"] // 32)
+    ks = [(a, b, d) for a in range(0, (zl + c - 1) // c) for b in range(0, (sh[1] + c - 1) // c) for d in range(0, (sh[2] + c - 1) // c)]
+    rng.shuffle(ks)
+    got = []
+    for k in ks:
+        n = [min(c, sh[i] - k[i] * c) for i in range(3)]
+        a = fetch_box(u, k[0] * c, k[1] * c, k[2] * c, tuple(n))
+        if (a > 0).mean() > 0.2: got.append((k, a))
+        if len(got) >= want: break
+    if not got: return None
+    thr = np.percentile(np.concatenate([a[a > 0] for _, a in got]), 50)
+    pts = [np.argwhere(a > thr) + np.array(k) * c for k, a in got]
+    p = np.concatenate(pts)
+    return p[p[:, 0] < zl]
+
+def cmd_deg(out, per, seed, only, workers):
+    model = json.load(open(os.path.join(ROOT, "data/degmodel-v1.json")))
+    os.makedirs(os.path.join(out, "deg"), exist_ok=True)
+    log = os.path.join(out, "boxes.log")
+    for si, S in enumerate(sources(only)):
+        hr_um = S["um"] * 2 ** S["hl"]; s = degrade.VS / hr_um
+        H = int(math.ceil(N_LR * s)) + 1                   # (the HR side whose plain() resample gives >= 64 and covers the 4x grid)
+        url = f"{S['url']}/{S['hl']}"
+        shp = json.loads(subprocess.run(["curl", "-sf", url + "/.zarray"], capture_output=True, check=True).stdout)["shape"]
+        f5 = 2 ** (5 - S["hl"])                            # level-5 voxel -> HR-level voxels
+        cand = level5_candidates(S, np.random.default_rng([seed, si, 5]))
+        if cand is None: print(f"sr4pairs deg: {S['name']}: no foreground at level 5", flush=True); continue
+        L0 = 2 ** S["hl"]
+        cz = (cand[:, 0] * f5 + f5 // 2) * L0
+        ok = (cz < S["zmax"] - H * L0) & ~((cz >= S["zex"][0] - H * L0) & (cz < S["zex"][1] + H * L0) & (S["zex"][1] > 0))
+        cand = cand[ok]
+        rng = np.random.default_rng([seed, si])
+        split = "held" if S["scroll"] in HELD else "train"
+        jobs = []
+        for i in range(per):
+            nm = f"{S['name']}-{i:04d}"
+            d = os.path.join(out, "deg", nm)
+            if os.path.exists(os.path.join(d, "meta.json")): continue
+            for _ in range(20):
+                p = cand[rng.integers(len(cand))] * f5 + rng.integers(0, f5, 3)
+                o = [int(min(max(p[k] - H // 2, 0), shp[k] - H)) for k in range(3)]
+                if H <= 256: o = [min((o[k] // 128) * 128 + int(rng.integers(0, 257 - H)), shp[k] - H) for k in range(3)]   # (2^3 chunks)
+                b0 = [v * L0 for v in o]; b1 = [(v + H) * L0 for v in o]
+                if b1[0] > S["zmax"] or (S["zex"][1] > 0 and b1[0] > S["zex"][0] and b0[0] < S["zex"][1]): continue
+                if reserved_ok([f"{S['scroll']} {S['scan']} {b0[0]} {b0[1]} {b0[2]} {b1[0]} {b1[1]} {b1[2]}"], log): break
+            else:
+                print(f"sr4pairs: {nm}: no box", flush=True); continue
+            jobs.append((nm, d, o, b0, b1, int(rng.integers(1 << 31))))
+        def build(j):
+            nm, d, o, b0, b1, sd = j
+            hr = fetch_box(url, *o, (H, H, H))
+            if (hr > 0).mean() < 0.6: return nm, "mostly masked"
+            lr = degrade.downscale(hr, hr_um, model, np.random.default_rng(sd))[:N_LR, :N_LR, :N_LR]
+            if lr.shape != (N_LR,) * 3: return nm, f"lr {lr.shape}"
+            os.makedirs(d, exist_ok=True)
+            zst_write(os.path.join(d, "lr.u8.zst"), lr)
+            zst_write(os.path.join(d, "hr.u8.zst"), fine_grid(hr, s))
+            json.dump(dict(kind="deg", split=split, scroll=S["scroll"], scan=S["scan"], lr_um=degrade.VS, hr_um=degrade.VS / F, src_um=hr_um,
+                           level=S["hl"], hr_box_l0=[*b0, *b1], seed=sd, model="degmodel-v1"), open(os.path.join(d, "meta.json"), "w"))
+            return nm, "ok"
+        n = {}
+        with ThreadPoolExecutor(workers) as ex:
+            for nm, r in ex.map(build, jobs):
+                n[r] = n.get(r, 0) + 1
+        print(f"sr4pairs deg: {S['name']} ({split}, {hr_um:.3f} um, H {H}): {n}", flush=True)
+
+def cmd_real(out, bulk):
+    os.makedirs(os.path.join(out, "real"), exist_ok=True)
+    for r in sorted(os.listdir(bulk)):
+        pj = os.path.join(bulk, r, "pair.json")
+        if not os.path.exists(pj): continue
+        P = json.load(open(pj)); R, FS, FF = P["R"], P["sub"], P["fine"]
+        if FS != N_LR or FF != F: print(f"sr4pairs real: {r}: sub {FS} fine {FF}, skipped"); continue
+        if not reserved_ok([l for l in open(os.path.join(bulk, r, "boxes.txt")).read().splitlines() if l.strip()], os.path.join(out, "boxes.log")):
+            print(f"sr4pairs real: {r}: RESERVED, skipped"); continue
+        ct9 = zst_read(os.path.join(bulk, r, "ct9.u8.zst"), (R, R, R))
+        import glob, re
+        tf = glob.glob(os.path.join(TRANSFORMS, P["scroll"], "transforms", f"{P['moving']}_to_{P['fixed']}", "transform.json"))
+        lum = float(re.search(r"-([0-9.]+)um-", json.load(open(tf[0]))["fixed_volume"]).group(1)) if tf else None
+        if lum is None: print(f"sr4pairs real: {r}: no transform for the fixed scan's um, skipped"); continue
+        split = "held" if P["scroll"] in HELD else "train"
+        for k, so in enumerate(P["subs_zyx"]):
+            nm = f"{r}-s{k:02d}"; d = os.path.join(out, "real", nm)
+            if os.path.exists(os.path.join(d, "meta.json")): continue
+            os.makedirs(d, exist_ok=True)
+            zst_write(os.path.join(d, "lr.u8.zst"), ct9[so[0]:so[0] + FS, so[1]:so[1] + FS, so[2]:so[2] + FS])
+            os.link(os.path.join(bulk, r, f"sub{k:02d}_ct2.u8.zst"), os.path.join(d, "hr.u8.zst")) if not os.path.exists(os.path.join(d, "hr.u8.zst")) else None
+            json.dump(dict(kind="real", split=split, scroll=P["scroll"], scan=P["fixed"], moving=P["moving"], lr_um=lum, hr_um=lum / F if lum else None,
+                           region=r, sub_zyx=so, centre_zyx=P["centre_zyx"], R=R), open(os.path.join(d, "meta.json"), "w"))
+        print(f"sr4pairs real: {r} ({split}): {len(P['subs_zyx'])} pairs", flush=True)
+
+def cmd_index(out):
+    with open(os.path.join(out, "index.tsv.part"), "w") as f:
+        f.write("#name\tsplit\tkind\tscroll\tscan\tlr_um\thr_um\tdir\n")
+        for kind in ("deg", "real"):
+            d = os.path.join(out, kind)
+            if not os.path.isdir(d): continue
+            for nm in sorted(os.listdir(d)):
+                mp = os.path.join(d, nm, "meta.json")
+                if not os.path.exists(mp): continue
+                m = json.load(open(mp))
+                f.write(f"{nm}\t{m['split']}\t{kind}\t{m['scroll']}\t{m['scan']}\t{m['lr_um']}\t{m['hr_um']}\t{os.path.join(d, nm)}\n")
+    os.replace(os.path.join(out, "index.tsv.part"), os.path.join(out, "index.tsv"))
+    n = {}
+    for l in open(os.path.join(out, "index.tsv")):
+        if not l.startswith("#"): f = l.split("\t"); n[(f[1], f[2])] = n.get((f[1], f[2]), 0) + 1
+    print("sr4pairs index:", {f"{a}/{b}": v for (a, b), v in sorted(n.items())})
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    def opt(k, d):
+        return a[a.index(k) + 1] if k in a else d
+    if a[:1] == ["deg"]:
+        only = set(opt("--scans", "").split(",")) - {""}
+        cmd_deg(a[1], int(opt("--per-scan", 40)), int(opt("--seed", 1)), only, int(opt("--workers", 6)))
+    elif a[:1] == ["real"]: cmd_real(a[1], a[2])
+    elif a[:1] == ["index"]: cmd_index(a[1])
+    else: sys.exit(__doc__)

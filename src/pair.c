@@ -3,6 +3,7 @@
    transforms, forrest/volcomp/SCROLL/transforms/MOVING_to_FIXED).
 
    mega pair TDIR FIXED_ZARR MOVING_ZARR CZ CY CX R OUTDIR --teacher CKPT [--sub FS] [--fine F] [--nsub K]
+     (--teacher none: CT only, on the CPU: no ink9 / subNN_ink2, sub-windows the K most papyrus; sr4's real pairs, tools/sr4pairs.py)
      TDIR: a transform directory (transform.json, field.json, field.f32); FIXED_ZARR / MOVING_ZARR: level-0 u8 arrays of its fixed
      and moving scans (local copies holding at least the chunks the region needs). The region is R^3 centred at (CZ, CY, CX) (fixed
      level-0 voxels). Writes to OUTDIR (volumes zstd-compressed u8, C order z y x):
@@ -248,7 +249,7 @@ static void s_fine(void *c, int64_t z)
             f2m(q->t, p, m);
             const double v = tri(q->mct, q->mo, q->mn, m);
             q->ct[(z * N + y) * N + x] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : lround(v));
-            q->ink[(z * N + y) * N + x] = q8(sig(tri(q->tp, q->to, q->tn, m)));
+            if (q->tp) q->ink[(z * N + y) * N + x] = q8(sig(tri(q->tp, q->to, q->tn, m)));
         }
 }
 
@@ -265,7 +266,8 @@ int cmd_pair(int argc, char **argv)
         else if (!strcmp(argv[i], "--nsub") && i + 1 < argc) K = atoll(argv[++i]);
         else return fprintf(stderr, "mega pair: unknown %s\n", argv[i]), 2;
     }
-    if (!ckpt) return fprintf(stderr, "mega pair: --teacher CKPT is required\n"), 2;
+    if (!ckpt) return fprintf(stderr, "mega pair: --teacher CKPT is required (none: CT only)\n"), 2;
+    const int noteach = !strcmp(ckpt, "none");   /* (sr4's pairs: no teacher pass, no GPU; ink9 / ink2 not written, sub-windows the most papyrus) */
     xform t;
     if (xform_load(&t, tdir)) return 1;
     nt_arr *fa = nt_arr_open(argv[3]), *ma = nt_arr_open(argv[4]);
@@ -296,15 +298,18 @@ int cmd_pair(int argc, char **argv)
     mbox(&t, (double[]){(double)fo[0] - 1, (double)fo[1] - 1, (double)fo[2] - 1}, (double)S + 2, 4, q.to, q.tn);
     for (int k = 0; k < 3; k++)
         if (q.tn[k] < T) q.to[k] -= (T - q.tn[k]) / 2, q.tn[k] = T;
-    float *tp = malloc(sizeof *tp * (size_t)(q.tn[0] * q.tn[1] * q.tn[2]));
+    float *tp = noteach ? nullptr : malloc(sizeof *tp * (size_t)(q.tn[0] * q.tn[1] * q.tn[2]));
     const double t1 = now();
-    const int64_t nw = teacher_region(ckpt, ma, q.to, q.tn, T, 0.5, tp);
+    const int64_t nw = noteach ? 0 : teacher_region(ckpt, ma, q.to, q.tn, T, 0.5, tp);
     if (nw < 0) return 1;
     const double tt = now() - t1;
     q.tp = tp;
     memcpy(q.o, fo, sizeof q.o), q.S = S, q.ink = i9;
-    pfor(S, s_ink9, &q);
-    if (wfile(out, "ink9.u8.zst", i9, (size_t)S3)) return 1;
+    if (noteach) memset(i9, 0, (size_t)S3);
+    else {
+        pfor(S, s_ink9, &q);
+        if (wfile(out, "ink9.u8.zst", i9, (size_t)S3)) return 1;
+    }
     /* sub-windows on an FS grid: score ink (voxels > 0.5) and papyrus (CT over the region's median) */
     const int64_t G = S / FS, G3 = G * G * G;
     int64_t *ink = calloc((size_t)G3, sizeof *ink), *pap = calloc((size_t)G3, sizeof *pap), hist[256] = {0}, med = 0, acc = 0;
@@ -340,7 +345,7 @@ int cmd_pair(int argc, char **argv)
         pfor(NF, s_fine, &q);
         char n1[64], n2[64];
         snprintf(n1, sizeof n1, "sub%02lld_ct2.u8.zst", (long long)k), snprintf(n2, sizeof n2, "sub%02lld_ink2.u8.zst", (long long)k);
-        if (wfile(out, n1, ct2, (size_t)NF3) || wfile(out, n2, ink2, (size_t)NF3)) return 1;
+        if (wfile(out, n1, ct2, (size_t)NF3) || (!noteach && wfile(out, n2, ink2, (size_t)NF3))) return 1;
         jn += snprintf(js + jn, sizeof js - (size_t)jn, "%s[%lld, %lld, %lld]", k ? ", " : "", (long long)(so[0] - fo[0]), (long long)(so[1] - fo[1]),
                        (long long)(so[2] - fo[2]));
         free(mct);
