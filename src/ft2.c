@@ -8,7 +8,8 @@
    (--gpu-sample 0: on the CPU by the workers), then aug2_apply in the step (intensity, RandConv, illumination, inversion, blank boxes, the 32 flips); the input normalised
    as unet2_norm (the crop's foreground z-score). Loss: nt_soft_bce_dice of the ink head (U2_INK) against the target over aug2's
    mask. AdamW (wd 0.05), linear warm-up then a cosine to the min lr. OUTDIR/f-<step>.nwc every N steps and at the end (last.nwc,
-   resumed when present). Held-out scoring is the ink harness's on the checkpoints (G4: frag5 frag6 p4h 0814 w029 ink9). */
+   resumed when present). --val TSV: held-out rows (p4n: items2-p4n-val.tsv, b3 b9; train on items2-p4n-train.tsv), the AUC every
+   --val-every steps (f2val below). Held-out scoring is the ink harness's on the checkpoints (G4: frag5 frag6 p4h 0814 w029 ink9). */
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -284,11 +285,96 @@ static nt f2loss(const aug2_cfg *c, const f2crop *k, const aug2_in *in)
     }
     return L;
 }
+/* ---- held-out validation (--val TSV: items2 rows kept out of --items; never p4h or the harness band): VN fixed crops (made once,
+   no augmentation, no deform, no flips), the ink head's AUC over the labelled voxels (m > 0, ink: t > 0.5) at k 0 (the voxel) and
+   k 2 (the prediction's maximum over a cube of +-8 fine voxels: the harness's k 2 is +-2 voxels at 9.362 um along the normal, here
+   a cube, so a little kinder) ---- */
+static f2crop *VC;
+static int VN;
+static float *VX[3];
+static int f2val_make(const char *tsv, int n)
+{
+    f2row *R;
+    const int nr = f2rows(tsv, &R);
+    if (nr <= 0) return fprintf(stderr, "mega ft2: --val %s: no rows\n", tsv), -1;
+    double ws = 0;
+    for (int i = 0; i < nr; i++) ws += R[i].w;
+    const aug2_cfg keep = FC;
+    FC = aug2_cfg_default();
+    FC.geo_p = FC.int_p = FC.rc_p = FC.il_p = FC.inv_p = FC.blank_p = 0, FC.flips = 0;
+    VC = calloc((size_t)n, sizeof *VC);
+    for (uint64_t idx = 0; VN < n && idx < (uint64_t)n * 8; idx++)
+        if (!f2make(R, nr, ws, 0x7a1000000ull + idx, &VC[VN])) VN++;
+    FC = keep;
+    const int64_t P3 = FP * FP * FP;
+    for (int i = 0; i < 3; i++) VX[i] = nt_host_alloc(sizeof(float) * (size_t)P3);
+    printf("mega ft2: --val %s: %d rows, %d fixed crops\n", tsv, nr, VN);
+    return VN ? 0 : -1;
+}
+static void f2max1(float *v, int64_t P, int axis, int r, float *tmp)   /* the max over +-r along one axis, in place */
+{
+    const int64_t st = axis == 0 ? P * P : axis == 1 ? P : 1;
+    for (int64_t a = 0; a < P; a++)
+        for (int64_t b = 0; b < P; b++) {
+            const int64_t base = axis == 0 ? a * P + b : axis == 1 ? a * P * P + b : (a * P + b) * P;
+            for (int64_t i = 0; i < P; i++) tmp[i] = v[base + i * st];
+            for (int64_t i = 0; i < P; i++) {
+                float m = tmp[i];
+                for (int64_t j = i - r < 0 ? 0 : i - r; j <= i + r && j < P; j++) m = fmaxf(m, tmp[j]);
+                v[base + i * st] = m;
+            }
+        }
+}
+static double f2auc(const int64_t *hp, const int64_t *hn, int nb)   /* the AUC from score histograms (ties half) */
+{
+    double np = 0, nn = 0, a = 0, below = 0;
+    for (int i = 0; i < nb; i++) np += (double)hp[i], nn += (double)hn[i];
+    for (int i = 0; i < nb; i++) a += (double)hp[i] * (below + 0.5 * (double)hn[i]), below += (double)hn[i];
+    return np > 0 && nn > 0 ? a / (np * nn) : NAN;
+}
+static void f2val(int step)
+{
+    enum { NB = 4096 };
+    const int64_t P = FP, P3 = P * P * P;
+    int64_t *h = calloc(4 * NB, sizeof *h);   /* (k 0 ink, k 0 not, k 2 ink, k 2 not) */
+    float *tmp = malloc(sizeof(float) * (size_t)P);
+    aug2_cfg c = aug2_cfg_default();
+    c.geo_p = c.int_p = c.rc_p = c.il_p = c.inv_p = c.blank_p = 0, c.flips = 0;
+    for (int v = 0; v < VN; v++) {
+        const f2crop *k = &VC[v];
+        nt_step_begin();
+        aug2_in in = {.ct = nt_input_ref(NT_U8, 3, k->d, k->ct), .tg = nt_input_ref(NT_U8, 3, k->d, k->tg), .cf = k->cf ? nt_input_ref(NT_U8, 3, k->d, k->cf) : nullptr,
+                      .valid = k->va ? nt_input_ref(NT_U8, 3, k->d, k->va) : nullptr, .irt = k->irt, .norm = {k->norm[0], k->norm[1], k->norm[2], k->norm[3]}};
+        nt x, t, m;
+        aug2_apply(&c, k->seed, nullptr, P, &in, &x, &t, &m);
+        nt_mega2_out o;
+        nt hh = unet2_forward(x, &o);
+        nt_out(nt_sigmoid(nt_slice(hh, (int64_t[]){0, U2_INK, 0, 0, 0}, (int64_t[]){1, U2_INK + 1, P, P, P})), VX[0]), nt_out(t, VX[1]), nt_out(m, VX[2]);
+        nt_step_end();
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass)
+                for (int ax = 0; ax < 3; ax++) f2max1(VX[0], P, ax, 8, tmp);
+            for (int64_t i = 0; i < P3; i++) {
+                if (VX[2][i] <= 0) continue;
+                int b = (int)(VX[0][i] * NB);
+                b = b < 0 ? 0 : b >= NB ? NB - 1 : b;
+                h[(2 * pass + (VX[1][i] > 0.5f ? 0 : 1)) * NB + b]++;
+            }
+        }
+    }
+    int64_t npos = 0, nall = 0;
+    for (int i = 0; i < NB; i++) npos += h[i], nall += h[i] + h[NB + i];
+    printf("val at step %d (%d crops, %lld labelled voxels, ink %.3f): AUC k 0 %.4f k 2 %.4f\n", step, VN, (long long)nall, nall ? (double)npos / (double)nall : 0.0,
+           f2auc(h, h + NB, NB), f2auc(h + 2 * NB, h + 3 * NB, NB));
+    fflush(stdout);
+    free(h), free(tmp);
+}
 int cmd_ft2(int argc, char **argv)
 {
-    if (argc < 4) return fprintf(stderr, "usage: mega ft2 INIT|- OUTDIR --items TSV [--p P] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--workers W] [--seed S] [--geo G] [--aug I,R,L,V,B] [--save N] [--gpu-sample 0|1]\n"), 2;
+    if (argc < 4) return fprintf(stderr, "usage: mega ft2 INIT|- OUTDIR --items TSV [--p P] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--workers W] [--seed S] [--geo G] [--aug I,R,L,V,B] [--save N] [--gpu-sample 0|1] [--val TSV] [--val-every N (1000)] [--val-n N (8)]\n"), 2;
     const char *init = argv[2], *out = argv[3];
-    int steps = 20000, warm = 500, nw = 4, save = 2000;
+    int steps = 20000, warm = 500, nw = 4, save = 2000, vevery = 1000, vn = 8;
+    const char *vtsv = nullptr;
     double lr0 = 1e-4, lr1 = 1e-6;
     FC = aug2_cfg_default();
     FC.geo_p = .5f, FC.int_p = .5f, FC.rc_p = .3f, FC.il_p = .3f, FC.blank_p = .1f;
@@ -307,6 +393,9 @@ int cmd_ft2(int argc, char **argv)
         else if (!strcmp(a, "--geo")) FC.geo_p = (float)atof(v);
         else if (!strcmp(a, "--save")) save = atoi(v);
         else if (!strcmp(a, "--gpu-sample")) FGPU = atoi(v);
+        else if (!strcmp(a, "--val")) vtsv = v;
+        else if (!strcmp(a, "--val-every")) vevery = atoi(v);
+        else if (!strcmp(a, "--val-n")) vn = atoi(v);
         else if (!strcmp(a, "--aug")) {
             FC.int_p = FC.rc_p = FC.il_p = FC.inv_p = FC.blank_p = 0;
             sscanf(v, "%f,%f,%f,%f,%f", &FC.int_p, &FC.rc_p, &FC.il_p, &FC.inv_p, &FC.blank_p);
@@ -344,6 +433,7 @@ int cmd_ft2(int argc, char **argv)
     printf("mega ft2: P %lld, %d rows (%s), init %s, %.2fM parameters, lr %.3g -> %.3g (warm-up %d), %d steps from %lld, geo %.2f aug %.2f,%.2f,%.2f,%.2f,%.2f\n",
            (long long)P, nr, FTSV, init, (double)unet2_count() / 1e6, lr0, lr1, warm, steps, (long long)opt.t, FC.geo_p, FC.int_p, FC.rc_p, FC.il_p, FC.inv_p, FC.blank_p);
     fflush(stdout);
+    if (vtsv && f2val_make(vtsv, vn)) return 1;
     pthread_t *th = malloc(sizeof *th * (size_t)nw);
     for (int i = 0; i < nw; i++) pthread_create(&th[i], nullptr, f2worker, nullptr);
     float *lv = nt_host_alloc(sizeof(float));
@@ -368,6 +458,7 @@ int cmd_ft2(int argc, char **argv)
             fflush(stdout);
             sl = slab = 0, ns = 0, tw = 0, t0 = f2now();
         }
+        if (VN && ((it + 1) % vevery == 0 || it + 1 == steps)) f2val(it + 1);
         if (((it + 1) % save == 0 || it + 1 == steps) && !dry) {   /* (no checkpoint from gpurun's dry pass: the real run would resume from it and train nothing) */
             char pth[1400];
             snprintf(pth, sizeof pth, "%s/f-%08d.nwc", out, it + 1);
