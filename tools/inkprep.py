@@ -13,7 +13,13 @@ An item (zstd; inkpaint.c's format, 10 u8 planes of S^3): the CT; the shell M (|
 surface along the umbilicus-ward normal, O --ink-off, default 10); phase cos / sin 127 (none yet: WSM v2's phase comes later); d
 (128 + 4 d, 255 farther than 24 voxels); the unit normal ((n + 1) 127.5); ink known / probability inside the shell: the human label where supervised, else
 ink_3d_dino_guided v3-78k's published map (labels:dg-pseudo). Out: OUT/ip-SEG-K.zst + .json (the box, the centre, the sources), and on
-stdout one line an item: PATH, then its sources (scroll:PHercParis4,labels:vc-ink-human,labels:dg-pseudo,reserved-checked)."""
+stdout one line an item: PATH, then its sources (scroll:PHercParis4,labels:vc-ink-human,labels:dg-pseudo,reserved-checked).
+
+--insert: the teacher test's items instead (inkpaint INSERT, then the dino_guided teacher on the result). Per segment N / 2 no-ink
+hosts whose ink map is a footprint: the human ink label of another segment around one of its ink-supervised points, laid on the
+host's surface by label-pixel offsets from the centre (known everywhere in the shell: ink where the footprint is, no ink elsewhere),
+and N / 2 real ink boxes (their own labels). Each item also gets ITEM-host256.u8.zst, the 256^3 CT box around it (the teacher's
+window; reserved-checked), and ITEM-sup.u8.zst, the shell voxels with a human label (the reference AUC's mask)."""
 import argparse, glob, json, os, subprocess, sys, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np, tifffile, zarr
@@ -23,6 +29,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("labels"); ap.add_argument("out")
 ap.add_argument("--n", type=int, default=40); ap.add_argument("--side", type=int, default=96); ap.add_argument("--shell", type=float, default=8)
 ap.add_argument("--seed", type=int, default=0); ap.add_argument("--reserved", default="/data/mega/mega-src/build/reserved")
+ap.add_argument("--insert", action="store_true")
 ap.add_argument("--ink-off", type=float, default=10)
 ap.add_argument("--umb", default="/data/mega/syn/umbP4.json")
 ap.add_argument("--table", default="/data/mega/mega-src/data/reserved.tsv"); ap.add_argument("--segs", default="")
@@ -71,8 +78,9 @@ def read_box(base, c, z0, y0, x0, n, blosc):
     return out
 
 
-def reserved_ok(box):
-    line = f"PHercParis4 {SCAN} {box[0]} {box[1]} {box[2]} {box[0] + A.side} {box[1] + A.side} {box[2] + A.side}\n"
+def reserved_ok(box, side=None):
+    side = side or A.side
+    line = f"PHercParis4 {SCAN} {box[0]} {box[1]} {box[2]} {box[0] + side} {box[1] + side} {box[2] + side}\n"
     r = subprocess.run([A.reserved, "-t", A.table, "-r", "-l", LOG, "-"], input=line, text=True, capture_output=True)
     return r.returncode == 0
 
@@ -86,6 +94,15 @@ def bilin(G, r, c):   # G (h, w[, k]) at fractional rows r, cols c
 
 rng = np.random.default_rng(A.seed)
 segs = sorted(glob.glob(A.labels + "/*/"))
+DONORS = []   # (--insert: (segment, label level-0 row, col) of ink-supervised points of every segment, a footprint's centre)
+if A.insert:
+    for seg in segs:
+        lb = glob.glob(seg + "ink-labels/*/*/")
+        if not lb or not glob.glob(seg + "mesh/*-on-20260411134726-2.4um.tifxyz"): continue
+        s2 = np.asarray(zarr.open(lb[0] + "supervision.zarr", mode="r")["2"][:, :]); i2 = np.asarray(zarr.open(lb[0] + "inklabels.zarr", mode="r")["2"][:, :])
+        r_, c_ = np.nonzero((s2 > 127) & (i2 > 127))
+        for t in rng.choice(len(r_), size=min(50, len(r_)), replace=False): DONORS.append((os.path.basename(seg[:-1]), lb[0], int(r_[t]) * 4, int(c_[t]) * 4))
+    if not DONORS: sys.exit("inkprep: no footprint donors")
 if A.segs: segs = [s for s in segs if os.path.basename(s[:-1]) in A.segs.split(",")]
 for seg in segs:
     name = os.path.basename(seg[:-1]); m = glob.glob(seg + "mesh/*-on-20260411134726-2.4um.tifxyz")
@@ -112,6 +129,8 @@ for seg in segs:
     for k, (j, want) in enumerate(pick):
         ctr = P[rr[j], cc[j]]; box = [int(round(ctr[i])) - h for i in range(3)]
         if not reserved_ok(box): print(f"# {name} {k}: box {box} refused by reserved", file=sys.stderr); continue
+        box256 = [b - (256 - A.side) // 2 for b in box]
+        if A.insert and not reserved_ok(box256, 256): print(f"# {name} {k}: box {box256} refused by reserved", file=sys.stderr); continue
         # the coarse cells within the box (+ RFAR), densified x20 to label level 0
         lo, hi = np.array(box) - RFAR - 2, np.array(box) + A.side + RFAR + 2
         inb = ok & np.all((P >= lo) & (P < hi), -1)
@@ -122,17 +141,29 @@ for seg in segs:
         c0, c1 = min(b for _, b in cells) * 20, (max(b for _, b in cells) + 1) * 20
         li = np.asarray(ink0[r0:r1, c0:c1]); ls = np.asarray(sup0[r0:r1, c0:c1])
         sub = np.arange(40) / 40   # (half a label pixel: no holes where the surface is oblique)
-        pts, nrm, lab_i, lab_s = [], [], [], []
+        pts, nrm, lab_i, lab_s, lab_r, lab_c = [], [], [], [], [], []
         for a, b in cells:
             R, Cc = np.meshgrid(a + sub, b + sub, indexing="ij")
             pts.append(bilin(P, R, Cc).reshape(-1, 3)); nrm.append(bilin(Nn, R, Cc).reshape(-1, 3))
             yy, xx = (a * 20 - r0) + np.arange(40) // 2, (b * 20 - c0) + np.arange(40) // 2
             yy, xx = np.minimum(yy, li.shape[0] - 1), np.minimum(xx, li.shape[1] - 1)
             lab_i.append(li[np.ix_(yy, xx)].reshape(-1)); lab_s.append(ls[np.ix_(yy, xx)].reshape(-1))
+            lab_r.append(np.repeat(yy + r0, 40)); lab_c.append(np.tile(xx + c0, 40))
         pts, nrm = np.concatenate(pts), np.concatenate(nrm); nrm /= np.maximum(np.linalg.norm(nrm, axis=-1, keepdims=True), 1e-9)
         toward = umb_yx(pts[:, 0]) - pts[:, 1:]   # (the recto: the normal's y x part toward the umbilicus)
         nrm *= np.where(np.sum(nrm[:, 1:] * toward, -1) < 0, -1.0, 1.0)[:, None]
-        lab_i, lab_s = np.concatenate(lab_i), np.concatenate(lab_s)
+        lab_i, lab_s, lab_r, lab_c = np.concatenate(lab_i), np.concatenate(lab_s), np.concatenate(lab_r), np.concatenate(lab_c)
+        donor = None
+        if A.insert and not want:   # (the footprint: another segment's labels by offset from the host's centre label pixel)
+            cand = [d for d in DONORS if d[0] != name]
+            donor = cand[int(rng.integers(len(cand)))]
+            dr, dc = lab_r - rr[j] * 20 + donor[2], lab_c - cc[j] * 20 + donor[3]
+            zl = zarr.open(donor[1] + "inklabels.zarr", mode="r")["0"]
+            R0, R1, C0, C1 = max(int(dr.min()), 0), min(int(dr.max()) + 1, zl.shape[0]), max(int(dc.min()), 0), min(int(dc.max()) + 1, zl.shape[1])
+            fp = np.asarray(zl[R0:R1, C0:C1]) if R1 > R0 and C1 > C0 else np.zeros((1, 1), np.uint8)
+            inb = (dr >= R0) & (dr < R1) & (dc >= C0) & (dc < C1)
+            lab_i = np.zeros_like(lab_i); lab_i[inb] = fp[dr[inb] - R0, dc[inb] - C0]
+            lab_s = np.full_like(lab_s, 255)
         # splat along the normal, the nearest offset winning
         V = A.side; dist = np.full(V ** 3, 255, np.uint8); nor = np.full((3, V ** 3), 127, np.uint8); hum = np.zeros(V ** 3, np.uint8); hsup = np.zeros(V ** 3, np.uint8)
         for d in sorted(np.arange(-RFAR, RFAR + 0.25, 0.5), key=lambda v: -abs(v)):
@@ -140,17 +171,36 @@ for seg in segs:
             f = (q[s, 0] * V + q[s, 1]) * V + q[s, 2]
             dist[f] = np.uint8(128 + 4 * d); nor[:, f] = np.rint((nrm[s].T[::-1] + 1) * 127.5).astype(np.uint8)   # (x y z order)
             hum[f] = lab_i[s] > 127; hsup[f] = lab_s[s] > 127
-        M = (dist != 255) & (np.abs(dist.astype(np.int16) - 128 - 4 * A.ink_off) <= 4 * A.shell)
         ct = read_box(CT, 128, *box, V, False).reshape(-1)
+        # the recto surface: where the box's mean CT profile along the normal falls from the papyrus to the gap (the mesh's own
+        # offset from it varies: 0 to ~15 voxels on Paris 4's segments); the shell straddles it, [edge - 8, edge + 6]
+        di = dist.astype(np.int16); codes = np.arange(128 - 4 * int(RFAR), 128 + 4 * int(RFAR) + 1, 2)
+        prof = np.array([ct[di == c].mean() if (di == c).any() else np.nan for c in codes]); dd = (codes - 128) / 4
+        prof = np.convolve(np.nan_to_num(prof, nan=np.nanmean(prof)), np.ones(7) / 7, "same")
+        wmax = (dd >= -12) & (dd <= 12); imax = np.flatnonzero(wmax)[np.argmax(prof[wmax])]
+        imin = imax + int(np.argmin(prof[imax:]))
+        half = (prof[imax] + prof[imin]) / 2; below = np.flatnonzero(prof[imax:imin + 1] < half)
+        edge_ok = bool(prof[imax] - prof[imin] >= 15 and len(below))
+        edge = float(dd[imax + below[0]]) if edge_ok else A.ink_off
+        sd = (di - 128) / 4 - edge
+        M = (dist != 255) & (sd >= -8) & (sd <= 6)
+        dist = np.where(dist != 255, np.clip(np.rint(128 + 4 * sd), 0, 254), 255).astype(np.uint8)   # (re-zeroed at the edge)
         dg = read_box(DG, 256, *box, V, True).reshape(-1)
         known = M.astype(np.uint8); p = np.where(hsup > 0, hum * 255, dg).astype(np.uint8) * M
+        if A.insert:
+            p = np.where(M, hum * 255, 0).astype(np.uint8) if donor else p
+            stem = os.path.join(A.out, f"ip-{name}-{k:03d}")
+            for nm_, arr in (("host256", read_box(CT, 128, *box256, 256, False)), ("sup", (hsup > 0) & M)):
+                b_ = np.ascontiguousarray(arr, np.uint8).tobytes()
+                subprocess.run(["zstd", "-q", "-f", "-9", f"--stream-size={len(b_)}", "-o", f"{stem}-{nm_}.u8.zst"], input=b_, check=True)
         planes = [ct, M.astype(np.uint8), np.full(V ** 3, 127, np.uint8), np.full(V ** 3, 127, np.uint8), dist, nor[0], nor[1], nor[2], known, p]
         hdr = b"INKP1\0\0\0" + np.array([V, STYLE, 10], np.int32).tobytes(); hdr += b"\0" * (64 - len(hdr))
         path = os.path.join(A.out, f"ip-{name}-{k:03d}.zst")
         raw = hdr + b"".join(x.tobytes() for x in planes)   # (the frame records its size: inkpaint.c reads it)
         subprocess.run(["zstd", "-q", "-f", "-9", f"--stream-size={len(raw)}", "-o", path], input=raw, check=True)
         json.dump({"scroll": "PHercParis4", "scan": SCAN, "box_zyx": box, "side": V, "segment": name, "centre_ink": bool(want),
-                   "shell_r": A.shell, "ink_off": A.ink_off, "umbilicus": os.path.basename(A.umb), "style": STYLE, "sources": SRC.split(","), "ink": "human label where supervised, else dg v3-78k map",
-                   "phase": "none (127)", "shell_voxels": int(M.sum()), "human_supervised": int((hsup > 0).sum()), "seed": A.seed},
+                   "shell": "[edge - 8, edge + 6]", "edge": edge, "edge_ok": edge_ok, "profile_contrast": round(float(prof[imax] - prof[imin]), 1), "umbilicus": os.path.basename(A.umb), "style": STYLE, "sources": SRC.split(","), "ink": "human label where supervised, else dg v3-78k map",
+                   "phase": "none (127)", "shell_voxels": int(M.sum()), "ink_in_shell": round(float((p[M] > 127).mean()) if M.any() else 0.0, 4), "human_supervised": int((hsup > 0).sum()), "seed": A.seed,
+                   **({"insert": bool(donor), "footprint": donor and {"segment": donor[0], "row": donor[2], "col": donor[3]}, "box256_zyx": box256} if A.insert else {})},
                   open(path[:-4] + ".json", "w"), indent=1)
         print(f"{path}\t{SRC}", flush=True)
