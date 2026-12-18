@@ -31,6 +31,8 @@ ap.add_argument("--weight", type=float, default=0.5); ap.add_argument("--max-sid
 ap.add_argument("--fp", default="lay")   # footprints: lay (PHerc1667's lay bands' labels) | frag (Frag1-4's inklabels.png)
 ap.add_argument("--avoid", default="")    # a scroll (e.g. PHerc1667) no host and no ink source may come from (coordinator 2026-12-17:
                                           # an honest leave-1667-out test of synthetic ink needs items with nothing of 1667 in them)
+ap.add_argument("--same-scroll", action="store_true")   # (an ink source may come from the host's own scroll: with --avoid PHerc1667
+                                                         # the only sources and most hosts are Paris 4's)
 ap.add_argument("--min-k", type=float, default=0.05)   # (sources whose ink is no brighter than the sheet around it are not used: Paris 4's
                                                      # surface-splatted human labels measure k -0.4..-0.6, the label surface off the ink)
 A = ap.parse_args()
@@ -169,7 +171,7 @@ n = 0; tries = 0
 while n < A.n and tries < A.n * 6:
     tries += 1
     h = hosts[rng.integers(len(hosts))]
-    cand = [s for s in src if s["scroll"] != h["scroll"]]
+    cand = [s for s in src if A.same_scroll or s["scroll"] != h["scroll"]]
     if not cand: continue
     s = cand[rng.integers(len(cand))]
     v, t = rd(h["vol"]), rd(h["tgt"])
