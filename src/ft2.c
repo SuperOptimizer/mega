@@ -387,8 +387,7 @@ int cmd_ft2(int argc, char **argv)
    lattice shifted) against the box at its own size (the lattice as made): aug2_apply's x, t, m equal on N deformed crops; and every
    padded step the same input shape (one program for the run). CPU backend is enough (nt_sample3 runs there too). ---- */
 static void f2t_run(const f2crop *k, const aug2_geo *g, const aug2_in *in, float *x, float *t, float *m)
-{
-    nt_step_begin();
+{   /* (inside a step the caller began: its inputs are made in it) */
     nt X, T, M;
     aug2_apply(&FC, k->seed, g, FP, in, &X, &T, &M);
     nt_out(X, x), nt_out(T, t), nt_out(M, m);
@@ -429,6 +428,7 @@ int cmd_ft2test(int argc, char **argv)
         g0.lat = malloc(sizeof(float) * 3 * (size_t)nn);
         for (int a = 0; a < 3; a++)
             for (int64_t i = 0; i < nn; i++) g0.lat[a * nn + i] = k.g.lat[a * nn + i] - (float)k.off[a];
+        nt_step_begin();
         aug2_in ia = {.ct = nt_input(NT_U8, 3, k.d, k.ct), .tg = nt_input(NT_U8, 3, k.d, k.tg), .cf = k.cf ? nt_input(NT_U8, 3, k.d, k.cf) : nullptr,
                       .irt = k.irt, .norm = {k.norm[0], k.norm[1], k.norm[2], k.norm[3]}};
         f2t_run(&k, &g0, &ia, b[0], b[1], b[2]);
@@ -436,6 +436,7 @@ int cmd_ft2test(int argc, char **argv)
         const int64_t Dd[3] = {FD, FD, FD};
         f2pad(k.ct, &k, FPAD[0]), f2pad(k.tg, &k, FPAD[1]);
         if (k.cf) f2pad(k.cf, &k, FPAD[2]);
+        nt_step_begin();
         aug2_in ib = {.ct = nt_input_ref(NT_U8, 3, Dd, FPAD[0]), .tg = nt_input_ref(NT_U8, 3, Dd, FPAD[1]), .cf = k.cf ? nt_input_ref(NT_U8, 3, Dd, FPAD[2]) : nullptr,
                       .irt = k.irt, .norm = {k.norm[0], k.norm[1], k.norm[2], k.norm[3]}};
         f2t_run(&k, &k.g, &ib, b[3], b[4], b[5]);
