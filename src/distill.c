@@ -106,6 +106,7 @@ static dsamp DQB[2][DQ];   /* (ring per split: 0 train, 1 held) */
 static int dqn[2], dqh[2];
 static atomic_int dstop;
 static atomic_llong dbytes, dblocks;
+static atomic_llong dt_fetch, dt_res, dt_deg, dt_full, dsamples;   /* (the workers' time, us, by stage: block fetch, view a resample + view b box mean, degrade + u8, queue full) */
 
 static uint64_t dxs(uint64_t *s) { *s ^= *s << 13, *s ^= *s >> 7, *s ^= *s << 17; return *s; }
 /* chunk (k) of level url (raw 128^3 u8) into dst; 0 absent (zeros), 1 read, -1 failed */
@@ -356,6 +357,7 @@ static int dviews(const uint8_t *v, double hum, uint64_t *r, uint8_t *a, uint8_t
     if (H > DBH) return -1;
     const double org[3] = {(double)(dxs(r) % (uint64_t)(DBH - H + 1)), (double)(dxs(r) % (uint64_t)(DBH - H + 1)), (double)(dxs(r) % (uint64_t)(DBH - H + 1))};
     const double z0[3] = {0, 0, 0};
+    const double tr0 = now();
     feed_resample(v, DBH, 1.0, z0, org, sp, P, af);   /* (block-voxel units: point k at org + (k + 1/2) sp - 1/2) */
     int64_t nz = 0;
     for (int64_t z = 0; z < T; z++)
@@ -369,9 +371,12 @@ static int dviews(const uint8_t *v, double hum, uint64_t *r, uint8_t *a, uint8_t
                     }
                 bf[(z * T + y) * T + x] = (float)(m / 64), nz += m > 32;
             }
+    const double tr1 = now();
+    dt_res += (long long)((tr1 - tr0) * 1e6);
     if (nz < T * T * T * 6 / 10) return -1;
     for (int64_t i = 0; i < P * P * P; i++) a[i] = (uint8_t)(af[i] < 0 ? 0 : af[i] > 255 ? 255 : lrintf(af[i]));
     feed_degrade(bf, T, r, b, tmp);
+    dt_deg += (long long)((now() - tr1) * 1e6);
     return 0;
 }
 static int dbank_load(void)
@@ -452,7 +457,9 @@ static void *dworker(void *arg)
     int si = -1, uses = 0;
     while (!atomic_load(&dstop)) {
         if (si < 0 || uses >= DR) {
+            const double tf = now();
             if (dblock(held, &r, &si, (int64_t[3]){0}, v)) { fprintf(stderr, "mega distill: worker %d: no block\n", id); sleep(5); continue; }
+            dt_fetch += (long long)((now() - tf) * 1e6);
             uses = 0;
         }
         uint8_t *a = malloc((size_t)(DP * DP * DP)), *b = malloc((size_t)(DT * DT * DT));
@@ -460,8 +467,10 @@ static void *dworker(void *arg)
         for (int t = 0; t < 8 && ok; t++) ok = dviews(v, DS[si].hum, &r, a, b, af, bf, tmp);
         uses++;
         if (ok) { free(a), free(b), uses = DR; continue; }
+        const double tq = now();
         pthread_mutex_lock(&dmu);
         while (dqn[held] == DQ && !atomic_load(&dstop)) pthread_cond_wait(&dcv2, &dmu);
+        dt_full += (long long)((now() - tq) * 1e6), dsamples++;
         DQB[held][(dqh[held] + dqn[held]++) % DQ] = (dsamp){a, b, held};
         pthread_cond_broadcast(&dcv);
         pthread_mutex_unlock(&dmu);
@@ -751,6 +760,12 @@ int cmd_distill(int argc, char **argv)
         if ((it + 1) % 50 == 0) {
             printf("step %d: tok %.4f head %.4f dv %.4f lr %.3g | %.0f ms/step (wait %.0f) | %lld blocks %.1f GB\n", it + 1, sl[0] / fmax(ns, 1), sl[1] / fmax(ns, 1),
                    sl[2] / fmax(ns, 1), opt.lr, (now() - t0) * 20, tw * 20, (long long)dblocks, (double)dbytes / 1e9);
+            {   /* (the loader by stage, per sample made, worker time: worker time / workers is the rate it can feed) */
+                const double ns_ = (double)(dsamples > 0 ? dsamples : 1);
+                printf("  data: %lld samples, per sample (worker ms): fetch %.0f, view a resample + view b %.0f, degrade + u8 %.0f, queue full %.0f\n",
+                       (long long)dsamples, dt_fetch / ns_ / 1e3, dt_res / ns_ / 1e3, dt_deg / ns_ / 1e3, dt_full / ns_ / 1e3);
+                dsamples = 0, dt_fetch = 0, dt_res = 0, dt_deg = 0, dt_full = 0;
+            }
             fflush(stdout);
             sl[0] = sl[1] = sl[2] = 0, ns = 0, t0 = now(), tw = 0;
         }
