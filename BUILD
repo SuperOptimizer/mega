@@ -5,18 +5,20 @@
 # MEGA_SHA / NWC_SHA: the shas the binary reports, from git (the Makefile passes them; by hand: env).
 MCC = env("MCC", env("HOME") + "/.local/mcc/mcc")
 NWC = env("NWC", "third_party/nwc")
+AUG = "third_party/augmentations"
 CUDA = env("CUDA", dir(MCC) + "cuda")
 EXT = env("EXT", dir(MCC) + "linux-x64/ext" if exists(dir(MCC) + "linux-x64/ext/lib/libblosc.a") else env("HOME") + "/.local/mcc/linux-x64/ext")
 CFLAGS = ["-static", "-std=c23", "-Wall", "-Wextra", "-Wconversion", "-Werror", "-O2", "-march=native", "-ffast-math", "-g", "-pthread",
-          "-D_GNU_SOURCE", "-MMD", "-Isrc", "-I" + NWC + "/include", "-isystem", CUDA + "/include", "-isystem", EXT + "/include"]
+          "-D_GNU_SOURCE", "-MMD", "-Isrc", "-I" + NWC + "/include", "-I" + AUG + "/include", "-isystem", CUDA + "/include", "-isystem", EXT + "/include"]
 NWCLIB = NWC + "/build/libnwc.a"
 LIBS = ["-L" + CUDA + "/lib64", "-L" + EXT + "/lib", "-lcudart", "-lblosc", "-lzstd", "-llz4", "-lz", "-lm", "-lpthread"]
 
 c_binary(name = "reserved", cc = MCC, onestep = True, srcs = ["tools/reserved.c"],
          copts = ["-std=c23", "-Wall", "-Wextra", "-Wconversion", "-Werror", "-O2", "-g", "-D_GNU_SOURCE"],
          link = ["$cc", "$copts", "$srcs", "-o", "$out"])
-c_binary(name = "mega", cc = MCC, onestep = True, srcs = ["src/mega.c", "src/resenc.c", "src/pair.c", "src/status.c", "src/feed.c", "src/infer.c", "src/diloco.c", "src/allow.c"],
-         inputs = glob(["src/*.h"]) + [NWCLIB],
+c_binary(name = "mega", cc = MCC, onestep = True, srcs = ["src/mega.c", "src/resenc.c", "src/pair.c", "src/status.c", "src/feed.c", "src/infer.c", "src/diloco.c", "src/allow.c",
+                                         AUG + "/src/crush.c", AUG + "/src/deform.c", AUG + "/src/volume.c"],
+         inputs = glob(["src/*.h", AUG + "/include/aug/*.h"]) + [NWCLIB],
          copts = CFLAGS + ["-DMEGA_SHA=\"" + env("MEGA_SHA", "") + "\"", "-DNWC_SHA=\"" + env("NWC_SHA", "") + "\""],
          linkopts = [NWCLIB] + LIBS)
 UWSRC = ["tools/uw/uw.c", "tools/uw/uwsync.c", "tools/uw/uwgraph.c", "tools/uw/uwwraps.c", "tools/uw/uwdist.c", "tools/uw/uwflat.c", "tools/uw/uwjudge.c", "tools/uw/uwtrace.c", "tools/uw/uwtdown.c"]

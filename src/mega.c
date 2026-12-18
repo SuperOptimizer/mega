@@ -34,6 +34,7 @@
 #include "nt_data.h"
 #include "resenc.h"
 #include "mega.h"
+#include "aug/volume.h"
 
 double now(void)
 {
@@ -575,6 +576,11 @@ static int cmd_bench(int argc, char **argv)
    per-slice gain, --aug-blank P 1-3 boxes set to the mean, --label-smooth L on the BCE term; MEGA_NORM=mad: the base's input
    normalisation replaced by clip to p1 / p99, then (v - median) / max(1.4826 MAD, 1))
    (--until N: stop, with a checkpoint, at global step N; the schedules still span --steps: a long run in slices)
+   (--aug-crush P: with probability P a crop is a crushed-scroll view (SuperOptimizer/augmentations' deform, third_party/augmentations:
+   gaps between sheets collapsed column by column from the CT, in-plane squash, bends, a kink, plus an elastic field with its default
+   probability 0.5; milder than ufsm's: squash x1.1..1.5, void ratio 0.25..0.7), about the crop's centre and its sheet normal (the
+   CT's structure tensor). CT pulled trilinear, target and confidence nearest, all at the same source points; a crop is kept when
+   90 % of it comes from inside the item (up to 4 seeds, else the plain crop); the rest gets no loss)
    ITEMS.tsv (tab-separated, # comments): name, vol9 zarr (u8 CT at ~9.4 um), target zarr (u8), confidence zarr or -, weight, encoding:
      irt   tools/irtarget.py's: 0 = no target (not trained on), 1..255 = ink (v - 1) / 254
      prob  every voxel a probability v / 255
@@ -656,8 +662,15 @@ static int64_t ft_newest(const char *dir, char *path, size_t pn)
 typedef struct {
     ftitem *it;
     int ni, B;
-    double wsum, augi, augrc, augdeg, augv, augl, augb;
+    double wsum, augi, augrc, augdeg, augv, augl, augb, augcr;
     int64_t S;
+    struct crslot *crs;   /* --aug-crush: a ring of crn crushed crops, made ahead by crw worker threads (crop k from crseed and k) */
+    int crn, crw, crstop;
+    int64_t crnext, crtake;
+    uint64_t crseed;
+    pthread_t *crth;
+    pthread_mutex_t crmu;
+    pthread_cond_t crcv;
     uint64_t seed;
     float *x[2], *t[2], *m[2], *tmp, *nz;
     uint8_t *u, *uc;
@@ -665,6 +678,7 @@ typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
 } ftfill;
+struct crslot { uint8_t *b[4]; int64_t k, q[3]; int st, ok, item; };   /* b: CT, target, valid, confidence; st 0 free, 1 making, 2 ready */
 static double ft_u(uint64_t *s) { return (double)(rng(s) % 1000000) / 1e6; }
 static double ft_g(uint64_t *s) { double g = 0; for (int k = 0; k < 4; k++) g += (double)(rng(s) & 0xFFFF) / 65536.0; return (g - 2.0) * 1.7320508; }
 /* a separable gaussian blur of a [S][S][S] array along axis ax (0 z, 1 y, 2 x), sigma sg voxels (radius 3 sg, at most 4), clamped */
@@ -796,23 +810,200 @@ static void ft_blank(float *x, int64_t S, uint64_t *seed)
                 for (int64_t xx = lo[2]; xx < hi[2]; xx++) x[(z * S + y) * S + xx] = (float)mu;
     }
 }
+/* --aug-crush: the dominant sheet normal of a u8 box (its CT's gradient structure tensor over the central S^3, stride 3; the largest
+   eigenvector by power iteration); 0 ok, 1 too little structure */
+static int ft_sheet_normal(const uint8_t *v, const int64_t d[3], const int64_t c0[3], int64_t S, double n[3])
+{
+    double T[3][3] = {{0}};
+    int64_t cnt = 0;
+    for (int64_t z = c0[0] + 1; z < c0[0] + S - 1 && z < d[0] - 1; z += 3)
+        for (int64_t y = c0[1] + 1; y < c0[1] + S - 1 && y < d[1] - 1; y += 3)
+            for (int64_t x = c0[2] + 1; x < c0[2] + S - 1 && x < d[2] - 1; x += 3) {
+                if (z < 1 || y < 1 || x < 1) continue;
+                const int64_t i = (z * d[1] + y) * d[2] + x;
+                const double g[3] = {(double)v[i + d[1] * d[2]] - v[i - d[1] * d[2]], (double)v[i + d[2]] - v[i - d[2]], (double)v[i + 1] - v[i - 1]};
+                for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) T[a][b] += g[a] * g[b];
+                cnt++;
+            }
+    if (cnt < 64 || T[0][0] + T[1][1] + T[2][2] <= 0) return 1;
+    double e[3] = {0.577, 0.577, 0.577};
+    for (int it = 0; it < 60; it++) {
+        double w[3] = {0, 0, 0};
+        for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) w[a] += T[a][b] * e[b];
+        const double l = sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+        if (l <= 0) return 1;
+        for (int a = 0; a < 3; a++) e[a] = w[a] / l;
+    }
+    for (int a = 0; a < 3; a++) n[a] = e[a];
+    return 0;
+}
+/* read [lo, hi) of an item's array (clamped to its shape; a null array: zeros) into a box with origin lo */
+static int ft_read_box(nt_arr *A, const int64_t shape[3], const int64_t lo[3], const int64_t hi[3], uint8_t *out)
+{
+    const int64_t d[3] = {hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]};
+    memset(out, 0, (size_t)(d[0] * d[1] * d[2]));
+    if (!A) return 0;
+    int64_t a[3], b[3];
+    for (int k = 0; k < 3; k++) { a[k] = lo[k] < 0 ? 0 : lo[k]; b[k] = hi[k] > shape[k] ? shape[k] : hi[k]; if (b[k] <= a[k]) return 0; }
+    const int64_t w[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, cr[6] = {a[0], a[1], a[2], w[0], w[1], w[2]};
+    uint8_t *tmp = malloc((size_t)(w[0] * w[1] * w[2]));
+    if (!tmp) return -1;
+    if (nt_arr_read(A, cr, NT_D_U8, tmp)) return free(tmp), -1;
+    for (int64_t z = 0; z < w[0]; z++) for (int64_t y = 0; y < w[1]; y++)
+        memcpy(out + ((z + a[0] - lo[0]) * d[1] + (y + a[1] - lo[1])) * d[2] + (a[2] - lo[2]), tmp + (z * w[1] + y) * w[2], (size_t)w[2]);
+    free(tmp);
+    return 0;
+}
+/* --aug-crush: the crop at q (S^3) of item I through a deform into out[4] (CT, target, valid, confidence). Up to 4 seeds (from seed) are tried; a
+   seed is kept when >= 90 % of a coarse grid of its pulls (every 8 voxels) lands inside the item, checked before any target is
+   read. 1 when none qualified (or too little CT structure): the caller reads the crop plainly; -1 on a read or alloc failure */
+static int ft_crush(int64_t S, ftitem *I, const int64_t q[3], uint64_t *seed, uint8_t *const out[4], int64_t dk)
+{
+    const int64_t P = S + 32;
+    const double c[3] = {(double)q[0] + 0.5 * (double)(S - 1), (double)q[1] + 0.5 * (double)(S - 1), (double)q[2] + 0.5 * (double)(S - 1)};
+    int64_t lo[3], hi[3];
+    for (int k = 0; k < 3; k++) lo[k] = q[k] - S / 2, hi[k] = q[k] + S + S / 2;   /* the CT the columns read: the crop +- S / 2 */
+    const int64_t d1[3] = {hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]}, c0[3] = {S / 2, S / 2, S / 2};
+    uint8_t *b1 = malloc((size_t)(d1[0] * d1[1] * d1[2]));
+    if (!b1 || ft_read_box(I->ct, I->shape, lo, hi, b1)) return free(b1), -1;
+    double n[3];
+    if (ft_sheet_normal(b1, d1, c0, S, n)) return free(b1), 1;
+    const aug_vol V1 = {b1, {d1[0], d1[1], d1[2]}, {(double)lo[0], (double)lo[1], (double)lo[2]}, 0};
+    aug_ct ctx = aug_ct_for(&V1, c, (int)P);
+    deform_cfg cfg = deform_cfg_default();   /* (milder than ufsm's: mega's items hold ~64 voxels around a crop) */
+    cfg.crush_p = 1, cfg.crush.klo = 1.1f, cfg.crush.khi = 1.5f, cfg.crush.jlo = 0.25f, cfg.crush.jhi = 0.7f;
+    deform D;
+    int ok = 0;
+    for (int tr = 0; tr < 4 && !ok; tr++) {
+        if (deform_make(&D, &cfg, rng(seed), c, n, (int)P, aug_ct_fn, &ctx)) return free(b1), -1;
+        int64_t in = 0, all = 0;
+        if (deform_on(&D))
+            for (int64_t z = 4; z < S; z += 8) for (int64_t y = 4; y < S; y += 8) for (int64_t x = 4; x < S; x += 8) {
+                const double u[3] = {(double)(q[0] + z), (double)(q[1] + y), (double)(q[2] + x)};
+                double sp[3];
+                deform_pull(&D, u, sp, nullptr);
+                int inside = 1;
+                for (int k = 0; k < 3; k++) inside &= sp[k] >= 0 && sp[k] <= (double)(I->shape[k] - 1);
+                in += inside, all++;
+            }
+        ok = all && (double)in >= 0.9 * (double)all;
+        if (!ok) deform_free(&D);
+    }
+    free(b1);
+    if (!ok) return 1;
+    const double uo[3] = {(double)q[0], (double)q[1], (double)q[2]};
+    const int64_t od[3] = {S, S, S};
+    aug_deform_src_box(&D, uo, od, lo, hi);
+    for (int k = 0; k < 3; k++) {   /* (within the item: what lies outside is invalid anyway) */
+        if (lo[k] < 0) lo[k] = 0;
+        if (hi[k] > I->shape[k] - 1) hi[k] = I->shape[k] - 1;
+        hi[k]++;
+    }
+    const int64_t d2[3] = {hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]}, n2 = d2[0] * d2[1] * d2[2];
+    uint8_t *bc = malloc((size_t)n2), *bt = malloc((size_t)n2), *bf = malloc((size_t)n2), *bv = malloc((size_t)n2);
+    int e = !bc || !bt || !bf || !bv;
+    if (!e) e = ft_read_box(I->ct, I->shape, lo, hi, bc) || ft_read_box(I->tg, I->shape, lo, hi, bt) || ft_read_box(I->cf, I->shape, lo, hi, bf);
+    if (!e) {
+        memset(bv, 255, (size_t)n2);   /* valid: the box lies inside the item, its outside (fill 0) does not */
+        const double o2[3] = {(double)lo[0], (double)lo[1], (double)lo[2]};
+        const aug_vol Vc = {bc, {d2[0], d2[1], d2[2]}, {o2[0], o2[1], o2[2]}, 0}, Vt = {bt, {d2[0], d2[1], d2[2]}, {o2[0], o2[1], o2[2]}, 0},
+                      Vf = {bf, {d2[0], d2[1], d2[2]}, {o2[0], o2[1], o2[2]}, 0}, Vv = {bv, {d2[0], d2[1], d2[2]}, {o2[0], o2[1], o2[2]}, 0};
+        aug_layer L[4] = {{&Vc, AUG_LINEAR, out[0]}, {&Vt, AUG_NEAREST, out[1]}, {&Vv, AUG_NEAREST, out[2]}, {&Vf, AUG_NEAREST, out[3]}};
+        e = aug_deform_box(&D, uo, od, L, I->cf ? 4 : 3, 2, 2) != 0;   /* (lat 2: exact pulls every 2 voxels, ufsm's crush_window's choice) */
+    }
+    free(bc), free(bt), free(bf), free(bv);
+    deform_free(&D);
+    const char *dd = getenv("MEGA_CRUSH_DUMP");
+    if (!e && dd) {   /* (the check: DIR/crushK-{ct,tg,valid,plain}.u8.zst, S^3 raw u8, zstd) */
+        const int64_t k = dk;
+        uint8_t *pl = malloc((size_t)(S * S * S));
+        const int64_t cr[6] = {q[0], q[1], q[2], S, S, S};
+        const uint8_t *bufs[4] = {out[0], out[1], out[2], pl};
+        const char *nm[4] = {"ct", "tg", "valid", "plain"};
+        if (pl && !nt_arr_read(I->ct, cr, NT_D_U8, pl))
+            for (int j = 0; j < 4; j++) {
+                char fn[1024];
+                snprintf(fn, sizeof fn, "%s/crush%lld-%s.u8.zst", dd, (long long)k, nm[j]);
+                const size_t cap = ZSTD_compressBound((size_t)(S * S * S));
+                void *z = malloc(cap);
+                FILE *f = fopen(fn, "wb");
+                if (z && f) { const size_t w = ZSTD_compress(z, cap, bufs[j], (size_t)(S * S * S), 3); if (!ZSTD_isError(w)) fwrite(z, 1, w, f); }
+                if (f) fclose(f);
+                free(z);
+            }
+        free(pl);
+        fprintf(stderr, "mega ft: --aug-crush dump %lld: %s, normal from the CT\n", (long long)k, I->name);
+    }
+    return e ? -1 : 0;
+}
+/* a crop's item (by weight) and origin q: a random target block of it, jittered +-32, clamped */
+static int ft_pick(const ftfill *F, uint64_t *seed, int64_t q[3])
+{
+    const int64_t S = F->S;
+    double r = (double)(rng(seed) % 1000000) / 1e6 * F->wsum;
+    int k = 0;
+    while (k < F->ni - 1 && r >= F->it[k].w) r -= F->it[k].w, k++;
+    const ftitem *I = &F->it[k];
+    const int32_t *bk = I->blk + 3 * (int64_t)(rng(seed) % (uint64_t)I->nb);
+    for (int a = 0; a < 3; a++) {
+        int64_t o = bk[a] + 16 - S / 2 + (int64_t)(rng(seed) % 65) - 32;
+        q[a] = o < 0 ? 0 : o > I->shape[a] - S ? I->shape[a] - S : o;
+    }
+    return k;
+}
+/* --aug-crush's workers: crop k (taken in order) from seed crseed ^ k: up to 8 picks until one crushes; ok 1 crushed, 0 none, -1 error */
+static void *ft_crworker(void *arg)
+{
+    ftfill *F = arg;
+    for (;;) {
+        pthread_mutex_lock(&F->crmu);
+        struct crslot *sl = &F->crs[F->crnext % F->crn];
+        while (!F->crstop && sl->st != 0) pthread_cond_wait(&F->crcv, &F->crmu), sl = &F->crs[F->crnext % F->crn];
+        if (F->crstop) { pthread_mutex_unlock(&F->crmu); break; }
+        const int64_t k = F->crnext++;
+        sl->st = 1, sl->k = k;
+        pthread_mutex_unlock(&F->crmu);
+        uint64_t sd = F->crseed ^ (uint64_t)(k + 1) * 0x9E3779B97F4A7C15ull;
+        (void)rng(&sd);
+        int ok = 0;
+        for (int tr = 0; tr < 8 && !ok; tr++) {
+            int64_t q[3];
+            const int it = ft_pick(F, &sd, q);
+            uint64_t cs = rng(&sd);
+            const int e = ft_crush(F->S, &F->it[it], q, &cs, sl->b, k);
+            if (e < 0) { ok = -1; break; }
+            if (e == 0) ok = 1, sl->item = it, memcpy(sl->q, q, sizeof q);
+        }
+        pthread_mutex_lock(&F->crmu);
+        sl->ok = ok, sl->st = 2;
+        pthread_cond_broadcast(&F->crcv);
+        pthread_mutex_unlock(&F->crmu);
+    }
+    return nullptr;
+}
 static int ft_fill(ftfill *F, float *x, float *t, float *m)
 {
     const int64_t S = F->S, n = S * S * S;
     uint64_t *seed = &F->seed;
     for (int b = 0; b < F->B; b++) {
-        double r = (double)(rng(seed) % 1000000) / 1e6 * F->wsum;
-        int k = 0;
-        while (k < F->ni - 1 && r >= F->it[k].w) r -= F->it[k].w, k++;
-        ftitem *I = &F->it[k];
-        const int32_t *bk = I->blk + 3 * (int64_t)(rng(seed) % (uint64_t)I->nb);
-        int64_t q[3];
-        for (int a = 0; a < 3; a++) {
-            int64_t o = bk[a] + 16 - S / 2 + (int64_t)(rng(seed) % 65) - 32;
-            q[a] = o < 0 ? 0 : o > I->shape[a] - S ? I->shape[a] - S : o;
+        /* --aug-crush: the next crushed crop of the workers' ring, in order (its coin drawn only when on: runs without it keep their
+           crops); a ring entry with no crush falls back to this crop, plain */
+        struct crslot *cs = nullptr;
+        if (F->augcr > 0 && ft_u(seed) < F->augcr) {
+            pthread_mutex_lock(&F->crmu);
+            cs = &F->crs[F->crtake % F->crn];
+            while (cs->st != 2 || cs->k != F->crtake) pthread_cond_wait(&F->crcv, &F->crmu);
+            pthread_mutex_unlock(&F->crmu);
+            if (cs->ok < 0) return fprintf(stderr, "mega ft: --aug-crush: read or alloc failure\n"), -1;
         }
+        const int crushed = cs && cs->ok > 0;
+        int64_t q[3];
+        const int k = ft_pick(F, seed, q);
+        ftitem *I = &F->it[crushed ? cs->item : k];
+        if (crushed) memcpy(q, cs->q, sizeof q);
         const int64_t cr[6] = {q[0], q[1], q[2], S, S, S};
-        if (nt_arr_read(I->ct, cr, NT_D_U8, F->u)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), -1;
+        if (crushed) memcpy(F->u, cs->b[0], (size_t)n);
+        else if (nt_arr_read(I->ct, cr, NT_D_U8, F->u)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), -1;
         net_norm(F->u, n, x + b * n);
         if (F->augi > 0 && (double)(rng(seed) % 1000000) / 1e6 < F->augi) {   /* intensity: contrast, brightness, curvature, noise */
             const double ca = 0.75 + 0.5 * (double)(rng(seed) % 1000000) / 1e6, cb = 0.2 * ((double)(rng(seed) % 1000000) / 1e6 - 0.5);
@@ -838,13 +1029,25 @@ static int ft_fill(ftfill *F, float *x, float *t, float *m)
             for (int64_t i = 0; i < n; i++) xb[i] = (float)(2 * mu - xb[i]);
         }
         if (F->augb > 0 && ft_u(seed) < F->augb) ft_blank(x + b * n, S, seed);
-        if (nt_arr_read(I->tg, cr, NT_D_U8, F->u)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), -1;
-        if (I->cf && nt_arr_read(I->cf, cr, NT_D_U8, F->uc)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), -1;
+        if (crushed) {
+            memcpy(F->u, cs->b[1], (size_t)n);
+            if (I->cf) memcpy(F->uc, cs->b[3], (size_t)n);
+        } else {
+            if (nt_arr_read(I->tg, cr, NT_D_U8, F->u)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), -1;
+            if (I->cf && nt_arr_read(I->cf, cr, NT_D_U8, F->uc)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), -1;
+        }
         float *tb = t + b * n, *mb = m + b * n;
         const uint8_t *u = F->u, *uc = F->uc;
         for (int64_t i = 0; i < n; i++) {
             if (I->irt) tb[i] = u[i] ? (float)(u[i] - 1) / 254.0f : 0.0f, mb[i] = u[i] && (!I->cf || uc[i]) ? 1.0f : 0.0f;
             else tb[i] = (float)u[i] / 255.0f, mb[i] = !I->cf || uc[i] ? 1.0f : 0.0f;
+            if (crushed && !cs->b[2][i]) mb[i] = 0.0f;   /* (pulled from outside the item) */
+        }
+        if (cs) {   /* (the ring entry back to the workers) */
+            pthread_mutex_lock(&F->crmu);
+            cs->st = 0, F->crtake++;
+            pthread_cond_broadcast(&F->crcv);
+            pthread_mutex_unlock(&F->crmu);
         }
         const unsigned code = (unsigned)(rng(seed) % 32);
         if (code) ft_aug(x + b * n, S, code, F->tmp), ft_aug(tb, S, code, F->tmp), ft_aug(mb, S, code, F->tmp);
@@ -1027,7 +1230,7 @@ static int cmd_ft(int argc, char **argv)
     const char *ckpt = argv[2], *out = argv[4];
     int64_t S = 192, steps = 20000, warm = 500, until = -1;
     int B = 1;
-    double lr0 = 1e-4, lr1 = 1e-6, ckmin = 30, augi = 0, augrc = 0, augdeg = 0, bbm = 0.1, dlm = 0.3, upw = 1, upg = 0.5, augv = 0, augl = 0, augb = 0, lsm = 0;
+    double lr0 = 1e-4, lr1 = 1e-6, ckmin = 30, augi = 0, augrc = 0, augdeg = 0, bbm = 0.1, dlm = 0.3, upw = 1, upg = 0.5, augv = 0, augl = 0, augb = 0, lsm = 0, augcr = 0;
     const char *upf = nullptr;
     int upk = 2;
     uint64_t seed = 0x9E3779B97F4A7C15ull;
@@ -1049,6 +1252,7 @@ static int cmd_ft(int argc, char **argv)
         else if (!strcmp(a, "--aug-inv")) augv = atof(v);
         else if (!strcmp(a, "--aug-illum")) augl = atof(v);
         else if (!strcmp(a, "--aug-blank")) augb = atof(v);
+        else if (!strcmp(a, "--aug-crush")) augcr = atof(v);
         else if (!strcmp(a, "--label-smooth")) lsm = atof(v);
         else if (!strcmp(a, "--upres")) upf = v;
         else if (!strcmp(a, "--up-every")) upk = atoi(v);
@@ -1114,9 +1318,22 @@ static int cmd_ft(int argc, char **argv)
                 mega_wsm() ? (bbm != 1 ? ", backbone lr x the --lr-backbone factor" : "") : "");
     }
     const int64_t n = S * S * S, nb = (int64_t)B * n;
-    ftfill F = {.it = it, .ni = ni, .B = B, .wsum = wsum, .augi = augi, .augrc = augrc, .augdeg = augdeg, .augv = augv, .augl = augl, .augb = augb, .S = S, .tmp = malloc(sizeof(float) * (size_t)n),
+    ftfill F = {.it = it, .ni = ni, .B = B, .wsum = wsum, .augi = augi, .augrc = augrc, .augdeg = augdeg, .augv = augv, .augl = augl, .augb = augb, .augcr = augcr, .S = S, .tmp = malloc(sizeof(float) * (size_t)n),
                 .nz = malloc(sizeof(float) * (size_t)n), .u = malloc((size_t)n),
                 .uc = malloc((size_t)n)};
+    if (augcr > 0) {   /* (MEGA_CRUSH_WORKERS, default 8: each crop takes ~1-4 s on one core, mostly the crush columns) */
+        const char *cw = getenv("MEGA_CRUSH_WORKERS");
+        F.crw = cw && atoi(cw) > 0 ? atoi(cw) : 8, F.crn = 2 * F.crw, F.crseed = seed ^ 0xC2B2AE3D27D4EB4Full;
+        F.crs = calloc((size_t)F.crn, sizeof *F.crs), F.crth = calloc((size_t)F.crw, sizeof *F.crth);
+        if (!F.crs || !F.crth) return fprintf(stderr, "mega ft: --aug-crush: out of memory\n"), 1;
+        for (int i = 0; i < F.crn; i++)
+            for (int j = 0; j < 4; j++)
+                if (!(F.crs[i].b[j] = malloc((size_t)n))) return fprintf(stderr, "mega ft: --aug-crush: out of memory\n"), 1;
+        pthread_mutex_init(&F.crmu, nullptr), pthread_cond_init(&F.crcv, nullptr);
+        for (int i = 0; i < F.crw; i++) pthread_create(&F.crth[i], nullptr, ft_crworker, &F);
+        fprintf(stderr, "mega ft: --aug-crush %g (augmentations' deform: crush p 1 (squash 1.1..1.5, void 0.25..0.7), elastic p 0.5; lat 2;"
+                " kept at >= 90 %% inside the item; %d workers)\n", augcr, F.crw);
+    }
     for (int s2 = 0; s2 < 2; s2++)
         F.x[s2] = malloc(sizeof(float) * (size_t)nb), F.t[s2] = malloc(sizeof(float) * (size_t)nb), F.m[s2] = malloc(sizeof(float) * (size_t)nb);
     pthread_mutex_init(&F.mu, nullptr), pthread_cond_init(&F.cv, nullptr);
@@ -1170,6 +1387,8 @@ static int cmd_ft(int argc, char **argv)
     seed ^= (uint64_t)st * 0x9E3779B97F4A7C15ull;
     F.seed = seed;
     pthread_t prod;
+    if (getenv("MEGA_CRUSH_DUMP") && augcr > 0)   /* (MEGA_CRUSH_DUMP=DIR: one batch's crushed crops written there, then exit: a CPU check) */
+        _exit(ft_fill(&F, F.x[0], F.t[0], F.m[0]) ? 1 : 0);   /* (_exit: the workers are still running) */
     pthread_create(&prod, nullptr, ft_producer, &F);
     char last[1024] = "";
     for (int64_t k = 0; st < steps && (until < 0 || st < until) && !FT_TERM; st++, k++) {
@@ -1291,6 +1510,13 @@ static int cmd_ft(int argc, char **argv)
     pthread_cond_broadcast(&F.cv);
     pthread_mutex_unlock(&F.mu);
     pthread_join(prod, nullptr);
+    if (F.crw) {
+        pthread_mutex_lock(&F.crmu);
+        F.crstop = 1;
+        pthread_cond_broadcast(&F.crcv);
+        pthread_mutex_unlock(&F.crmu);
+        for (int i = 0; i < F.crw; i++) pthread_join(F.crth[i], nullptr);
+    }
     if (loaded) {
         char pth[1024];
         snprintf(pth, sizeof pth, "%s/ft-%08lld.nwc", out, (long long)st);

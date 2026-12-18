@@ -7,10 +7,11 @@ CUDA ?= $(dir $(MCC))cuda
 EXT  ?= $(firstword $(wildcard $(dir $(MCC))linux-x64/ext/lib/libblosc.a $(HOME)/.local/mcc/linux-x64/ext/lib/libblosc.a))
 EXT  := $(patsubst %/lib/libblosc.a,%,$(EXT))
 CFLAGS = -static -std=c23 -Wall -Wextra -Wconversion -Werror -O2 -march=native -ffast-math -g -pthread -D_GNU_SOURCE -MMD \
-         -Isrc -I$(NWC)/include -isystem $(CUDA)/include -isystem $(EXT)/include
+         -Isrc -I$(NWC)/include -I$(AUG)/include -isystem $(CUDA)/include -isystem $(EXT)/include
 LIBS = -L$(CUDA)/lib64 -L$(EXT)/lib -lcudart -lblosc -lzstd -llz4 -lz -lm -lpthread
 NWCLIB = $(NWC)/build/libnwc.a
-SRC = src/resenc.c src/pair.c src/status.c src/feed.c src/infer.c src/diloco.c src/allow.c
+AUG = third_party/augmentations
+SRC = src/resenc.c src/pair.c src/status.c src/feed.c src/infer.c src/diloco.c src/allow.c $(AUG)/src/crush.c $(AUG)/src/deform.c $(AUG)/src/volume.c
 
 all: $(B)/reserved $(B)/mega $(B)/uw
 
@@ -29,7 +30,7 @@ $(B)/reserved: tools/reserved.c
 	@mkdir -p $(B)
 	$(MCC) -std=c23 -Wall -Wextra -Wconversion -Werror -O2 -g -D_GNU_SOURCE $< -o $@
 
-$(B)/mega: src/mega.c $(SRC) src/*.h $(NWCLIB) Makefile
+$(B)/mega: src/mega.c $(SRC) src/*.h $(AUG)/include/aug/*.h $(NWCLIB) Makefile
 	@mkdir -p $(B)
 	$(MCC) $(CFLAGS) -DMEGA_SHA='"$(shell git rev-parse --short=12 HEAD 2>/dev/null)$(shell git diff --quiet HEAD 2>/dev/null || echo +)"' \
 	  -DNWC_SHA='"$(shell git -C $(NWC) rev-parse --short=12 HEAD 2>/dev/null)"' -o $@ src/mega.c $(SRC) $(NWCLIB) $(LIBS)
