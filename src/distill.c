@@ -388,6 +388,16 @@ static nt dch(nt x, int64_t lo, int64_t hi)   /* channels lo..hi of [N][C][...] 
     return nt_slice(x, st, sp);
 }
 static nt dup4(nt x) { return nt_upsample_linear(x, (int64_t[]){4 * nt_dim(x, 2), 4 * nt_dim(x, 3), 4 * nt_dim(x, 4)}, 0); }
+/* fine z-planes [a, b) of dup4(x), from a coarse slab with one plane of margin each side: exact (align_corners 0, an integer
+   factor), and no full-size upsampled tensor */
+static nt dup4z(nt x, int64_t a, int64_t b)
+{
+    const int64_t nc = nt_dim(x, 2), ca = a / 4 - 1 > 0 ? a / 4 - 1 : 0, cb = (b + 3) / 4 + 1 < nc ? (b + 3) / 4 + 1 : nc;
+    int64_t s0[5] = {0, 0, ca, 0, 0}, s1[5] = {nt_dim(x, 0), nt_dim(x, 1), cb, nt_dim(x, 3), nt_dim(x, 4)};
+    nt u = dup4(nt_slice(x, s0, s1));
+    int64_t f0[5] = {0, 0, a - 4 * ca, 0, 0}, f1[5] = {nt_dim(u, 0), nt_dim(u, 1), b - 4 * ca, nt_dim(u, 3), nt_dim(u, 4)};
+    return nt_slice(u, f0, f1);
+}
 /* aug2_in's norm: unet2_norm's foreground z-score as x = (clamp(u, 0, 255) - mu) / sd */
 static void dnorm(const uint8_t *u, int64_t n, double p[4])
 {
@@ -440,16 +450,16 @@ static nt dgraph(float *xa, float *xb, float *xt, float *fg, int viewc, nt proj,
        a slice of h is the slab's own head, so no full-size head, target or gradient exists) */
     nt c0 = nt_reshape(nt_slice(cs, (int64_t[]){0, 0}, (int64_t[]){1, 1}), 5, (int64_t[]){1, 1, 1, 1, 1});
     nt s0 = nt_reshape(nt_slice(cs, (int64_t[]){0, 1}, (int64_t[]){1, 2}), 5, (int64_t[]){1, 1, 1, 1, 1});
-    nt pbA = dup4(nt_sigmoid(bd)), QA = dup4(Q), angA = nt_muls(dup4(phic), 2 * M_PI);
+    nt sbd = nt_sigmoid(bd);
     const int64_t SL = getenv("MEGA2_SLAB") && atoll(getenv("MEGA2_SLAB")) > 0 ? atoll(getenv("MEGA2_SLAB")) : P;
     *Lhead = nullptr;
     for (int64_t a = 0; a < P; a += SL) {
         const int64_t b = a + SL < P ? a + SL : P;
         nt hs = nt_slice(h, (int64_t[]){0, 0, a, 0, 0}, (int64_t[]){1, nt_dim(h, 1), b, P, P});
-        nt pb = nt_slice(pbA, (int64_t[]){0, 0, a, 0, 0}, (int64_t[]){1, 1, b, P, P}), xs = dch(hs, U2_SHEET, U2_SHEET + 1);
+        nt pb = dup4z(sbd, a, b), xs = dch(hs, U2_SHEET, U2_SHEET + 1);
         nt bce = nt_mean_all(nt_sub(nt_add(nt_relu(xs), nt_log(nt_adds(nt_exp(nt_neg(nt_abs(xs))), 1))), nt_mul(xs, pb)));
-        nt lq = nt_mean_all(nt_square(nt_sub(dch(hs, U2_Q, U2_Q + 5), nt_slice(QA, (int64_t[]){0, 0, a, 0, 0}, (int64_t[]){1, 5, b, P, P}))));
-        nt ang = nt_slice(angA, (int64_t[]){0, 0, a, 0, 0}, (int64_t[]){1, 1, b, P, P}), ca = nt_cos(ang), sa = nt_sin(ang);
+        nt lq = nt_mean_all(nt_square(nt_sub(dch(hs, U2_Q, U2_Q + 5), dup4z(Q, a, b))));
+        nt ang = nt_muls(dup4z(phic, a, b), 2 * M_PI), ca = nt_cos(ang), sa = nt_sin(ang);
         nt tc = nt_add(nt_mul(ca, c0), nt_mul(sa, s0)), ts = nt_sub(nt_mul(sa, c0), nt_mul(ca, s0));
         nt lph = nt_mean_all(nt_mul(pb, nt_add(nt_square(nt_sub(dch(hs, U2_PHC, U2_PHC + 1), tc)), nt_square(nt_sub(dch(hs, U2_PHS, U2_PHS + 1), ts)))));
         nt l = nt_muls(nt_add(nt_add(bce, lq), lph), (double)(b - a) / (double)P);
