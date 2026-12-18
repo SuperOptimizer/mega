@@ -72,6 +72,9 @@ int cmd_unet2(int argc, char **argv)
 #include <libgen.h>
 #include "resenc.h"
 #include "aug2.h"
+#include "nt_data.h"
+#include "volcomp.h"
+#include <sys/stat.h>
 
 typedef struct {
     char name[96], scroll[48], scan[32], url[512], url5[512];
@@ -87,6 +90,12 @@ static int NDS;
 static int64_t DP = 256, DT = 64, DBH = 512;
 static int DR = 16;
 static char DRES[1200], DLOG[1200], DCACHE[1200];
+/* --blocks DIR: the blocks read from a local bank (DIR/index.tsv "k name held", DIR/bK.zarr: DBH^3 u8, volcomp q1) instead of fetched
+   from the sources' buckets - the fetch was 2.5-6.3 s of worker time a sample (curl per 128^3 chunk; P256, 4-8 workers, desk 12-18)
+   and the step waited on it. --make-blocks N fills DIR (resumable): N blocks by dblock's own rules (papyrus, reserved, zex, z max),
+   one in 16 from the held split */
+static char DBANK[1200];
+static int *DBSI, *DBHELD, NBK;
 static int DDV;   /* (--dv: DinoVol the second teacher) */
 static void *dcand_w(void *arg);
 static void dthin(dsrc *s, const char *cp);
@@ -293,6 +302,24 @@ static void *dcand_w(void *arg)
    reserved-checked, then fetched */
 static int dblock(int held, uint64_t *r, int *si, int64_t o[3], uint8_t *v)
 {
+    if (NBK > 0) {
+        for (int t = 0; t < 1000; t++) {
+            const int k = (int)(dxs(r) % (uint64_t)NBK);
+            if (DBHELD[k] != held) continue;
+            char p[1300];
+            snprintf(p, sizeof p, "%s/b%05d.zarr", DBANK, k);
+            nt_arr *a = nt_arr_open(p);
+            if (!a) continue;
+            nt_arr_cache(a, 0);
+            const int bad = nt_arr_read(a, (int64_t[]){0, 0, 0, DBH, DBH, DBH}, NT_D_U8, v);
+            nt_arr_close(a);
+            if (bad) continue;
+            *si = DBSI[k], o[0] = o[1] = o[2] = 0;
+            dblocks++, dbytes += DBH * DBH * DBH;
+            return 0;
+        }
+        return -1;
+    }
     for (int t = 0; t < 200; t++) {
         const int i = (int)(dxs(r) % (uint64_t)NDS);
         const dsrc *s = &DS[i];
@@ -343,6 +370,75 @@ static int dviews(const uint8_t *v, double hum, uint64_t *r, uint8_t *a, uint8_t
     for (int64_t i = 0; i < P * P * P; i++) a[i] = (uint8_t)(af[i] < 0 ? 0 : af[i] > 255 ? 255 : lrintf(af[i]));
     feed_degrade(bf, T, r, b, tmp);
     return 0;
+}
+static int dbank_load(void)
+{
+    char p[1300], line[512], nm[128];
+    snprintf(p, sizeof p, "%s/index.tsv", DBANK);
+    FILE *f = fopen(p, "r");
+    if (!f) return fprintf(stderr, "mega distill: --blocks %s: no index.tsv\n", DBANK), -1;
+    int k, h, n = 0;
+    while (fgets(line, sizeof line, f))
+        if (sscanf(line, "%d\t%127s\t%d", &k, nm, &h) == 3 && k >= n) n = k + 1;
+    DBSI = malloc(sizeof *DBSI * (size_t)(n + 1)), DBHELD = malloc(sizeof *DBHELD * (size_t)(n + 1));
+    for (int i = 0; i < n; i++) DBSI[i] = -1, DBHELD[i] = -1;
+    rewind(f);
+    int ok = 0;
+    while (fgets(line, sizeof line, f))
+        if (sscanf(line, "%d\t%127s\t%d", &k, nm, &h) == 3)
+            for (int i = 0; i < NDS; i++)
+                if (!strcmp(DS[i].name, nm)) { DBSI[k] = i, DBHELD[k] = h, ok++; break; }
+    fclose(f);
+    NBK = n;
+    int nh = 0;
+    for (int i = 0; i < n; i++) nh += DBHELD[i] == 1;
+    printf("mega distill: block bank %s: %d blocks (%d held) of %lld^3, of %d sources\n", DBANK, ok, nh, (long long)DBH, NDS);
+    return ok > 0 && nh > 0 ? 0 : -1;
+}
+static atomic_int dmk_next;
+static int DMK_N;
+static uint64_t DMK_SEED;
+static pthread_mutex_t dmk_mu = PTHREAD_MUTEX_INITIALIZER;
+static void *dbank_make_w(void *arg)
+{
+    (void)arg;
+    uint8_t *v = malloc((size_t)(DBH * DBH * DBH)), *c = malloc(128 * 128 * 128), *e = malloc(VOLCOMP_ENCODE_BOUND);
+    const int64_t nc = DBH / 128;
+    for (int k; (k = atomic_fetch_add(&dmk_next, 1)) < DMK_N;) {
+        char p[1300], q[1400];
+        snprintf(p, sizeof p, "%s/b%05d.zarr", DBANK, k);
+        snprintf(q, sizeof q, "%s/.zarray", p);
+        if (!access(q, R_OK)) continue;   /* (done before: resumed) */
+        uint64_t r = DMK_SEED * 0x9e3779b97f4a7c15ull + (uint64_t)k * 0xbf58476d1ce4e5b9ull + 1;
+        int si = -1;
+        const int held = k % 16 == 0;
+        if (dblock(held, &r, &si, (int64_t[3]){0}, v)) { fprintf(stderr, "mega distill: block %d: none\n", k); continue; }
+        mkdir(p, 0755);
+        int bad = 0;
+        for (int64_t a = 0; a < nc && !bad; a++)
+            for (int64_t b = 0; b < nc && !bad; b++)
+                for (int64_t d = 0; d < nc && !bad; d++) {
+                    for (int64_t z = 0; z < 128; z++)
+                        for (int64_t y = 0; y < 128; y++) memcpy(c + (z * 128 + y) * 128, v + ((a * 128 + z) * DBH + b * 128 + y) * DBH + d * 128, 128);
+                    size_t n = 0;
+                    snprintf(q, sizeof q, "%s/%lld.%lld.%lld", p, (long long)a, (long long)b, (long long)d);
+                    FILE *f;
+                    bad = volcomp_encode(c, 1.0f, e, VOLCOMP_ENCODE_BOUND, &n) != VOLCOMP_OK || !(f = fopen(q, "wb"));
+                    if (!bad) bad = fwrite(e, 1, n, f) != n, fclose(f);
+                }
+        snprintf(q, sizeof q, "%s/.zarray", p);
+        FILE *f = bad ? nullptr : fopen(q, "w");
+        if (!f) { fprintf(stderr, "mega distill: block %d: cannot write %s\n", k, p); continue; }
+        fprintf(f, "{\"zarr_format\": 2, \"shape\": [%lld, %lld, %lld], \"chunks\": [128, 128, 128], \"dtype\": \"|u1\", \"compressor\": {\"id\": \"volcomp\", \"q\": 1}, "
+                   "\"fill_value\": 0, \"order\": \"C\", \"filters\": null, \"dimension_separator\": \".\"}\n", (long long)DBH, (long long)DBH, (long long)DBH);
+        fclose(f);
+        pthread_mutex_lock(&dmk_mu);
+        snprintf(q, sizeof q, "%s/index.tsv", DBANK);
+        if ((f = fopen(q, "a"))) fprintf(f, "%d\t%s\t%d\n", k, DS[si].name, held), fclose(f);
+        pthread_mutex_unlock(&dmk_mu);
+    }
+    free(v), free(c), free(e);
+    return nullptr;
 }
 static void *dworker(void *arg)
 {
@@ -546,6 +642,8 @@ int cmd_distill(int argc, char **argv)
         else if (!strcmp(a, "--seed")) seed = strtoull(v, nullptr, 10);
         else if (!strcmp(a, "--cache")) snprintf(DCACHE, sizeof DCACHE, "%s", v);
         else if (!strcmp(a, "--prep")) prep = atoi(v);
+        else if (!strcmp(a, "--blocks")) snprintf(DBANK, sizeof DBANK, "%s", v);
+        else if (!strcmp(a, "--make-blocks")) DMK_N = atoi(v);
         else if (!strcmp(a, "--dv")) dvf = v, DDV = 1;
         else if (!strcmp(a, "--wdv")) wdv = atof(v);
         else if (!strcmp(a, "--aug")) {
@@ -569,6 +667,19 @@ int cmd_distill(int argc, char **argv)
     if (feed_deg_init("data/degmodel-v1.json", seed)) return 1;
     if (dsources(srcs) <= 0) return fprintf(stderr, "mega distill: no sources\n"), 1;
     if (prep) return 0;   /* (--prep 1: the sources' candidates into the cache, no GPU) */
+    if (DMK_N > 0) {   /* (--make-blocks N --blocks DIR: the bank, no GPU) */
+        if (!*DBANK) return fprintf(stderr, "mega distill: --make-blocks needs --blocks DIR\n"), 2;
+        snprintf(d, sizeof d, "mkdir -p '%s'", DBANK);
+        if (system(d)) return 1;
+        DMK_SEED = seed;
+        pthread_t th[64];
+        const int n = nw < 64 ? nw : 64;
+        for (int i = 0; i < n; i++) pthread_create(&th[i], nullptr, dbank_make_w, nullptr);
+        for (int i = 0; i < n; i++) pthread_join(th[i], nullptr);
+        printf("mega distill: block bank %s: %d asked, %lld fetched, %.1f GB raw\n", DBANK, DMK_N, (long long)dblocks, (double)dbytes / 1e9);
+        return 0;
+    }
+    if (*DBANK && dbank_load()) return 1;
     setenv("MEGA_BASE", "wsm2", 1);
     mega_set_base(wsm);
     const int64_t P = DP, T = DT, P3 = P * P * P, T3 = T * T * T;

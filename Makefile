@@ -7,7 +7,7 @@ CUDA ?= $(dir $(MCC))cuda
 EXT  ?= $(firstword $(wildcard $(dir $(MCC))linux-x64/ext/lib/libblosc.a $(HOME)/.local/mcc/linux-x64/ext/lib/libblosc.a))
 EXT  := $(patsubst %/lib/libblosc.a,%,$(EXT))
 CFLAGS = -static -std=c23 -Wall -Wextra -Wconversion -Werror -O2 -march=native -ffast-math -g -pthread -D_GNU_SOURCE -MMD \
-         -Isrc -I$(NWC)/include -I$(AUG)/include -isystem $(CUDA)/include -isystem $(EXT)/include
+         -Isrc -I$(NWC)/include -I$(NWC)/third_party/volcomp -I$(AUG)/include -isystem $(CUDA)/include -isystem $(EXT)/include
 LIBS = -L$(CUDA)/lib64 -L$(EXT)/lib -lcudart -lblosc -lzstd -llz4 -lz -lm -lpthread
 NWCLIB = $(NWC)/build/libnwc.a
 AUG = third_party/augmentations

@@ -9,7 +9,7 @@ AUG = "third_party/augmentations"
 CUDA = env("CUDA", dir(MCC) + "cuda")
 EXT = env("EXT", dir(MCC) + "linux-x64/ext" if exists(dir(MCC) + "linux-x64/ext/lib/libblosc.a") else env("HOME") + "/.local/mcc/linux-x64/ext")
 CFLAGS = ["-static", "-std=c23", "-Wall", "-Wextra", "-Wconversion", "-Werror", "-O2", "-march=native", "-ffast-math", "-g", "-pthread",
-          "-D_GNU_SOURCE", "-MMD", "-Isrc", "-I" + NWC + "/include", "-I" + AUG + "/include", "-isystem", CUDA + "/include", "-isystem", EXT + "/include"]
+          "-D_GNU_SOURCE", "-MMD", "-Isrc", "-I" + NWC + "/include", "-I" + NWC + "/third_party/volcomp", "-I" + AUG + "/include", "-isystem", CUDA + "/include", "-isystem", EXT + "/include"]
 NWCLIB = NWC + "/build/libnwc.a"
 LIBS = ["-L" + CUDA + "/lib64", "-L" + EXT + "/lib", "-lcudart", "-lblosc", "-lzstd", "-llz4", "-lz", "-lm", "-lpthread"]
 
