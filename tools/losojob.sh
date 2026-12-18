@@ -24,7 +24,10 @@ N=$TAG-$FOLD O=/root/ft-$N; mkdir -p $O
 awk -F'\t' -v OFS='\t' -v M=$MD '!/^#/{for(i=2;i<=4;i++) if($i!="-" && $i!="") $i=M "/" $i} {print}' items.rel.tsv | grep -v "scroll:$X\b" > $O/items.tsv
 echo "$N: $(grep -vc '^#' items.rel.tsv) items, $(grep -vc '^#' $O/items.tsv) after dropping scroll:$X; base $BS"
 t1=$(date +%s)
-MEGA_BASE_SRC=$BS build/mega ft $C $O/items.tsv $O --side 192 --steps 1500 --warmup 150 --lr 3e-5 --min-lr 1e-6 --aug-int 0.8 --aug-deg 0.5 \
+# FTENV: the ft precision env (Q3, the default from 2026-12-17: "NWC_MASTER_BF16=1 NWC_ADAMW8=1 NWC_CONV_FP8=1
+# NWC_PREC_SET=@R/data/prec-ft-88888.set", @R = this checkout); empty: the old bf16 ft
+FE=$(echo "${FTENV:-}" | sed "s#@R#$(pwd)#g"); echo "$N: ft env: ${FE:-none}"
+MEGA_BASE_SRC=$BS env $FE build/mega ft $C $O/items.tsv $O --side 192 --steps 1500 --warmup 150 --lr 3e-5 --min-lr 1e-6 --aug-int 0.8 --aug-deg 0.5 \
   --ckpt-min 30 --seed 8 > r/$N-ft.log 2>&1
 echo "$N: ft rc $? $(($(date +%s) - t1)) s; $(grep "^mega ft wall" r/$N-ft.log | tail -1 | cut -c1-120)"
 C2=$O/ft-00001500.nwc; [ -f $C2 ] || { echo "$N: no checkpoint"; tail -5 r/$N-ft.log; tar czf r.tgz r; exit 1; }
