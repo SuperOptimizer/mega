@@ -30,12 +30,26 @@ static nt u2par(void *ctx, const char *name, int rank, const int64_t *sh, int in
     NPAR += nt_numel(p);
     return p;
 }
+/* mega2's training precision (12-18): q3 (fp8 convs, bf16 stores and master, 8-bit AdamW) with fp4 storage only (mx4 activations
+   stored, fp8 compute: NWC_MXF4=0, weight grads fp8); MEGA2_PREC=off: none of it; any of the variables set wins */
+void unet2_prec_defaults(void)
+{
+    const char *e = getenv("MEGA2_PREC");
+    if (e && !strcmp(e, "off")) return;
+    static const char *kv[][2] = {{"NWC_STORE_BF16", "100"}, {"NWC_MASTER_BF16", "1"}, {"NWC_ADAMW8", "1"}, {"NWC_CONV_FP8", "1"},
+                                  {"NWC_ACT", "mx4"}, {"NWC_MXF4", "0"}, {"NWC_WG_FMT", "fp8"}};
+    for (size_t i = 0; i < sizeof kv / sizeof *kv; i++) setenv(kv[i][0], kv[i][1], 0);
+    printf("mega2 precision: q3 + fp4 store-only (MEGA2_PREC=off: none)\n");
+}
 const nt_mega2_cfg *unet2_cfg(void)
 {
     static nt_mega2_cfg c;
     static int init;
     if (!init) {
         init = 1;
+        /* mega2's net (user 12-18: "just do the 32 width regardless"): full resolution at width 32, the learned per-channel scale
+           (a385's job 908: better in every precision); MEGA2_WIDTHS / MEGA2_CSCALE set override */
+        setenv("MEGA2_WIDTHS", "32,32,64,96,128,384", 0), setenv("MEGA2_CSCALE", "1", 0);
         nt_mega2_defaults(&c);
         const char *e = getenv("MEGA2_BLOCKS");
         if (e) c.blocks = atoi(e);

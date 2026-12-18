@@ -11,6 +11,7 @@
 enum { U2_INK, U2_SHEET, U2_Q, U2_PHC = 7, U2_PHS, U2_NOUT };
 /* the configuration: nt_mega2_defaults with U2_NOUT outputs, then MEGA2_BLOCKS (attention blocks) */
 const nt_mega2_cfg *unet2_cfg(void);
+void unet2_prec_defaults(void);   /* distill / ft2: q3 + fp4 store-only unless MEGA2_PREC=off (env set before nwc reads it) */
 /* x [N][1][P^3] (unet2_norm's), P a multiple of 32; o: heads [N][U2_NOUT][P^3], tok [N][T][384], f0, lv[] */
 nt unet2_forward(nt x, nt_mega2_out *o);
 int unet2_params(nt *p, const char **names);   /* the parameters made so far (null: the count) */

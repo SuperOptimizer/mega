@@ -520,6 +520,7 @@ static int dload(const char *f)
 }
 int cmd_distill(int argc, char **argv)
 {
+    unet2_prec_defaults();
     if (argc < 4) return fprintf(stderr, "usage: mega distill WSM.pt.zst OUTDIR [--p P] [--steps N] [--lr LR] [--workers W] [--block BH] [--reuse R] [--sources TSV] [--log LOG] [--wh WH] [--eval E] [--aug I,R,L,V,B] [--dv DV.pt.zst] [--wdv W]\n"), 2;
     const char *wsm = argv[2], *out = argv[3], *srcs = "data/sslsources.tsv", *dvf = nullptr;
     int steps = 20000, nw = 4, ev = 500, prep = 0;

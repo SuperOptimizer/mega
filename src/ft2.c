@@ -371,6 +371,7 @@ static void f2val(int step)
 }
 int cmd_ft2(int argc, char **argv)
 {
+    unet2_prec_defaults();
     if (argc < 4) return fprintf(stderr, "usage: mega ft2 INIT|- OUTDIR --items TSV [--p P] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--workers W] [--seed S] [--geo G] [--aug I,R,L,V,B] [--save N] [--gpu-sample 0|1] [--val TSV] [--val-every N (1000)] [--val-n N (8)]\n"), 2;
     const char *init = argv[2], *out = argv[3];
     int steps = 20000, warm = 500, nw = 4, save = 2000, vevery = 1000, vn = 8;
