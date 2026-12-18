@@ -28,7 +28,9 @@ MEGA_BASE_SRC=$BS build/mega ft $C $O/items.tsv $O --side 192 --steps 1500 --war
   --ckpt-min 30 --seed 8 > r/$N-ft.log 2>&1
 echo "$N: ft rc $? $(($(date +%s) - t1)) s; $(grep "^mega ft wall" r/$N-ft.log | tail -1 | cut -c1-120)"
 C2=$O/ft-00001500.nwc; [ -f $C2 ] || { echo "$N: no checkpoint"; tail -5 r/$N-ft.log; tar czf r.tgz r; exit 1; }
-inf() { mkdir -p $1/pred-$N; build/mega infer $C2 $1/vol9.zarr $1/pred-$N > r/$N-inf-$(basename $1).log 2>&1 || { echo "$N: infer $1 failed"; tail -3 r/$N-inf-$(basename $1).log; }; }
+echo "$N: checkpoint md5 $(md5sum < $C2 | cut -c1-16), items used $(grep -vc '^#' $O/items.tsv), $(grep -m1 'item(s) or pair(s) excluded' r/$N-ft.log | cut -c1-80)"
+inf() { mkdir -p $1/pred-$N; build/mega infer $C2 $1/vol9.zarr $1/pred-$N > r/$N-inf-$(basename $1).log 2>&1 || { echo "$N: infer $1 failed"; tail -3 r/$N-inf-$(basename $1).log; }
+  echo "$N: pred $(basename $1) md5 $(md5sum < $1/pred-$N/ink.u8.zst | cut -c1-16)" >> r/$N-hashes.txt; }
 B=$MD/loso/bins
 case $FOLD in
   F1667|H1667) set --; for b in $MD/ink9/pherc1667-w029-b*; do [ -f $B/surf/$(basename $b).bin ] || continue; inf $b; set -- "$@" $B/surf/$(basename $b).bin $b/pred-$N; done
@@ -41,5 +43,6 @@ set --; for f in $(ls $B/box | grep "^$S-"); do b=$MD/seg9/${f%.bin}; inf $b; se
 echo "$N dense $(/root/boxauc $N "$@")"
 b=$MD/ink9/pherc0814-46527; inf $b
 echo "$N ink9-0814 $(/root/inkauc 2 $B/surf/pherc0814-46527.bin $b/pred-$N | grep -oE "AUC [0-9.]+")"
+echo "$N: pred hashes $(cut -d' ' -f5 r/$N-hashes.txt | sort | uniq -c | awk '$1 > 1' | wc -l) duplicated of $(grep -c '' r/$N-hashes.txt); 0814 $(grep pherc0814 r/$N-hashes.txt | cut -d' ' -f5)"
 echo "$N: wall $(( $(date +%s) - t0 )) s"
 tar czf r.tgz r; echo "LOSOJOB DONE"
