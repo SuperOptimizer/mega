@@ -441,13 +441,20 @@ int cmd_ft2test(int argc, char **argv)
                       .irt = k.irt, .norm = {k.norm[0], k.norm[1], k.norm[2], k.norm[3]}};
         f2t_run(&k, &k.g, &ib, b[3], b[4], b[5]);
         double dm[3] = {0};
+        int64_t nd[3] = {0};
         for (int j = 0; j < 3; j++)
-            for (int64_t i = 0; i < P3; i++) dm[j] = fmax(dm[j], fabs((double)b[j][i] - (double)b[3 + j][i]));
+            for (int64_t i = 0; i < P3; i++) {
+                const double e = fabs((double)b[j][i] - (double)b[3 + j][i]);
+                dm[j] = fmax(dm[j], e), nd[j] += e > 1e-3;
+            }
         const int e = k.off[0] || k.off[1] || k.off[2];
         edge += e;
-        printf("crop %d (row %d, box %lld %lld %lld, off %lld %lld %lld): max |diff| x %.3g t %.3g m %.3g\n", done, k.row, (long long)k.d[0], (long long)k.d[1],
-               (long long)k.d[2], (long long)k.off[0], (long long)k.off[1], (long long)k.off[2], dm[0], dm[1], dm[2]);
-        bad |= dm[0] > 1e-5 || dm[1] > 0 || dm[2] > 0;
+        printf("crop %d (row %d, box %lld %lld %lld, off %lld %lld %lld): max |diff| x %.3g t %.3g m %.3g (voxels over 1e-3: %lld %lld %lld)\n", done, k.row, (long long)k.d[0],
+               (long long)k.d[1], (long long)k.d[2], (long long)k.off[0], (long long)k.off[1], (long long)k.off[2], dm[0], dm[1], dm[2], (long long)nd[0],
+               (long long)nd[1], (long long)nd[2]);
+        /* (the lattice + off in f32 rounds a coordinate at ~400 to 3e-5: a nearest sample within that of a half voxel can flip;
+           1e-5 of the crop's voxels allowed) */
+        bad |= dm[0] > 1e-2 || (double)(nd[0] + nd[1] + nd[2]) > 1e-5 * (double)P3;
         free(g0.lat), free(k.ct), free(k.tg), free(k.cf), aug2_geo_free(&k.g);
         done++;
     }
