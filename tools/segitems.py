@@ -18,7 +18,7 @@ CASE, OUT = sys.argv[1], sys.argv[2]
 a = sys.argv
 E = int(a[a.index("--box") + 1]) if "--box" in a else 320
 KMAX = int(a[a.index("--max-boxes") + 1]) if "--max-boxes" in a else 6
-# --from OLD --offset auto|S: rebuild the targets of OLD's boxes (their vol9.zarr reused, no fetch) with the splat centred S voxels
+# --from OLD --offset auto|inner|S (inner: the inner-face rule even where a contrast peak qualifies): rebuild the targets of OLD's boxes (their vol9.zarr reused, no fetch) with the splat centred S voxels
 # along the normal (-1.5..+1.5 about S). auto: S = the peak of the case's CT ink contrast k(o) = (mean on ink - mean on no ink) / sd on
 # no ink over o in -3..+6 (the labels' surface sits off the ink on 0139 / Paris 4: mega 2026-12-17), 0 if that peak is under 0.05
 FROM = a[a.index("--from") + 1] if "--from" in a else None
@@ -180,8 +180,8 @@ if FROM:
     # from the middle toward the umbilicus, where the CT falls under half way to its minimum within 6 voxels, one voxel in
     cand = {o: kk[o] for o in os_ if np.isfinite(kk[o]) and (sgn == 0 and -3 <= o <= 6 or sgn != 0 and (o - c0) * sgn >= -1)}
     rule = "given"
-    if OFFS != "auto": S = float(OFFS)
-    elif cand and max(cand.values()) >= 0.05: S, rule = max(cand, key=cand.get), "contrast peak"
+    if OFFS not in ("auto", "inner"): S = float(OFFS)
+    elif OFFS == "auto" and cand and max(cand.values()) >= 0.05: S, rule = max(cand, key=cand.get), "contrast peak"
     elif sgn:
         side_ = [o for o in os_ if (o - c0) * sgn >= 0]; gm = min(ct[o] for o in side_); half = (ct[c0] + gm) / 2
         face = next((o for o in sorted(side_, key=lambda o: abs(o - c0)) if ct[o] < half), c0 + 3 * sgn); S, rule = face - sgn, "inner face"
