@@ -32,7 +32,9 @@ MEGA_BASE_SRC=$BS env $FE build/mega ft $C $O/items.tsv $O --side 192 --steps 15
 echo "$N: ft rc $? $(($(date +%s) - t1)) s; $(grep "^mega ft wall" r/$N-ft.log | tail -1 | cut -c1-120)"
 C2=$O/ft-00001500.nwc; [ -f $C2 ] || { echo "$N: no checkpoint"; tail -5 r/$N-ft.log; tar czf r.tgz r; exit 1; }
 echo "$N: checkpoint md5 $(md5sum < $C2 | cut -c1-16), $(grep -vc '^#' $O/items.tsv) item lines, $(grep -m1 'items used' r/$N-ft.log | cut -c10-80)"
-inf() { mkdir -p $1/pred-$N; build/mega infer $C2 $1/vol9.zarr $1/pred-$N > r/$N-inf-$(basename $1).log 2>&1 || { echo "$N: infer $1 failed"; tail -3 r/$N-inf-$(basename $1).log; }
+inf() { mkdir -p $1/pred-$N   # (a failed infer retried once while the checkpoint is here; rc 137 = killed, usually out of memory)
+  for t in 1 2; do build/mega infer $C2 $1/vol9.zarr $1/pred-$N > r/$N-inf-$(basename $1).log 2>&1; rc=$?; [ $rc -eq 0 ] && [ -s $1/pred-$N/ink.u8.zst ] && break
+    echo "$N: infer $1 failed (try $t, rc $rc; $(grep MemAvailable /proc/meminfo | tr -s ' '))"; tail -2 r/$N-inf-$(basename $1).log | cut -c1-200; done
   echo "$N: pred $(basename $1) md5 $(md5sum < $1/pred-$N/ink.u8.zst | cut -c1-16)" >> r/$N-hashes.txt; }
 B=$MD/loso/bins
 case $FOLD in
