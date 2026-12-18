@@ -436,14 +436,20 @@ int cmd_ft2(int argc, char **argv)
     char d[1300];
     snprintf(d, sizeof d, "mkdir -p '%s'", out);
     if (system(d)) return 1;
-    const int64_t P = FP, n = P * P * P;
-    /* the parameters (a first build on a blank crop), then INIT's weights before the optimiser's state exists */
-    f2crop z = {.ct = calloc((size_t)n, 1), .tg = calloc((size_t)n, 1), .va = malloc((size_t)n), .norm = {0, 255, 0, 1}, .d = {P, P, P}};
-    memset(z.va, 255, (size_t)n);
-    nt_step_begin();
-    (void)f2graph(&FC, &z);
-    nt_step_end();
-    free(z.ct), free(z.tg), free(z.va);
+    const int64_t P = FP;
+    {   /* the parameters (a first build on a blank crop), then INIT's weights before the optimiser's state exists. Scoring only (--steps 0):
+           the build at P 64 - the parameters do not depend on P, and a P384 training step's plan (16.5 GB, w32 rms01) aborted the
+           val-only run before it scored (job 1003) */
+        const int64_t Pb = steps == 0 && P > 64 ? 64 : P, n = Pb * Pb * Pb;
+        f2crop z = {.ct = calloc((size_t)n, 1), .tg = calloc((size_t)n, 1), .va = malloc((size_t)n), .norm = {0, 255, 0, 1}, .d = {Pb, Pb, Pb}};
+        memset(z.va, 255, (size_t)n);
+        FP = Pb;
+        nt_step_begin();
+        (void)f2graph(&FC, &z);
+        nt_step_end();
+        FP = P;
+        free(z.ct), free(z.tg), free(z.va);
+    }
     if (strcmp(init, "-") && nt_load(init)) return fprintf(stderr, "mega ft2: %s: cannot load\n", init), 1;
     const int np = unet2_params(nullptr, nullptr);
     nt *p = malloc(sizeof *p * (size_t)np), *g = malloc(sizeof *g * (size_t)np);
