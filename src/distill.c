@@ -49,6 +49,7 @@ int cmd_unet2(int argc, char **argv)
 /* ======== mega distill: S1 (docs/plan.md): the student distilled from WSM v2 on fine (~2.4 um) crops ========
    mega distill WSM.pt.zst OUTDIR [--p P (256)] [--steps N (20000)] [--lr LR (3e-4)] [--workers W (4)] [--block BH (512)]
                 [--reuse R (16)] [--sources TSV (data/sslsources.tsv)] [--seed S] [--log BOXES.log] [--wh WH (1)] [--eval E (500)]
+                [--cache DIR (OUTDIR/cache: each source's level-5 candidates)] [--prep 1 (fill the cache and stop: CPU only)]
    Samples: a fine scan's crop (sslsources fine=1: level 0, or level 1 of a 1.129 um scan) cut from a block of BH^3 (fetched from
    the open-data bucket chunk by chunk, every block checked by build/reserved -r and logged first; R crops a block):
      view a: the crop trilinear on the 4x grid of a 9.362 um grid, P^3 (~2.34 um voxels)
@@ -67,7 +68,7 @@ int cmd_unet2(int argc, char **argv)
 #include "resenc.h"
 
 typedef struct {
-    char name[96], scroll[48], scan[32], url[512];
+    char name[96], scroll[48], scan[32], url[512], url5[512];
     int hl, held;
     double hum;
     int64_t shp[3], zmax, zex0, zex1;
@@ -79,7 +80,9 @@ static dsrc *DS;
 static int NDS;
 static int64_t DP = 256, DT = 64, DBH = 512;
 static int DR = 16;
-static char DRES[1200], DLOG[1200];
+static char DRES[1200], DLOG[1200], DCACHE[1200];
+static void *dcand_w(void *arg);
+static void dthin(dsrc *s, const char *cp);
 static pthread_mutex_t dmu = PTHREAD_MUTEX_INITIALIZER, dlogmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t dcv = PTHREAD_COND_INITIALIZER, dcv2 = PTHREAD_COND_INITIALIZER;
 enum { DQ = 6 };
@@ -189,14 +192,47 @@ static int dsources(const char *path)
         snprintf(s->url, sizeof s->url, "%s/%d", fld[6], s->hl);
         s->zmax = atoll(fld[9]), s->zex0 = atoll(fld[10]), s->zex1 = atoll(fld[11]);
         s->held = !strcmp(s->scroll, "PHerc0814") || !strcmp(s->scroll, "PHerc1667");
-        if (djson_shape(s->url, s->shp)) { fprintf(stderr, "mega distill: %s: no .zarray, skipped\n", s->url); continue; }
+        snprintf(s->url5, sizeof s->url5, "%s/5", fld[6]);
+        NDS++;
+    }
+    fclose(f);
+    pthread_t th[16];
+    const int nt_ = NDS < 16 ? NDS : 16;
+    for (int i = 0; i < nt_; i++) pthread_create(&th[i], nullptr, dcand_w, nullptr);
+    for (int i = 0; i < nt_; i++) pthread_join(th[i], nullptr);
+    int k = 0;
+    for (int i = 0; i < NDS; i++) {
+        dsrc *s = &DS[i];
+        if (s->ncand < 100) { fprintf(stderr, "mega distill: %s: no shape or no papyrus at level 5, skipped\n", s->name); continue; }
+        printf("mega distill: source %s (%s, %.3f um, level %d): %lld candidates\n", s->name, s->held ? "held" : "train", s->hum, s->hl, (long long)s->ncand);
+        DS[k++] = *s;
+    }
+    fflush(stdout);
+    return NDS = k;
+}
+static void dcand(dsrc *s, int idx)
+{
+    if (djson_shape(s->url, s->shp)) return;
+    char cp[1400];
+    snprintf(cp, sizeof cp, "%s/cand-%s.i32", DCACHE, s->name);
+    FILE *cf = fopen(cp, "rb");
+    if (cf) {
+        fseek(cf, 0, SEEK_END);
+        const long L = ftell(cf);
+        fseek(cf, 0, SEEK_SET);
+        s->ncand = L / 12, s->cand = malloc((size_t)L);
+        if (fread(s->cand, 1, (size_t)L, cf) != (size_t)L) s->ncand = 0;
+        fclose(cf);
+        dthin(s, cp);
+        return;
+    }
+    {
         /* level-5 papyrus points: 12 random non-empty level-5 chunks below zmax, voxels over the median of their foreground */
-        char u5[600];
-        snprintf(u5, sizeof u5, "%s/5", fld[6]);
+        const char *u5 = s->url5;
         int64_t s5[3];
-        if (djson_shape(u5, s5)) continue;
+        if (djson_shape(u5, s5)) return;
         const int64_t zl = s5[0] < s->zmax / 32 ? s5[0] : s->zmax / 32, nc[3] = {(zl + 127) / 128, (s5[1] + 127) / 128, (s5[2] + 127) / 128};
-        uint64_t r = 0x5ca1ab1eull + (uint64_t)NDS * 7919;
+        uint64_t r = 0x5ca1ab1eull + (uint64_t)idx * 7919;
         uint8_t *c = malloc(128 * 128 * 128);
         int got = 0;
         int64_t hist[256] = {0}, nfg = 0;
@@ -224,13 +260,27 @@ static int dsources(const char *path)
             }
         for (int g = 0; g < got; g++) free(kv[g]);
         free(kv), free(keep), free(c);
-        if (s->ncand < 100) { fprintf(stderr, "mega distill: %s: no papyrus at level 5, skipped\n", s->name); continue; }
-        printf("mega distill: source %s (%s, %.3f um, level %d): %lld candidates\n", s->name, s->held ? "held" : "train", s->hum, s->hl, (long long)s->ncand);
-        fflush(stdout);
-        NDS++;
+        if (s->ncand >= 100 && (cf = fopen(cp, "wb"))) fwrite(s->cand, 12, (size_t)s->ncand, cf), fclose(cf);
+        dthin(s, cp);
     }
-    fclose(f);
-    return NDS;
+}
+static void dthin(dsrc *s, const char *cp)   /* at most 200k candidates (an even stride), the cache rewritten so */
+{
+    enum { MAXC = 200000 };
+    if (s->ncand <= MAXC) return;
+    const int64_t st = (s->ncand + MAXC - 1) / MAXC;
+    int64_t k = 0;
+    for (int64_t i = 0; i < s->ncand; i += st, k++) memmove(s->cand + 3 * k, s->cand + 3 * i, 12);
+    s->ncand = k;
+    FILE *cf = fopen(cp, "wb");
+    if (cf) fwrite(s->cand, 12, (size_t)k, cf), fclose(cf);
+}
+static atomic_int dcand_next;
+static void *dcand_w(void *arg)
+{
+    (void)arg;
+    for (int i; (i = atomic_fetch_add(&dcand_next, 1)) < NDS;) dcand(&DS[i], i);
+    return nullptr;
 }
 /* a block: a random papyrus point of a source of the split, the block aligned to chunks around it, z within the readable range;
    reserved-checked, then fetched */
@@ -364,7 +414,8 @@ int cmd_distill(int argc, char **argv)
 {
     if (argc < 4) return fprintf(stderr, "usage: mega distill WSM.pt.zst OUTDIR [--p P] [--steps N] [--lr LR] [--workers W] [--block BH] [--reuse R] [--sources TSV] [--log LOG] [--wh WH] [--eval E]\n"), 2;
     const char *wsm = argv[2], *out = argv[3], *srcs = "data/sslsources.tsv";
-    int steps = 20000, nw = 4, ev = 500;
+    int steps = 20000, nw = 4, ev = 500, prep = 0;
+    snprintf(DCACHE, sizeof DCACHE, "%s/cache", argv[3]);
     double lr = 3e-4, wh = 1;
     uint64_t seed = 1;
     snprintf(DLOG, sizeof DLOG, "%s/boxes.log", out);
@@ -382,6 +433,8 @@ int cmd_distill(int argc, char **argv)
         else if (!strcmp(a, "--wh")) wh = atof(v);
         else if (!strcmp(a, "--eval")) ev = atoi(v);
         else if (!strcmp(a, "--seed")) seed = strtoull(v, nullptr, 10);
+        else if (!strcmp(a, "--cache")) snprintf(DCACHE, sizeof DCACHE, "%s", v);
+        else if (!strcmp(a, "--prep")) prep = atoi(v);
         else return fprintf(stderr, "mega distill: unknown %s\n", a), 2;
         i++;
     }
@@ -391,10 +444,11 @@ int cmd_distill(int argc, char **argv)
     snprintf(d, sizeof d, "%s", argv[0]);
     snprintf(DRES, sizeof DRES, "%s/reserved", dirname(d));
     if (access(DRES, X_OK)) return fprintf(stderr, "mega distill: %s: not found (make build/reserved)\n", DRES), 1;
-    snprintf(d, sizeof d, "mkdir -p '%s'", out);
+    snprintf(d, sizeof d, "mkdir -p '%s' '%s'", out, DCACHE);
     if (system(d)) return 1;
     if (feed_deg_init("data/degmodel-v1.json", seed)) return 1;
     if (dsources(srcs) <= 0) return fprintf(stderr, "mega distill: no sources\n"), 1;
+    if (prep) return 0;   /* (--prep 1: the sources' candidates into the cache, no GPU) */
     setenv("MEGA_BASE", "wsm2", 1);
     mega_set_base(wsm);
     const int64_t P = DP, T = DT, P3 = P * P * P, T3 = T * T * T;
