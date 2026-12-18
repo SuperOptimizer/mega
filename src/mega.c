@@ -194,6 +194,57 @@ static int cmd_wsmref(int argc, char **argv)
    (5 x f32: the 2^3 mean of Q over nonzero CT). OUTDIR/tiles-zA-B.tsv: idx gz gy gx oz oy ox (box voxels). The input is
    standardise()d on the u8 scale (training's); --villa-in: on u8 / 255 as villa's infer_volume.py feeds it (std under 1 there, so
    only the mean comes off). */
+/* mega wsm's tiles pipelined (--villa-in; MEGA_WSM_PIPE=0: the serial loop): a reader thread reads tile k + 1.. into a ring of
+   page-locked u8 slots, finds the empty ones and the input's statistics (exact: integer sums of u and u^2), while the GPU runs tile k
+   (an async step) and the main thread writes tile k - 1. The device gets the u8 tile (an eighth of the f32 input and mask) and maps
+   it through two 256-entry tables: x = (v / 255 - mean) / max(std, 1) per value v (the serial loop's expression, in double, per
+   value), the mask v != 0 */
+enum { WSL = 4 };
+typedef struct {
+    nt_arr *za;
+    int64_t S, org[3], ntl, (*t)[7];   /* (idx iz iy ix oz oy ox) */
+    uint8_t *u[WSL];
+    float lx[WSL][256];
+    int64_t ti[WSL];
+    int st[WSL];   /* 0 free, 1 a tile, 2 an empty tile, 3 a read error */
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    double tread;
+} wsmrd;
+static void *wsm_reader(void *arg)
+{
+    wsmrd *R = arg;
+    const int64_t S = R->S, S3 = S * S * S;
+    for (int64_t k = 0; k < R->ntl; k++) {
+        const int s = (int)(k % WSL);
+        pthread_mutex_lock(&R->mu);
+        while (R->st[s]) pthread_cond_wait(&R->cv, &R->mu);
+        pthread_mutex_unlock(&R->mu);
+        const double tr = now();
+        const int64_t cr[6] = {R->org[0] + R->t[k][4], R->org[1] + R->t[k][5], R->org[2] + R->t[k][6], S, S, S};
+        int st = nt_arr_read(R->za, cr, NT_D_U8, R->u[s]) ? 3 : 2;
+        if (st == 2) {
+            int64_t h[256] = {0};
+            const uint8_t *u = R->u[s];
+            for (int64_t i = 0; i < S3; i++) h[u[i]]++;
+            if (h[0] < S3) {
+                st = 1;
+                int64_t a = 0, b = 0;   /* (sum v, sum v^2: exact) */
+                for (int v = 1; v < 256; v++) a += h[v] * v, b += h[v] * v * v;
+                const double m = (double)a / 255.0 / (double)S3, q = ((double)b - (double)a * (double)a / (double)S3) / (255.0 * 255.0);
+                const double sd = fmax(sqrt(fmax(q, 0) / (double)(S3 - 1)), 1.0);
+                for (int v = 0; v < 256; v++) R->lx[s][v] = (float)((v / 255.0 - m) / sd);
+            }
+        }
+        pthread_mutex_lock(&R->mu);
+        R->tread += now() - tr;
+        R->ti[s] = k, R->st[s] = st;
+        pthread_cond_broadcast(&R->cv);
+        pthread_mutex_unlock(&R->mu);
+        if (st == 3) break;
+    }
+    return nullptr;
+}
 static int cmd_wsm(int argc, char **argv)
 {
     if (argc < 8)
@@ -248,6 +299,132 @@ static int cmd_wsm(int argc, char **argv)
             (long long)n[1], (long long)n[2], (long long)org[0], (long long)org[1], (long long)org[2]);
     setenv("MEGA_BASE", "wsm2", 1);
     mega_set_base(argv[2]);
+    const char *pe = getenv("MEGA_WSM_PIPE");
+    if (vin && za_ && !(pe && !strcmp(pe, "0"))) {
+        wsmrd R = {.za = za_, .S = S, .org = {org[0], org[1], org[2]}};
+        pthread_mutex_init(&R.mu, nullptr), pthread_cond_init(&R.cv, nullptr);
+        R.t = malloc(sizeof *R.t * (size_t)((zb - za) * no[1] * no[2] + 1));
+        int64_t nkeep = 0, nrun = 0, nskip = 0;
+        const size_t want = sizeof(float) * (size_t)H3 + 2 * (size_t)H3 + (wq ? 5 * sizeof(float) * (size_t)H3 : 0);
+        for (int64_t iz = za; iz < zb; iz++)
+            for (int64_t iy = 0; iy < no[1]; iy++)
+                for (int64_t ix = 0; ix < no[2]; ix++) {
+                    const int64_t idx = (iz * no[1] + iy) * no[2] + ix;
+                    snprintf(p, sizeof p, "%s/t%07lld.bin", argv[7], (long long)idx);
+                    if (!stat(p, &sb) && (size_t)sb.st_size == want) {   /* a resumed job: kept */
+                        fprintf(tsv, "%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\n", (long long)idx, (long long)iz, (long long)iy, (long long)ix, (long long)og[0][iz],
+                                (long long)og[1][iy], (long long)og[2][ix]);
+                        nkeep++;
+                        continue;
+                    }
+                    int64_t *t = R.t[R.ntl++];
+                    t[0] = idx, t[1] = iz, t[2] = iy, t[3] = ix, t[4] = og[0][iz], t[5] = og[1][iy], t[6] = og[2][ix];
+                }
+        for (int s = 0; s < WSL; s++) R.u[s] = nt_host_alloc((size_t)S3);
+        float lfg[256];
+        for (int v = 0; v < 256; v++) lfg[v] = v != 0;
+        /* the outputs: two sets (the step in flight's and the one delivered) */
+        float *ob[2][4];
+        for (int b = 0; b < 2; b++) {
+            ob[b][0] = nt_host_alloc(sizeof(float) * (size_t)H3), ob[b][1] = nt_host_alloc(sizeof(float) * (size_t)H3), ob[b][2] = nt_host_alloc(sizeof(float) * (size_t)H3);
+            ob[b][3] = nt_host_alloc(sizeof(float) * (size_t)(wq ? 5 * H3 : 2));
+        }
+        float cs2[2][2];
+        uint8_t *b96 = malloc((size_t)H3), *f96 = malloc((size_t)H3);
+        float *pw = malloc(sizeof *pw * (size_t)H3);
+        pthread_t rt;
+        pthread_create(&rt, nullptr, wsm_reader, &R);
+        const double t0 = now();
+        int loaded = 0, bad = 0;
+        struct { int on, b, s; } pj = {0};
+        /* tile k's outputs (set b) from slot s: written, the slot freed */
+        #define WSM_DONE(bb, ss)                                                                                                                  \
+            do {                                                                                                                                  \
+                const int64_t *t = R.t[R.ti[ss]];                                                                                                 \
+                const float c = (float)(atan2(cs2[bb][1], cs2[bb][0]) / (2 * M_PI)), *bp = ob[bb][0], *p96 = ob[bb][1], *d96 = ob[bb][2];          \
+                const uint8_t *u = R.u[ss];                                                                                                       \
+                for (int64_t i = 0; i < H3; i++) pw[i] = p96[i] - c + d96[i], b96[i] = (uint8_t)lrintf(fminf(fmaxf(bp[i] * 255, 0), 255));      \
+                for (int64_t a = 0; a < H; a++)                                                                                                   \
+                    for (int64_t b = 0; b < H; b++)                                                                                               \
+                        for (int64_t cc = 0; cc < H; cc++) {                                                                                      \
+                            int any = 0;                                                                                                          \
+                            for (int d = 0; d < 8 && !any; d++) any = u[((2 * a + (d >> 2)) * S + 2 * b + (d >> 1 & 1)) * S + 2 * cc + (d & 1)] != 0; \
+                            f96[(a * H + b) * H + cc] = (uint8_t)any;                                                                             \
+                        }                                                                                                                         \
+                snprintf(p, sizeof p, "%s/t%07lld.bin", argv[7], (long long)t[0]);                                                               \
+                char tmp[1210];                                                                                                                   \
+                snprintf(tmp, sizeof tmp, "%s.tmp", p);                                                                                           \
+                FILE *o = fopen(tmp, "wb");                                                                                                       \
+                if (!o || fwrite(pw, sizeof *pw, (size_t)H3, o) != (size_t)H3 || fwrite(b96, 1, (size_t)H3, o) != (size_t)H3 ||                   \
+                    fwrite(f96, 1, (size_t)H3, o) != (size_t)H3 || (wq && fwrite(ob[bb][3], sizeof(float), 5 * (size_t)H3, o) != 5 * (size_t)H3) ||  \
+                    fclose(o) || rename(tmp, p))                                                                                                  \
+                    bad = fprintf(stderr, "mega wsm: cannot write %s\n", p);                                                                      \
+                fprintf(tsv, "%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\n", (long long)t[0], (long long)t[1], (long long)t[2], (long long)t[3],    \
+                        (long long)t[4], (long long)t[5], (long long)t[6]);                                                                       \
+                fflush(tsv);                                                                                                                      \
+                pthread_mutex_lock(&R.mu);                                                                                                        \
+                R.st[ss] = 0;                                                                                                                     \
+                pthread_cond_broadcast(&R.cv);                                                                                                    \
+                pthread_mutex_unlock(&R.mu);                                                                                                      \
+            } while (0)
+        for (int64_t k = 0; k < R.ntl && !bad; k++) {
+            const int s = (int)(k % WSL);
+            pthread_mutex_lock(&R.mu);
+            while (!R.st[s]) pthread_cond_wait(&R.cv, &R.mu);
+            const int st = R.st[s];
+            pthread_mutex_unlock(&R.mu);
+            if (st == 3) { bad = fprintf(stderr, "mega wsm: read: %s\n", nt_data_error()); break; }
+            if (st == 2) {
+                nskip++;
+                pthread_mutex_lock(&R.mu);
+                R.st[s] = 0;
+                pthread_cond_broadcast(&R.cv);
+                pthread_mutex_unlock(&R.mu);
+                continue;
+            }
+            const int b = (int)(nrun & 1);
+            nt_step_begin();
+            nt x8 = nt_input_ref(NT_U8, 5, (int64_t[]){1, 1, S, S, S}, R.u[s]), xi = nt_cast(x8, NT_I32);
+            nt h[RESENC_MAXH];
+            resenc_forward(&RESENC_DINO_GUIDED, nt_gather(nt_input(NT_F32, 1, (int64_t[]){256}, R.lx[s]), xi), h);
+            nt fgt = nt_gather(nt_input(NT_F32, 1, (int64_t[]){256}, lfg), xi), bd, Q, ph96, dph, phic, ct;
+            mega_wsm_heads(fgt, &bd, &Q, &ph96, &dph, &phic, &ct);
+            if (!loaded) {
+                if (wsm_load_torch(argv[2])) return 1;
+                loaded = 1;
+            }
+            const int k2[3] = {2, 2, 2};
+            nt_out(nt_avg_pool(nt_sigmoid(bd), k2, k2, nullptr), ob[b][0]), nt_out(ph96, ob[b][1]), nt_out(dph, ob[b][2]), nt_out(ct, cs2[b]);
+            if (wq) {
+                nt cnt = nt_avg_pool(fgt, k2, k2, nullptr);
+                nt_out(nt_div(nt_avg_pool(nt_mul(Q, fgt), k2, k2, nullptr), nt_max(cnt, nt_full(NT_F32, 5, (int64_t[]){1, 1, H, H, H}, 1e-6))), ob[b][3]);
+            }
+            if (nrun) nt_step_end_async();
+            else nt_step_end();   /* (the first: compiled on its own) */
+            if (pj.on) { WSM_DONE(pj.b, pj.s); pj.on = 0; }   /* (the tile before: delivered by this launch) */
+            if (nrun) pj.on = 1, pj.b = b, pj.s = s;
+            else WSM_DONE(b, s);
+            nrun++;
+            if (nrun % 20 == 0) fprintf(stderr, "mega wsm: %lld tiles, %.2f s per tile (reads %.2f)\n", (long long)nrun, (now() - t0) / (double)nrun, R.tread / (double)nrun);
+        }
+        nt_sync();
+        if (pj.on) WSM_DONE(pj.b, pj.s);
+        #undef WSM_DONE
+        if (bad) {
+            pthread_mutex_lock(&R.mu);   /* (the reader: let it run out) */
+            for (int s = 0; s < WSL; s++) R.st[s] = R.st[s] == 3 ? 3 : 0;
+            pthread_cond_broadcast(&R.cv);
+            pthread_mutex_unlock(&R.mu);
+        }
+        pthread_join(rt, nullptr);
+        fclose(tsv);
+        printf("mega wsm: z rows %lld..%lld of %lld (%lld x %lld x %lld origins): %lld tiles run, %lld kept, %lld empty, in %.1f s (%.2f s per tile, reads %.1f s, "
+               "pipelined) -> %s\n",
+               (long long)za, (long long)zb, (long long)no[0], (long long)no[0], (long long)no[1], (long long)no[2], (long long)nrun, (long long)nkeep, (long long)nskip,
+               now() - t0, nrun ? (now() - t0) / (double)nrun : 0, R.tread, argv[7]);
+        nt_arr_close(za_);
+        return bad ? 1 : 0;
+    }
     uint8_t *u = malloc((size_t)S3), *b96 = malloc((size_t)H3), *f96 = malloc((size_t)H3);
     float *x = malloc(sizeof *x * (size_t)S3), *fg = malloc(sizeof *fg * (size_t)S3), *bp = malloc(sizeof *bp * (size_t)H3);
     float *p96 = malloc(sizeof *p96 * (size_t)H3), *d96 = malloc(sizeof *d96 * (size_t)H3), *q96 = malloc(sizeof *q96 * 5 * (size_t)H3), cs[2];
