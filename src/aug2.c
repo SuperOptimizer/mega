@@ -237,6 +237,47 @@ static void a2_sample(const aug2_geo *g, int64_t P, const aug2_in *in, nt *ct, n
 }
 #endif
 
+/* a per-crop value as a rank-0 input, not a constant: nwc keys a step's program by its graph, constants' values included, so a
+   value baked in made every step a new program, each kept with its memory (ft2 and distill --aug grew until killed, 12-18) */
+static nt a2_s(double v)
+{
+    const float f = (float)v;
+    return nt_input(NT_F32, 0, nullptr, &f);
+}
+static nt a2_frac(nt v) { return nt_sub(v, nt_floor(v)); }
+
+unsigned aug2_flip_code(const aug2_cfg *c, uint64_t seed) { return c->flips ? (unsigned)(a2_mix(seed ^ 0x666C70ull) % 32) : 0; }   /* ("flp") */
+/* the cube n^3 of es-byte elements, flipped as aug2_apply's graph would: transpose(3,4) (code 8), transpose(2,3) (16), then the
+   flips of code & 7 (bit 0 z, 1 y, 2 x) */
+static void a2_flip_cube(void *v, int64_t n, size_t es, unsigned code)
+{
+    if (!(code & 31)) return;
+    const size_t nb = (size_t)(n * n * n) * es;
+    char *src = malloc(nb), *dst = v;
+    if (!src) return;
+    memcpy(src, v, nb);
+    for (int64_t i0 = 0; i0 < n; i0++)
+        for (int64_t i1 = 0; i1 < n; i1++)
+            for (int64_t i2 = 0; i2 < n; i2++) {
+                int64_t a = code & 1 ? n - 1 - i0 : i0, b = code & 2 ? n - 1 - i1 : i1, c = code & 4 ? n - 1 - i2 : i2, t;
+                if (code & 16) t = a, a = b, b = t;
+                if (code & 8) t = b, b = c, c = t;
+                memcpy(dst + (size_t)((i0 * n + i1) * n + i2) * es, src + (size_t)((a * n + b) * n + c) * es, es);
+            }
+    free(src);
+}
+void aug2_flip_u8(uint8_t *v, int64_t P, unsigned code) { if (v) a2_flip_cube(v, P, 1, code); }
+int aug2_flip_geo(aug2_geo *g, unsigned code)
+{   /* (the output's flip is the lattice's: an output voxel u reads the lattice at u (nk - 1) / (P - 1), symmetric in u -> P - 1 - u) */
+    if (!(code & 31) || !g->on) return 0;
+    if (g->nk[0] != g->nk[1] || g->nk[1] != g->nk[2]) return -1;
+    const int64_t nn = g->nk[0] * g->nk[1] * g->nk[2];
+    for (int a = 0; a < 3; a++) a2_flip_cube(g->lat + a * nn, g->nk[0], sizeof *g->lat, code);
+    return 0;
+}
+
+/* the noise's fixed uniform fields (a per-crop shift mod 1 makes each crop's field: the graph keeps one seed) */
+enum { A2_NSEED = 0x6E6F6973 };
 void aug2_apply(const aug2_cfg *c, uint64_t seed, const aug2_geo *g, int64_t P, const aug2_in *in, nt *xo, nt *to, nt *mo)
 {
     const int64_t sh[5] = {1, 1, P, P, P};
@@ -247,15 +288,18 @@ void aug2_apply(const aug2_cfg *c, uint64_t seed, const aug2_geo *g, int64_t P, 
         if (in->cf) cf = nt_reshape(a2_f(in->cf), 5, sh);
         if (in->valid) valid = a2_f(nt_gt(nt_reshape(in->valid, 5, sh), nt_const(0)));
     }
+    /* every per-crop value is an input (a2_s); an augmentation that is off this crop runs at its identity values, so the step's graph
+       is one of a few: RandConv off or at one of its dilations, the deform on or off */
     uint64_t r = a2_mix(seed ^ 0x696E74ull);   /* ("int") */
-    nt x = nt_muls(nt_adds(nt_clamp(ct, in->norm[0], in->norm[1]), -in->norm[2]), in->norm[3]);
-    if (a2_u(&r) < c->int_p) {   /* mega ft's intensity: contrast, brightness, curvature, white noise */
-        const double ca = .75 + .5 * a2_u(&r), cb = .2 * (a2_u(&r) - .5), gk = .3 * (a2_u(&r) - .5), sd = .08 * a2_u(&r);
-        const uint64_t ns = a2_rng(&r);
-        nt u1 = nt_clamp(nt_adds(nt_neg(nt_rand(5, sh, a2_mix(ns))), 1), 1e-7, 1), u2 = nt_rand(5, sh, a2_mix(ns + 1));
+    nt x = nt_mul(nt_sub(nt_min(nt_max(ct, a2_s(in->norm[0])), a2_s(in->norm[1])), a2_s(in->norm[2])), a2_s(in->norm[3]));
+    if (c->int_p > 0) {   /* mega ft's intensity: contrast, brightness, curvature, white noise */
+        double ca = 1, cb = 0, gk = 0, sd = 0, s1 = 0, s2 = 0;
+        if (a2_u(&r) < c->int_p) ca = .75 + .5 * a2_u(&r), cb = .2 * (a2_u(&r) - .5), gk = .3 * (a2_u(&r) - .5), sd = .08 * a2_u(&r), s1 = a2_u(&r), s2 = a2_u(&r);
+        nt u1 = nt_clamp(nt_adds(nt_neg(a2_frac(nt_add(nt_rand(5, sh, a2_mix(A2_NSEED)), a2_s(s1)))), 1), 1e-7, 1);
+        nt u2 = a2_frac(nt_add(nt_rand(5, sh, a2_mix(A2_NSEED + 1)), a2_s(s2)));
         /* (u1 = 1 - u, clamped: u + 1e-7 rounds above 1 near u = 1 in f32, and sqrt(-2 log u1) was NaN) */
         nt gn = nt_mul(nt_sqrt(nt_muls(nt_log(u1), -2)), nt_cos(nt_muls(u2, 2 * M_PI)));
-        x = nt_add(nt_adds(nt_muls(nt_add(x, nt_muls(nt_square(x), gk)), ca), cb), nt_muls(gn, sd));
+        x = nt_add(nt_add(nt_mul(nt_add(x, nt_mul(nt_square(x), a2_s(gk))), a2_s(ca)), a2_s(cb)), nt_mul(gn, a2_s(sd)));
     }
     if (a2_u(&r) < c->rc_p) {   /* RandConv: a random 3^3 kernel at dilation rc_dlo..rc_dhi, rescaled to the crop's mean / sd, blended */
         float k[27];
@@ -270,46 +314,54 @@ void aug2_apply(const aug2_cfg *c, uint64_t seed, const aug2_geo *g, int64_t P, 
         nt m0 = a2_mean(x), q0 = nt_sqrt(nt_max(nt_sub(a2_mean(nt_square(x)), nt_square(m0)), nt_const(1e-12)));
         nt m1 = a2_mean(y), q1 = nt_sqrt(nt_max(nt_sub(a2_mean(nt_square(y)), nt_square(m1)), nt_const(1e-12)));
         nt cy = nt_add(nt_mul(nt_div(nt_sub(y, m1), q1), q0), m0);
-        x = nt_add(nt_muls(x, al), nt_muls(cy, 1 - al));
+        x = nt_add(nt_mul(x, a2_s(al)), nt_mul(cy, a2_s(1 - al)));
     }
-    if (a2_u(&r) < c->il_p) {   /* illumination: a smooth gain field (nodes every il_cell voxels), a per-z gain on the coarse z grid */
+    if (c->il_p > 0) {   /* illumination: a smooth gain field (nodes every il_cell voxels), a per-z gain on the coarse z grid */
         const int64_t G = (int64_t)fmax(2, (double)lround((double)(P - 1) / c->il_cell) + 1), G3 = G * G * G;
         const int64_t nz = (int64_t)fmax(2, ceil((double)P / c->s));
-        const double a = .1 + .3 * a2_u(&r);
-        float *gv = malloc(sizeof *gv * (size_t)(G3 + P));
-        double *zc = malloc(sizeof *zc * (size_t)nz);
+        float *gv = calloc((size_t)(G3 + P), sizeof *gv);
+        double *zc = calloc((size_t)nz, sizeof *zc);
         float *zs = gv + G3;
-        for (int64_t i = 0; i < G3; i++) gv[i] = (float)(2 * a2_u(&r) - 1);
-        for (int64_t z = 0; z < nz; z++) zc[z] = .2 * a2_u(&r) - .1;
-        for (int pass = 0; pass < 3; pass++) for (int64_t z = 1; z < nz; z++) zc[z] = .6 * zc[z - 1] + .4 * zc[z];
-        for (int64_t z = 0; z < P; z++) {
-            const double f = (double)z * (double)(nz - 1) / (double)(P > 1 ? P - 1 : 1);
-            int64_t z0 = (int64_t)f;
-            if (z0 > nz - 2) z0 = nz - 2;
-            zs[z] = (float)(zc[z0] + (f - (double)z0) * (zc[z0 + 1] - zc[z0]));
+        double a = 0;
+        if (a2_u(&r) < c->il_p) {
+            a = .1 + .3 * a2_u(&r);
+            for (int64_t i = 0; i < G3; i++) gv[i] = (float)(2 * a2_u(&r) - 1);
+            for (int64_t z = 0; z < nz; z++) zc[z] = .2 * a2_u(&r) - .1;
+            for (int pass = 0; pass < 3; pass++) for (int64_t z = 1; z < nz; z++) zc[z] = .6 * zc[z - 1] + .4 * zc[z];
+            for (int64_t z = 0; z < P; z++) {
+                const double f = (double)z * (double)(nz - 1) / (double)(P > 1 ? P - 1 : 1);
+                int64_t z0 = (int64_t)f;
+                if (z0 > nz - 2) z0 = nz - 2;
+                zs[z] = (float)(zc[z0] + (f - (double)z0) * (zc[z0 + 1] - zc[z0]));
+            }
         }
         nt f = nt_upsample_linear(nt_input(NT_F32, 5, (int64_t[]){1, 1, G, G, G}, gv), (int64_t[]){P, P, P}, 1);
         nt zg = nt_input(NT_F32, 5, (int64_t[]){1, 1, P, 1, 1}, zs);
         free(gv), free(zc);
         nt mu = a2_mean(x);
-        x = nt_add(mu, nt_mul(nt_mul(nt_sub(x, mu), nt_adds(nt_muls(f, a), 1)), nt_adds(zg, 1)));
+        x = nt_add(mu, nt_mul(nt_mul(nt_sub(x, mu), nt_adds(nt_mul(f, a2_s(a)), 1)), nt_adds(zg, 1)));
     }
-    if (a2_u(&r) < c->inv_p) x = nt_sub(nt_muls(a2_mean(x), 2), x);   /* inversion about the crop's mean */
-    if (a2_u(&r) < c->blank_p) {   /* 1 to 3 boxes (each side 10-40 % of the crop) set to the crop's mean */
-        const int nb = 1 + (int)(a2_rng(&r) % 3);
+    if (c->inv_p > 0) {   /* inversion about the crop's mean: x + w (2 mean - 2 x), w 1 or 0 */
+        const double w = a2_u(&r) < c->inv_p;
+        x = nt_add(x, nt_mul(nt_muls(nt_sub(a2_mean(x), x), 2), a2_s(w)));
+    }
+    if (c->blank_p > 0) {   /* 1 to 3 boxes (each side 10-40 % of the crop) set to the crop's mean (always 3: the unused ones empty) */
+        const int nb = a2_u(&r) < c->blank_p ? 1 + (int)(a2_rng(&r) % 3) : 0;
         nt any = nullptr;
-        for (int k = 0; k < nb; k++) {
+        for (int k = 0; k < 3; k++) {
             nt inb = nullptr;
             for (int a = 0; a < 3; a++) {
-                const int64_t w = (int64_t)((.1 + .3 * a2_u(&r)) * (double)P), lo = (int64_t)(a2_rng(&r) % (uint64_t)(P - w + 1));
-                nt ax = a2_axis(a, P), ia = nt_mul(a2_f(nt_ge(ax, nt_const((double)lo))), a2_f(nt_lt(ax, nt_const((double)(lo + w)))));
+                int64_t w = 0, lo = 0;
+                if (k < nb) w = (int64_t)((.1 + .3 * a2_u(&r)) * (double)P), lo = (int64_t)(a2_rng(&r) % (uint64_t)(P - w + 1));
+                nt ax = a2_axis(a, P), ia = nt_mul(a2_f(nt_ge(ax, a2_s((double)lo))), a2_f(nt_lt(ax, a2_s((double)(lo + w)))));
                 inb = inb ? nt_mul(inb, ia) : ia;
             }
             any = any ? nt_max(any, inb) : inb;
         }
         x = nt_add(x, nt_mul(any, nt_sub(a2_mean(x), x)));
     }
-    /* target and mask (mega ft's coding), then one flip / transpose for x, t and m */
+    /* target and mask (mega ft's coding), then one flip / transpose for x, t and m (in the graph only if the caller did not flip the
+       inputs on the host, in->flipped: the graph's 32 codes are 32 programs) */
     nt t, m;
     if (in->irt) {
         nt has = a2_f(nt_gt(tg, nt_const(0)));
@@ -317,8 +369,8 @@ void aug2_apply(const aug2_cfg *c, uint64_t seed, const aug2_geo *g, int64_t P, 
     } else t = nt_muls(tg, 1.0 / 255), m = nt_full(NT_F32, 5, sh, 1);
     if (cf) m = nt_mul(m, a2_f(nt_gt(cf, nt_const(0))));
     if (valid) m = nt_mul(m, valid);
-    if (c->flips) {
-        const unsigned code = (unsigned)(a2_rng(&r) % 32);
+    const unsigned code = in->flipped ? 0 : aug2_flip_code(c, seed);
+    if (code) {
         nt *v[3] = {&x, &t, &m};
         for (int i = 0; i < 3; i++) {
             if (code & 8) *v[i] = nt_transpose(*v[i], 3, 4);
@@ -349,11 +401,12 @@ static void a2_dump(const char *dir, const char *nm, const float *v, int64_t n, 
 }
 
 /* one aug2_apply step: x, t, m into xo, to, mo (P^3 floats each) */
+static int a2_flipped;   /* (aug2test: the next a2_run's inputs are flipped on the host) */
 static void a2_run(const aug2_cfg *c, uint64_t seed, const aug2_geo *g, int64_t P, const int64_t d[3], const uint8_t *ct, const uint8_t *tg,
                    const uint8_t *valid, float *xo, float *to, float *mo)
 {
     nt_step_begin();
-    aug2_in in = {.irt = 0, .norm = {0, 255, 0, 1}};   /* (identity normalisation: x is the sampled CT) */
+    aug2_in in = {.irt = 0, .norm = {0, 255, 0, 1}, .flipped = a2_flipped};   /* (identity normalisation: x is the sampled CT) */
     in.ct = nt_input(NT_U8, 3, d, ct), in.tg = nt_input(NT_U8, 3, d, tg);
     if (valid) in.valid = nt_input(NT_U8, 3, (int64_t[]){P, P, P}, valid);
     nt x, t, m;
@@ -612,6 +665,48 @@ int cmd_aug2test(int argc, char **argv)
     int fin = 1;
     for (int64_t i = 0; i < 3 * n; i++) fin &= isfinite(x[i]);
     a2_check(fin && !memcmp(x, x2, sizeof *x * (size_t)n * 3), "all augmentations: finite and deterministic", 0);
+    {   /* host flips (aug2_flip_geo / aug2_flip_u8, in->flipped) = the graph's, on the deform path and the plain one, every code seen */
+        aug2_cfg cf0 = aug2_cfg_default();
+        cf0.flips = 1;
+        double eg = 0, eu = 0;
+        int64_t ng = 0, nu = 0, codes = 0;
+        const int64_t nn = g.nk[0] * g.nk[1] * g.nk[2];
+        aug2_geo gf = g;
+        gf.lat = malloc(sizeof *gf.lat * 3 * (size_t)nn);
+        uint8_t *fc = malloc((size_t)n * 3), *fl = fc + n, *fv = fl + n;
+        for (uint64_t sd = 1; codes != 0xffffffff && sd < 4000; sd++) {
+            const unsigned code = aug2_flip_code(&cf0, sd);
+            if ((codes >> code) & 1) continue;
+            codes |= 1ll << code;
+            memcpy(gf.lat, g.lat, sizeof *gf.lat * 3 * (size_t)nn);
+            aug2_flip_geo(&gf, code);
+            a2_flipped = 0, a2_run(&cf0, sd, &g, P, d, bc, bl, nullptr, x, t, m);
+            a2_flipped = 1, a2_run(&cf0, sd, &gf, P, d, bc, bl, nullptr, x2, t2, m2);
+            for (int64_t i = 0; i < n; i++) eg = fmax(eg, fabs(x[i] - x2[i])), ng += t[i] != t2[i] || m[i] != m2[i];
+            memcpy(fc, rc, (size_t)n), memcpy(fl, rl, (size_t)n), memcpy(fv, rv, (size_t)n);
+            aug2_flip_u8(fc, P, code), aug2_flip_u8(fl, P, code), aug2_flip_u8(fv, P, code);
+            a2_flipped = 0, a2_run(&cf0, sd, nullptr, P, Pd, rc, rl, rv, x, t, m);
+            a2_flipped = 1, a2_run(&cf0, sd, nullptr, P, Pd, fc, fl, fv, x2, t2, m2);
+            a2_flipped = 0;
+            for (int64_t i = 0; i < n; i++) eu = fmax(eu, fabs(x[i] - x2[i])), nu += t[i] != t2[i] || m[i] != m2[i];
+        }
+        a2_check(codes == 0xffffffff, "flip codes seen (of 32)", (double)__builtin_popcountll(codes));
+        a2_check(eg <= .02 && ng <= n / 10000, "lattice flip = graph flip (max |x diff|; t / m voxels differing below)", eg);
+        a2_check(eu == 0 && nu == 0, "u8 flip = graph flip (exact)", eu + (double)nu);
+        free(gf.lat), free(fc);
+    }
+    {   /* one program for many crops: every per-crop value an input (12-18: a new program each step, kept, until out of memory) */
+        typedef struct { int programs, compiles, runs; } jst;
+        extern jst nwc_jit_get_stats(void);
+        aug2_cfg ca = aug2_cfg_default();
+        ca.int_p = ca.il_p = ca.inv_p = ca.blank_p = .5f, ca.rc_p = 0;
+        a2_flipped = 1;
+        a2_run(&ca, 1, nullptr, P, Pd, rc, rl, rv, x, t, m);
+        const int p0 = nwc_jit_get_stats().programs;
+        for (uint64_t sd = 2; sd < 14; sd++) a2_run(&ca, sd, nullptr, P, Pd, rc, rl, rv, x, t, m);
+        a2_flipped = 0;
+        a2_check(nwc_jit_get_stats().programs == p0, "12 crops, all but RandConv on at .5, host flips: new programs", nwc_jit_get_stats().programs - p0);
+    }
     if (dump) {
         float *rf = malloc(sizeof *rf * (size_t)n);
         for (int64_t i = 0; i < n; i++) rf[i] = rc[i];

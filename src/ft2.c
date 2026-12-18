@@ -31,7 +31,7 @@ typedef struct {
     double w;
     int irt;
 } f2row;
-typedef struct { uint8_t *ct, *tg, *cf, *va; double norm[4], lab; int irt; uint64_t seed; int row; aug2_geo g; int64_t d[3], off[3]; } f2crop;   /* (g.on with va null: the source box [d], sampled on the GPU) */
+typedef struct { uint8_t *ct, *tg, *cf, *va; double norm[4], lab; int irt; uint64_t seed; int row; aug2_geo g; int64_t d[3], off[3]; int flipped; } f2crop;   /* (flipped: aug2_flip_code's flip done here, on the host) */   /* (g.on with va null: the source box [d], sampled on the GPU) */
 static f2row *FR;
 static int NFR;
 static char FTSV[1024];
@@ -184,6 +184,7 @@ static int f2make(f2row *R, int nr, double wsum, uint64_t idx, f2crop *o)
         }
         for (size_t i = 0; i < nb; i += 8) nl += (w->irt ? o->tg[i] != 0 : 1) && (!o->cf || o->cf[i]);
         o->lab = (double)nl * 8 / (double)nb, o->irt = w->irt, o->seed = sd, o->row = ri, o->g = g;
+        o->flipped = !aug2_flip_geo(&o->g, aug2_flip_code(&FC, sd));   /* (the output's flip as the lattice's: one program, not 32) */
         return 0;
     }
     for (int a = 0; a < 3; a++) o->d[a] = P;
@@ -200,6 +201,8 @@ static int f2make(f2row *R, int nr, double wsum, uint64_t idx, f2crop *o)
     }
     aug2_geo_free(&g), free(cb), free(pc);
     if (bad) return free(o->ct), free(o->tg), free(o->va), free(o->cf), -1;
+    const unsigned fc = aug2_flip_code(&FC, sd);   /* (the flip on the host: one program, not 32) */
+    aug2_flip_u8(o->ct, P, fc), aug2_flip_u8(o->tg, P, fc), aug2_flip_u8(o->va, P, fc), aug2_flip_u8(o->cf, P, fc), o->flipped = 1;
     int64_t h[256];
     aug2_hist(o->ct, n, h);
     f2norm(h, o->norm);
@@ -238,6 +241,16 @@ static f2crop f2take(void)
     pthread_mutex_unlock(&fmu);
     return c;
 }
+/* the process's resident memory (MB) and nwc's programs built so far: the step log's leak watch (--leak-check) */
+typedef struct { int programs, compiles, runs; } f2jst;   /* (nwc jit.h nwc_jit_stats' leading fields) */
+extern f2jst nwc_jit_get_stats(void);
+static double f2rss(void)
+{
+    long pg = 0, rs = 0;
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (f) { if (fscanf(f, "%ld %ld", &pg, &rs) != 2) rs = 0; fclose(f); }
+    return (double)rs * (double)sysconf(_SC_PAGESIZE) / 1e6;
+}
 static double f2now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
 /* the step's graph */
 static nt f2loss(const aug2_cfg *c, const f2crop *k, const aug2_in *in);
@@ -257,11 +270,12 @@ static nt f2graph(const aug2_cfg *c, const f2crop *k)
         f2pad(k->ct, k, FPAD[0]), f2pad(k->tg, k, FPAD[1]);
         if (k->cf) f2pad(k->cf, k, FPAD[2]);
         aug2_in in = {.ct = nt_input_ref(NT_U8, 3, Dd, FPAD[0]), .tg = nt_input_ref(NT_U8, 3, Dd, FPAD[1]), .cf = k->cf ? nt_input_ref(NT_U8, 3, Dd, FPAD[2]) : nullptr,
-                      .valid = nullptr, .irt = k->irt, .norm = {k->norm[0], k->norm[1], k->norm[2], k->norm[3]}};
+                      .valid = nullptr, .irt = k->irt, .norm = {k->norm[0], k->norm[1], k->norm[2], k->norm[3]}, .flipped = k->flipped};
         return f2loss(c, k, &in);
     }
     aug2_in in = {.ct = nt_input(NT_U8, 3, Pd, k->ct), .tg = nt_input(NT_U8, 3, Pd, k->tg), .cf = k->cf ? nt_input(NT_U8, 3, Pd, k->cf) : nullptr,
-                  .valid = k->va ? nt_input(NT_U8, 3, Pd, k->va) : nullptr, .irt = k->irt, .norm = {k->norm[0], k->norm[1], k->norm[2], k->norm[3]}};
+                  .valid = k->va ? nt_input(NT_U8, 3, Pd, k->va) : nullptr, .irt = k->irt, .norm = {k->norm[0], k->norm[1], k->norm[2], k->norm[3]},
+                  .flipped = k->flipped};
     return f2loss(c, k, &in);
 }
 /* aug2_apply -> the student -> the ink loss */
@@ -372,9 +386,9 @@ static void f2val(int step)
 int cmd_ft2(int argc, char **argv)
 {
     unet2_prec_defaults();
-    if (argc < 4) return fprintf(stderr, "usage: mega ft2 INIT|- OUTDIR --items TSV [--p P] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--workers W] [--seed S] [--geo G] [--aug I,R,L,V,B] [--save N] [--gpu-sample 0|1] [--val TSV] [--val-every N (1000)] [--val-n N (8)]\n"), 2;
+    if (argc < 4) return fprintf(stderr, "usage: mega ft2 INIT|- OUTDIR --items TSV [--p P] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--workers W] [--seed S] [--geo G] [--aug I,R,L,V,B] [--save N] [--gpu-sample 0|1] [--val TSV] [--val-every N (1000)] [--val-n N (8)] [--leak-check W]\n"), 2;
     const char *init = argv[2], *out = argv[3];
-    int steps = 20000, warm = 500, nw = 4, save = 2000, vevery = 1000, vn = 8;
+    int steps = 20000, warm = 500, nw = 4, save = 2000, vevery = 1000, vn = 8, leak = 0;
     const char *vtsv = nullptr;
     double lr0 = 1e-4, lr1 = 1e-6;
     FC = aug2_cfg_default();
@@ -399,6 +413,7 @@ int cmd_ft2(int argc, char **argv)
         else if (!strcmp(a, "--max-box")) FC.max_box = atof(v);
         else if (!strcmp(a, "--val-every")) vevery = atoi(v);
         else if (!strcmp(a, "--val-n")) vn = atoi(v);
+        else if (!strcmp(a, "--leak-check")) leak = atoi(v);   /* (W: fail if a program is built or memory grows after W steps) */
         else if (!strcmp(a, "--aug")) {
             FC.int_p = FC.rc_p = FC.il_p = FC.inv_p = FC.blank_p = 0;
             sscanf(v, "%f,%f,%f,%f,%f", &FC.int_p, &FC.rc_p, &FC.il_p, &FC.inv_p, &FC.blank_p);
@@ -446,8 +461,9 @@ int cmd_ft2(int argc, char **argv)
     pthread_t *th = malloc(sizeof *th * (size_t)nw);
     for (int i = 0; i < nw; i++) pthread_create(&th[i], nullptr, f2worker, nullptr);
     float *lv = nt_host_alloc(sizeof(float));
-    double t0 = f2now(), sl = 0, tw = 0, slab = 0;
-    int ns = 0;
+    double t0 = f2now(), sl = 0, tw = 0, slab = 0, lkr = 0;
+    int ns = 0, lkp = 0;
+    const int lk0 = (int)opt.t;
     const int dry = getenv("MCUDA_DRY") && *getenv("MCUDA_DRY") && strcmp(getenv("MCUDA_DRY"), "0");
     for (int it = (int)opt.t; it < steps; it++) {
         const double tq = f2now();
@@ -463,10 +479,12 @@ int cmd_ft2(int argc, char **argv)
         free(k.ct), free(k.tg), free(k.va), free(k.cf), aug2_geo_free(&k.g);
         if (isfinite(lv[0])) sl += lv[0], slab += k.lab, ns++;
         if ((it + 1) % 50 == 0) {
-            printf("step %d: loss %.4f lr %.3g labelled %.3f | %.0f ms/step (wait %.0f)\n", it + 1, sl / fmax(ns, 1), opt.lr, slab / fmax(ns, 1), (f2now() - t0) * 20, tw * 20);
+            printf("step %d: loss %.4f lr %.3g labelled %.3f | %.0f ms/step (wait %.0f) | rss %.0f MB, %d programs\n", it + 1, sl / fmax(ns, 1), opt.lr,
+                   slab / fmax(ns, 1), (f2now() - t0) * 20, tw * 20, f2rss(), nwc_jit_get_stats().programs);
             fflush(stdout);
             sl = slab = 0, ns = 0, tw = 0, t0 = f2now();
         }
+        if (leak && it + 1 == lk0 + leak) lkr = f2rss(), lkp = nwc_jit_get_stats().programs;   /* (after the warm-up steps: every graph seen) */
         if (VN && ((it + 1) % vevery == 0 || it + 1 == steps)) f2val(it + 1);
         if (((it + 1) % save == 0 || it + 1 == steps) && !dry) {   /* (no checkpoint from gpurun's dry pass: the real run would resume from it and train nothing) */
             char pth[1400];
@@ -479,9 +497,16 @@ int cmd_ft2(int argc, char **argv)
     atomic_store(&fstop, 1);
     pthread_mutex_lock(&fmu), pthread_cond_broadcast(&fcv2), pthread_mutex_unlock(&fmu);
     for (int i = 0; i < nw; i++) pthread_join(th[i], nullptr);
+    int lbad = 0;
+    if (leak && lkp) {   /* (--leak-check W: from step W on no new program, resident memory within 10 % + 64 MB) */
+        const double r1 = f2rss();
+        const int p1 = nwc_jit_get_stats().programs;
+        lbad = p1 > lkp || r1 > lkr * 1.10 + 64;
+        printf("mega ft2 leak check: steps %d..%d: programs %d -> %d, rss %.0f -> %.0f MB: %s\n", lk0 + leak, steps, lkp, p1, lkr, r1, lbad ? "FAIL" : "ok");
+    }
     nt_opt_free(&opt);
     nt_free_all();
-    return 0;
+    return lbad;
 }
 /* ---- mega ft2test --items TSV [--p 64] [--n 8] [--seed S]: the GPU-sample path's fixed source box (FD^3, the box at off, the
    lattice shifted) against the box at its own size (the lattice as made): aug2_apply's x, t, m equal on N deformed crops; and every
@@ -530,7 +555,7 @@ int cmd_ft2test(int argc, char **argv)
             for (int64_t i = 0; i < nn; i++) g0.lat[a * nn + i] = k.g.lat[a * nn + i] - (float)k.off[a];
         nt_step_begin();
         aug2_in ia = {.ct = nt_input(NT_U8, 3, k.d, k.ct), .tg = nt_input(NT_U8, 3, k.d, k.tg), .cf = k.cf ? nt_input(NT_U8, 3, k.d, k.cf) : nullptr,
-                      .irt = k.irt, .norm = {k.norm[0], k.norm[1], k.norm[2], k.norm[3]}};
+                      .irt = k.irt, .norm = {k.norm[0], k.norm[1], k.norm[2], k.norm[3]}, .flipped = k.flipped};
         f2t_run(&k, &g0, &ia, b[0], b[1], b[2]);
         /* (b) the step's way: FD^3 at off */
         const int64_t Dd[3] = {FD, FD, FD};
@@ -538,7 +563,7 @@ int cmd_ft2test(int argc, char **argv)
         if (k.cf) f2pad(k.cf, &k, FPAD[2]);
         nt_step_begin();
         aug2_in ib = {.ct = nt_input_ref(NT_U8, 3, Dd, FPAD[0]), .tg = nt_input_ref(NT_U8, 3, Dd, FPAD[1]), .cf = k.cf ? nt_input_ref(NT_U8, 3, Dd, FPAD[2]) : nullptr,
-                      .irt = k.irt, .norm = {k.norm[0], k.norm[1], k.norm[2], k.norm[3]}};
+                      .irt = k.irt, .norm = {k.norm[0], k.norm[1], k.norm[2], k.norm[3]}, .flipped = k.flipped};
         f2t_run(&k, &k.g, &ib, b[3], b[4], b[5]);
         double dm[3] = {0};
         int64_t nd[3] = {0};

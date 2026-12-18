@@ -63,9 +63,16 @@ typedef struct {
     nt valid;                      /* u8 P^3 (aug2_geo_sample's ovalid) or null: with g null or off, the mask is 0 where it is 0 */
     int irt;                       /* the item's target coding (mega ft's irt: 0 none, 1..255 -> 0..1) */
     double norm[4];                /* x = (clamp(ct, lo, hi) - a) b: net_norm_hist of the crop's histogram */
+    int flipped;                   /* 1: the caller applied aug2_flip_code's flip on the host (aug2_flip_u8 / aug2_flip_geo): none in the graph */
 } aug2_in;
+/* the crop's flip / transpose code (0..31; 0 with flips off). Flipping on the host keeps the step's graph one (the graph's flips are
+   32 programs): the P^3 u8 arrays with aug2_flip_u8, a deform's lattice with aug2_flip_geo (-1: its lattice is not a cube) */
+unsigned aug2_flip_code(const aug2_cfg *c, uint64_t seed);
+void aug2_flip_u8(uint8_t *v, int64_t P, unsigned code);
+int aug2_flip_geo(aug2_geo *g, unsigned code);
 /* x [1][1][P][P][P] (the normalised, augmented CT), t [1][1][P][P][P] (target), m [1][P][P][P] (mask: the target's validity,
-   the confidence, and inside the item); g null or off: the plain crop. Inside a step. */
+   the confidence, and inside the item); g null or off: the plain crop. Inside a step. Every per-crop value enters as an input, so
+   steps share their program (a few graphs: RandConv off or at a dilation, the deform on or off). */
 void aug2_apply(const aug2_cfg *c, uint64_t seed, const aug2_geo *g, int64_t P, const aug2_in *in, nt *x, nt *t, nt *m);
 
 /* mega aug2test [--dump DIR]: CPU-backend checks of the sampler against aug_lattice_box, determinism and net_norm_hist */
