@@ -53,7 +53,7 @@ CACHE = os.path.join(A.out, "sources.json")
 cached = {c["name"]: c for c in json.load(open(CACHE))} if os.path.exists(CACHE) else {}
 def add_src(name, v, ink, no, toks):
     if name in cached:
-        if cached[name]: src.append(cached[name])
+        if cached[name] and "k" in cached[name]: src.append(cached[name])   # (a skipped source is cached as {"name"} alone)
         return
     cached[name] = None
     sh = sheet_of(v); I = ink & sh
