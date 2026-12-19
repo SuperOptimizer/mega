@@ -29,7 +29,7 @@ import sr4pairs as S
 HELD = {"PHerc0814", "PHerc1667"}
 BS = 512
 UPN = 3   # (at most; OUT/uploads (1 if absent) is the number now: recon's dl.ash2txt uploads first, 1 stream while they run, main 12-19)
-HFP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hfput.sh")
+HFP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hfput2.sh")
 
 def cand(R, rng, want=96):
     """level-5 papyrus voxels (sr4pairs.level5_candidates' rule) from the NAS copy, else S3"""
