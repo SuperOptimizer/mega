@@ -49,6 +49,9 @@ for ln in open(ROOT + "/data/sslsources.tsv"):
     name, scroll, scan, um, level, url = f[0], f[1], f[2], float(f[3]), int(f[4]), f[6]
     zmax, zex0, zex1 = int(f[9]), int(f[10]), int(f[11])
     if level != 0 or not 7.5 <= um <= 9.5 or scroll in EXCL or scan in seen: continue
+    # (Paris 4: only 20260411134726, never p4h's z +-512 - as distill / sr4pairs / feed; none is 7.5-9.5 um today, 12-18)
+    if scroll == "PHercParis4" and scan != "20260411134726": continue
+    if scroll == "PHercParis4": zex0, zex1 = 50000, 65024 + 512   # (one range over the band and p4h: drops z 55000-64000 too)
     seen.add(scan); rows.append((scroll, scan, um, url, zmax, zex0, zex1))
 print(f"{len(rows)} scans", flush=True)
 tsv = open(OUT + "/regions.tsv", "a")
