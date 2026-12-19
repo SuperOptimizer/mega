@@ -450,7 +450,9 @@ int cmd_ft2(int argc, char **argv)
         FP = P;
         free(z.ct), free(z.tg), free(z.va);
     }
+    unet2_meta_pre();
     if (strcmp(init, "-") && nt_load(init)) return fprintf(stderr, "mega ft2: %s: cannot load\n", init), 1;
+    if (strcmp(init, "-") && unet2_meta_post("mega ft2: INIT", 0)) return 1;
     const int np = unet2_params(nullptr, nullptr);
     nt *p = malloc(sizeof *p * (size_t)np), *g = malloc(sizeof *g * (size_t)np);
     unet2_params(p, nullptr);
@@ -458,7 +460,12 @@ int cmd_ft2(int argc, char **argv)
     nt_opt_init(&opt, NT_ADAMW, np, p);
     opt.lr = lr0, opt.wd = 0.05;
     snprintf(d, sizeof d, "%s/last.nwc", out);
-    if (!access(d, R_OK) && nt_load_opt(d, &opt)) return fprintf(stderr, "mega ft2: %s: cannot resume\n", d), 1;
+    if (!access(d, R_OK)) {
+        unet2_meta_pre();
+        if (nt_load_opt(d, &opt)) return fprintf(stderr, "mega ft2: %s: cannot resume\n", d), 1;
+        if (unet2_meta_post("mega ft2: resume", 0)) return 1;
+    }
+    unet2_meta_tag();
     atomic_store(&fnext, (long long)opt.t * 2);
     printf("mega ft2: P %lld, %d rows (%s), init %s, %.2fM parameters, lr %.3g -> %.3g (warm-up %d), %d steps from %lld, geo %.2f aug %.2f,%.2f,%.2f,%.2f,%.2f\n",
            (long long)P, nr, FTSV, init, (double)unet2_count() / 1e6, lr0, lr1, warm, steps, (long long)opt.t, FC.geo_p, FC.int_p, FC.rc_p, FC.il_p, FC.inv_p, FC.blank_p);

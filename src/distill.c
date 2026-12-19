@@ -727,7 +727,12 @@ int cmd_distill(int argc, char **argv)
     nt_opt_init(&opt, NT_ADAMW, np, p);
     opt.lr = lr, opt.wd = 0.05;
     snprintf(d, sizeof d, "%s/last.nwc", out);
-    if (!access(d, R_OK) && nt_load_opt(d, &opt)) return fprintf(stderr, "mega distill: %s: cannot resume\n", d), 1;
+    if (!access(d, R_OK)) {
+        unet2_meta_pre();
+        if (nt_load_opt(d, &opt)) return fprintf(stderr, "mega distill: %s: cannot resume\n", d), 1;
+        if (unet2_meta_post("mega distill: resume", 0)) return 1;
+    }
+    unet2_meta_tag();
     if (wsm_load_torch(wsm) || dload(dvf)) return 1;   /* (the teachers' values again: a resumed file holds them too, as they were) */
     printf("mega distill: P %lld (teacher %lld^3 at 9.362 um, %lld^3 tokens), %.2fM student parameters, %d sources, lr %.3g, wh %.2f, %d steps from %lld, "
            "aug %.2f,%.2f,%.2f,%.2f,%.2f\n", (long long)P, (long long)T, (long long)(T / 8), (double)unet2_count() / 1e6, NDS, lr, wh, steps, (long long)opt.t,

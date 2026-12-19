@@ -17,7 +17,8 @@
    it lies in (4^3 fine voxels): a voxel's ink is the weighted mean over its fine voxels and the windows covering them.
    --cubes FILE: only the cores listed ("cz cy cx" core indices, one a line: tools/val.sh's INFER=infer2 lists those holding labelled
    surface points); the rest stay 0. A cube whose core is under 0.1% nonzero is skipped (0).
-   Precision: whatever the environment sets (one process: sr4 and mega2 alike); MEGA2_SLAB etc. as nt_mega2 reads them. */
+   Precision: whatever the environment sets (one process: sr4 and mega2 alike). MEGA2_SLAB (unet2's default 64) must be the checkpoint's
+   training slab (m2.meta.slab; refused otherwise, unet2_meta_post). */
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -374,7 +375,9 @@ int cmd_infer2(int argc, char **argv)
                                     nt_step_end();
                                     free(z8);
                                     if (nt_load(srck)) return fprintf(stderr, "mega infer2: %s: cannot load\n", srck), 1;
+                                    unet2_meta_pre();
                                     if (nt_load(ck)) return fprintf(stderr, "mega infer2: %s: cannot load\n", ck), 1;
+                                    if (unet2_meta_post("mega infer2", 0)) return 3;
                                     loaded = 1;
                                     printf("mega infer2: %d sr4 parameters, %.2fM mega2 parameters; first tile + window %.1f s (load + compile)\n", SP.n,
                                            (double)unet2_count() / 1e6, now() - t0);
@@ -455,10 +458,10 @@ int cmd_infer2(int argc, char **argv)
     const int m = snprintf(b, sizeof b,
                            "{\"ckpt\": \"%s\", \"sr4\": \"%s\", \"zarr\": \"%s\", \"origin\": [%lld, %lld, %lld], \"shape\": [%lld, %lld, %lld], \"cube\": %lld, "
                            "\"margin\": %lld, \"cube_max\": [%lld, %lld, %lld], \"rule_max\": %lld, \"p\": %lld, \"step\": %g, \"sr_tile\": %lld, \"sr_ov\": %lld, "
-                           "\"cubes\": %lld, \"skipped\": %lld, \"windows\": %lld, \"s\": %.1f}\n",
+                           "\"slab\": %d, \"cubes\": %lld, \"skipped\": %lld, \"windows\": %lld, \"s\": %.1f}\n",
                            ck, srck, zp, (long long)box[0], (long long)box[1], (long long)box[2], (long long)n[0], (long long)n[1], (long long)n[2], (long long)C,
                            (long long)M, (long long)cmax[0], (long long)cmax[1], (long long)cmax[2], (long long)CMAX, (long long)P, step, (long long)T,
-                           (long long)OV, (long long)ncube, (long long)nskip, (long long)nwin, now() - t0);
+                           (long long)OV, unet2_cfg()->slab, (long long)ncube, (long long)nskip, (long long)nwin, now() - t0);
     if (wfile(od, "infer.json", b, (size_t)m)) return 1;
     printf("mega infer2: %lld cubes (%lld skipped: no data), %lld sr4 tiles %.1f s, %lld mega2 windows %.1f s, cpu %.1f s; %.1f s in all; largest cube "
            "%lld x %lld x %lld <= %lld: window rule held\n", (long long)ncube, (long long)nskip, (long long)ntile, tsr, (long long)nwin, tm2, tcpu, now() - t0,

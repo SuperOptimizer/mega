@@ -18,4 +18,11 @@ int unet2_params(nt *p, const char **names);   /* the parameters made so far (nu
 int64_t unet2_count(void);                     /* their elements */
 /* u8 CT -> the net's input: z-scored by the foreground's (voxels > 0) mean and std (all voxels' if 1000 or fewer) */
 void unet2_norm(const uint8_t *u, int64_t n, float *dst);
+/* the training slab (MEGA2_SLAB: slab-local GroupNorms at level 0 - a change of the network) as checkpoint metadata, the persistent state
+   m2.meta.slab (main 12-18: train and infer at one slab). unet2_meta_pre() before an nt_load of a checkpoint; unet2_meta_post(what, train)
+   after: a tagged checkpoint whose slab is not this process's MEGA2_SLAB is refused (-1; MEGA2_SLAB_ANY=1: a warning only), an untagged one
+   warned of; train: the state then holds this run's slab (its checkpoints carry it). */
+void unet2_meta_pre(void);
+int unet2_meta_post(const char *what, int train);
+void unet2_meta_tag(void);   /* (a trainer: the state holds this run's slab, whatever was loaded) */
 #endif

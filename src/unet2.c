@@ -63,6 +63,9 @@ const nt_mega2_cfg *unet2_cfg(void)
         /* mega2's net (user 12-18: "just do the 32 width regardless"): full resolution at width 32, the learned per-channel scale
            (a385's job 908: better in every precision); MEGA2_WIDTHS / MEGA2_CSCALE set override */
         setenv("MEGA2_WIDTHS", "32,32,64,96,128,384", 0), setenv("MEGA2_CSCALE", "1", 0);
+        /* (slab 64 throughout - S1, ft2, infer2, val, P512 and P1024 alike: main 12-18; level 0's GroupNorms slab-local, so the slab is
+           part of the network: checkpoints carry it, m2.meta.slab; MEGA2_SLAB=0: whole windows) */
+        setenv("MEGA2_SLAB", "64", 0);
         nt_mega2_defaults(&c);
         const char *e = getenv("MEGA2_BLOCKS");
         if (e) c.blocks = atoi(e);
@@ -80,6 +83,34 @@ int unet2_params(nt *p, const char **names)
     return NREG;
 }
 int64_t unet2_count(void) { return NPAR; }
+static nt META;
+void unet2_meta_pre(void)
+{
+    if (!META) META = nt_state("m2.meta.slab", 1, (int64_t[]){1});
+    const float v = -1;
+    nt_param_set(META, &v);
+}
+int unet2_meta_post(const char *what, int train)
+{
+    if (!META) unet2_meta_pre();
+    float v;
+    nt_param_get(META, &v);
+    const int s = unet2_cfg()->slab, any = getenv("MEGA2_SLAB_ANY") && strcmp(getenv("MEGA2_SLAB_ANY"), "0");
+    if (v < 0) fprintf(stderr, "%s: untagged checkpoint (no m2.meta.slab): its training slab unknown; this run's MEGA2_SLAB %d\n", what, s);
+    else if ((int)v != s) {
+        fprintf(stderr, "%s: trained at MEGA2_SLAB=%d, this run %d: slab-local GroupNorms make that another network%s\n", what, (int)v, s,
+                any ? " (MEGA2_SLAB_ANY: going on)" : "; refused (set MEGA2_SLAB to match, or MEGA2_SLAB_ANY=1)");
+        if (!any) return -1;
+    }
+    if (train) unet2_meta_tag();
+    return 0;
+}
+void unet2_meta_tag(void)
+{
+    if (!META) META = nt_state("m2.meta.slab", 1, (int64_t[]){1});
+    const float w = (float)unet2_cfg()->slab;
+    nt_param_set(META, &w);
+}
 void unet2_norm(const uint8_t *u, int64_t n, float *dst)
 {
     double s = 0, q = 0, sa = 0, qa = 0;
