@@ -168,6 +168,54 @@ static int dbox(const char *url, const int64_t o[3], int64_t n, uint8_t *v)
     free(f.ks);
     return atomic_load(&f.bad) ? -1 : 0;
 }
+/* dbox in one curl process (--parallel, connections kept): a popen per chunk (two forks and a TLS handshake each) put the bank2 pod's
+   load at 340 with 48 workers and its S3 rate down 6x. tmp is a directory of the caller's; 0, or -1 */
+static int dbox1(const char *url, const int64_t o[3], int64_t n, uint8_t *v, const char *tmp)
+{
+    const int64_t a0 = o[0] / 128, a1 = (o[0] + n - 1) / 128, b0 = o[1] / 128, b1 = (o[1] + n - 1) / 128, c0 = o[2] / 128, c1 = (o[2] + n - 1) / 128;
+    char cfg[1300], cmd[1500], fn[1400], ln[1600];
+    snprintf(cfg, sizeof cfg, "%s/curl.cfg", tmp);
+    FILE *f = fopen(cfg, "w");
+    if (!f) return -1;
+    for (int64_t a = a0; a <= a1; a++)
+        for (int64_t b = b0; b <= b1; b++)
+            for (int64_t c = c0; c <= c1; c++)
+                fprintf(f, "url = \"%s/%lld/%lld/%lld\"\noutput = \"%s/%lld.%lld.%lld\"\n", url, (long long)a, (long long)b, (long long)c, tmp, (long long)a,
+                        (long long)b, (long long)c);
+    fclose(f);
+    memset(v, 0, (size_t)(n * n * n));
+    snprintf(cmd, sizeof cmd, "curl -s --parallel --parallel-max 16 --retry 3 -K '%s' -w '%%{http_code} %%{filename_effective}\\n'", cfg);
+    f = popen(cmd, "r");
+    if (!f) return -1;
+    static const size_t N = 128 * 128 * 128;
+    uint8_t *c = malloc(N);
+    int bad = 0, got = 0;
+    while (fgets(ln, sizeof ln, f)) {
+        int code = 0;
+        long long a, b, d;
+        if (sscanf(ln, "%d %1399s", &code, fn) != 2) continue;
+        const char *bn = strrchr(fn, '/');
+        if (!bn || sscanf(bn + 1, "%lld.%lld.%lld", &a, &b, &d) != 3) { bad = 1; continue; }
+        got++;
+        if (code == 404 || code == 403) { unlink(fn); continue; }
+        FILE *g = code == 200 ? fopen(fn, "rb") : nullptr;
+        const size_t r = g ? fread(c, 1, N, g) : 0;
+        if (g) fclose(g);
+        unlink(fn);
+        if (r != N) { bad = 1; continue; }
+        dbytes += (long long)N;
+        for (int64_t z = 0; z < 128; z++)
+            for (int64_t y = 0; y < 128; y++) {
+                const int64_t gz = a * 128 + z - o[0], gy = b * 128 + y - o[1], gx = d * 128 - o[2];
+                if (gz < 0 || gz >= n || gy < 0 || gy >= n) continue;
+                for (int64_t x = 0; x < 128; x++)
+                    if (gx + x >= 0 && gx + x < n) v[(gz * n + gy) * n + gx + x] = c[(z * 128 + y) * 128 + x];
+            }
+    }
+    pclose(f);
+    free(c);
+    return bad || got != (int)((a1 - a0 + 1) * (b1 - b0 + 1) * (c1 - c0 + 1)) ? -1 : 0;
+}
 static int djson_shape(const char *url, int64_t shp[3])
 {
     char cmd[1200], buf[4096];
@@ -467,7 +515,11 @@ static void *dbank_make_w(void *arg)
             /* (S3 answers some chunks with errors under ~128 curls (8% of blocks on the first pod): 5 tries, backing off; a block that
                still fails goes to drop.txt as "fetch", so its shard completes and a later pass can take it) */
             int fb = 1;
-            for (int t = 0; t < 5 && (fb = dbox(DS[si].url, DPR[i].o, DBH, v)); t++) sleep((unsigned)(10 * (t + 1)));
+            char tmp[1300];
+            snprintf(tmp, sizeof tmp, "%s/.f%05d", DBANK, k);
+            mkdir(tmp, 0755);
+            for (int t = 0; t < 5 && (fb = dbox1(DS[si].url, DPR[i].o, DBH, v, tmp)); t++) sleep((unsigned)(10 * (t + 1)));
+            snprintf(q, sizeof q, "%s/curl.cfg", tmp), unlink(q), rmdir(tmp);
             int64_t nz = 0;
             if (!fb) {
                 dblocks++;
