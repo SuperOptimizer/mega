@@ -15,6 +15,7 @@ EVAL = [((64512, 15360, 15872), (65024, 15872, 16384)), ((50000, 0, 0), (55000, 
 R = 2.403 / 9.362
 
 def near(lo, hi, g):
+    if os.environ.get("MEGA_P4HOLD", "0") != "1": return False   # (user 12-18: only the reserved third is held out; MEGA_P4HOLD=1 the old rule)
     return any(all(lo[a] < e1[a] + g and hi[a] > e0[a] - g for a in range(3)) for e0, e1 in EVAL)
 
 def zwrite(path, a):

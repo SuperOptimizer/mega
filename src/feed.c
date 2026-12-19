@@ -44,6 +44,11 @@
 #include <zstd.h>
 #include "mega.h"
 
+/* MEGA_P4HOLD=1: the old Paris 4 hold-outs (its other scans, the harness band = sslsources zex, p4h's z +-512). Default off: user
+   12-18, "lets only hold out the 1/3 of the ink prize scrolls. literally everything else is fair game" - the reserved third
+   (build/reserved -r, zmax) is the only exclusion; Paris 4 scores are optimistic. */
+static int p4hold(void) { static int v = -1; if (v < 0) { const char *e = getenv("MEGA_P4HOLD"); v = e && *e == '1'; } return v; }
+
 enum { G = 192, LC = 96, PT = 8, NTOK = (G / PT) * (G / PT) * (G / PT), FS = 64, UF = 4, US = FS * UF, NLOC = 4, BLK = 384,
        UPO = 64, JIT = 16, NOISE = 128 };
 #define VS 9.362
@@ -214,7 +219,7 @@ static int load_sources(const char *path)
             return fprintf(stderr, "mega feed: %s: bad line: %s", path, ln), fclose(f), -1;
         /* (the p4h / harness rule covers Paris 4's physical region: its other scans are out wholly until registered to
            20260411134726, as distill and tools/sr4pairs.py; main 12-18) */
-        if (!strcmp(s.scroll, "PHercParis4") && strcmp(s.scan, "20260411134726")) continue;
+        if (p4hold() && !strcmp(s.scroll, "PHercParis4") && strcmp(s.scan, "20260411134726")) continue;
         long long a, b, c;
         if (sscanf(zyx, "%lld,%lld,%lld", &a, &b, &c) != 3) return fclose(f), -1;
         s.shp[0] = a, s.shp[1] = b, s.shp[2] = c, s.zmax = zmax, s.zex0 = z0, s.zex1 = z1, s.fine = fine, s.Lf = Lf;
@@ -364,9 +369,9 @@ static blk_t *new_block(uint64_t *rng)
         if (zlim < 0 || s->shp[1] < BLK || s->shp[2] < BLK) { s->w = 0; continue; }
         int64_t o[3] = {(int64_t)(ur(rng) * zlim), (int64_t)(ur(rng) * (double)(s->shp[1] - BLK)), (int64_t)(ur(rng) * (double)(s->shp[2] - BLK))};
         const int64_t z0l0 = o[0] << s->L, z1l0 = (o[0] + BLK) << s->L;
-        if (z1l0 > s->zmax || (s->zex1 > s->zex0 && z1l0 > s->zex0 && z0l0 < s->zex1)) continue;
+        if (z1l0 > s->zmax || (p4hold() && s->zex1 > s->zex0 && z1l0 > s->zex0 && z0l0 < s->zex1)) continue;
         /* (and p4h's z, 64512-65024 of that scan, +-512: sslsources' zex is the harness band only) */
-        if (!strcmp(s->scroll, "PHercParis4") && z1l0 > 64512 - 512 && z0l0 < 65024 + 512) continue;
+        if (p4hold() && !strcmp(s->scroll, "PHercParis4") && z1l0 > 64512 - 512 && z0l0 < 65024 + 512) continue;
         /* papyrus: the footprint at level Lo at least half nonzero */
         const int64_t fo[3] = {o[0] >> dl, o[1] >> dl, o[2] >> dl}, fn = BLK >> dl, fnn[3] = {fn, fn, fn};
         if (fetch(s, Lo, fo, fnn, nullptr, nullptr) < 0) continue;

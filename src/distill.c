@@ -178,6 +178,10 @@ static int djson_shape(const char *url, int64_t shp[3])
     if (!p || !(p = strchr(p, '['))) return -1;
     return sscanf(p, "[ %lld , %lld , %lld", (long long *)&shp[0], (long long *)&shp[1], (long long *)&shp[2]) == 3 ? 0 : -1;
 }
+/* MEGA_P4HOLD=1: the old Paris 4 hold-outs (its other scans, the harness band = sslsources zex, p4h's z +-512). Default off: user
+   12-18, "lets only hold out the 1/3 of the ink prize scrolls. literally everything else is fair game" - the reserved third
+   (build/reserved -r, zmax) is the only exclusion; Paris 4 scores are optimistic. */
+static int p4hold(void) { static int v = -1; if (v < 0) { const char *e = getenv("MEGA_P4HOLD"); v = e && *e == '1'; } return v; }
 /* reserved -r on a level-0 box, logged; 1 ok */
 static int dreserved_ok(const dsrc *s, const int64_t b0[3], const int64_t b1[3])
 {
@@ -202,7 +206,7 @@ static int dsources(const char *path)
         if (k < 13 || strcmp(fld[12], "1") || atof(fld[3]) < 1.0) continue;
         /* (the p4h / harness rule protects Paris 4's physical region, so every scan imaging it: the other Paris 4 scans are out
            wholly until they are registered to 20260411134726 - then their registered z ranges instead; main, 12-18) */
-        if (!strncmp(fld[0], "PHercParis4-", 12) && strcmp(fld[0], "PHercParis4-20260411134726")) continue;
+        if (p4hold() && !strncmp(fld[0], "PHercParis4-", 12) && strcmp(fld[0], "PHercParis4-20260411134726")) continue;
         DS = realloc(DS, sizeof *DS * (size_t)(NDS + 1));
         dsrc *s = &DS[NDS];
         memset(s, 0, sizeof *s);
@@ -337,10 +341,10 @@ static int dblock(int held, uint64_t *r, int *si, int64_t o[3], uint8_t *v)
         }
         if (o[0] < 0 || o[1] < 0 || o[2] < 0) continue;
         const int64_t b0[3] = {o[0] * L0, o[1] * L0, o[2] * L0}, b1[3] = {(o[0] + DBH) * L0, (o[1] + DBH) * L0, (o[2] + DBH) * L0};
-        if (b1[0] > s->zmax || (s->zex1 > 0 && b1[0] > s->zex0 && b0[0] < s->zex1)) continue;
+        if (b1[0] > s->zmax || (p4hold() && s->zex1 > 0 && b1[0] > s->zex0 && b0[0] < s->zex1)) continue;
         /* (and the p4h ink-eval box's z, 64512-65024 of that scan, with tools/p4native.py's 512 guard: sslsources' zex is the
            harness band only, so distill could read p4h's CT - found 12-18) */
-        if (strstr(s->name, "PHercParis4-20260411134726") && b1[0] > 64512 - 512 && b0[0] < 65024 + 512) continue;
+        if (p4hold() && strstr(s->name, "PHercParis4-20260411134726") && b1[0] > 64512 - 512 && b0[0] < 65024 + 512) continue;
         if (!dreserved_ok(s, b0, b1)) continue;
         if (dbox(s->url, o, DBH, v)) continue;
         int64_t nz = 0;

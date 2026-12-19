@@ -42,6 +42,11 @@ def otsu(v):
     with np.errstate(divide="ignore", invalid="ignore"): s = (mt * w0 / w0[-1] - m0) ** 2 / (w0 * w1)
     return c[int(np.nanargmax(s))]
 
+# MEGA_P4HOLD=1: the old Paris 4 hold-outs (its other scans, the harness band = sslsources zex, p4h's z +-512). Default off: user
+# 12-18, "lets only hold out the 1/3 of the ink prize scrolls. literally everything else is fair game" - the reserved third
+# (build/reserved -r, zmax) is the only exclusion; Paris 4 scores are optimistic.
+P4HOLD = os.environ.get("MEGA_P4HOLD", "0") == "1"
+
 rows, seen = [], set()
 for ln in open(ROOT + "/data/sslsources.tsv"):
     if ln.startswith("#") or not ln.strip(): continue
@@ -50,8 +55,9 @@ for ln in open(ROOT + "/data/sslsources.tsv"):
     zmax, zex0, zex1 = int(f[9]), int(f[10]), int(f[11])
     if level != 0 or not 7.5 <= um <= 9.5 or scroll in EXCL or scan in seen: continue
     # (Paris 4: only 20260411134726, never p4h's z +-512 - as distill / sr4pairs / feed; none is 7.5-9.5 um today, 12-18)
-    if scroll == "PHercParis4" and scan != "20260411134726": continue
-    if scroll == "PHercParis4": zex0, zex1 = 50000, 65024 + 512   # (one range over the band and p4h: drops z 55000-64000 too)
+    if P4HOLD and scroll == "PHercParis4" and scan != "20260411134726": continue
+    if not P4HOLD: zex0 = zex1 = 0
+    elif scroll == "PHercParis4": zex0, zex1 = 50000, 65024 + 512   # (one range over the band and p4h: drops z 55000-64000 too)
     seen.add(scan); rows.append((scroll, scan, um, url, zmax, zex0, zex1))
 print(f"{len(rows)} scans", flush=True)
 tsv = open(OUT + "/regions.tsv", "a")
