@@ -301,13 +301,18 @@ void aug2_apply(const aug2_cfg *c, uint64_t seed, const aug2_geo *g, int64_t P, 
         nt gn = nt_mul(nt_sqrt(nt_muls(nt_log(u1), -2)), nt_cos(nt_muls(u2, 2 * M_PI)));
         x = nt_add(nt_add(nt_mul(nt_add(x, nt_mul(nt_square(x), a2_s(gk))), a2_s(ca)), a2_s(cb)), nt_mul(gn, a2_s(sd)));
     }
-    if (a2_u(&r) < c->rc_p) {   /* RandConv: a random 3^3 kernel at dilation rc_dlo..rc_dhi, rescaled to the crop's mean / sd, blended */
-        float k[27];
-        double kn = 0, kv[27];
-        for (int i = 0; i < 27; i++) kv[i] = a2_g(&r), kn += kv[i] * kv[i];
-        for (int i = 0; i < 27; i++) k[i] = (float)(kv[i] / sqrt(kn));
-        const int dl = c->rc_dlo + (int)(a2_rng(&r) % (uint64_t)(c->rc_dhi - c->rc_dlo + 1));
-        const double al = a2_u(&r);
+    if (c->rc_p > 0) {   /* RandConv: a random 3^3 kernel at dilation rc_dlo..rc_dhi, rescaled to the crop's mean / sd, blended. Off, it
+                            runs at its identity (blend 1, a centre tap, rc_dlo), so on and off are one graph: one program, not two, per dilation */
+        float k[27] = {[13] = 1};
+        int dl = c->rc_dlo;
+        double al = 1;
+        if (a2_u(&r) < c->rc_p) {
+            double kn = 0, kv[27];
+            for (int i = 0; i < 27; i++) kv[i] = a2_g(&r), kn += kv[i] * kv[i];
+            for (int i = 0; i < 27; i++) k[i] = (float)(kv[i] / sqrt(kn));
+            dl = c->rc_dlo + (int)(a2_rng(&r) % (uint64_t)(c->rc_dhi - c->rc_dlo + 1));
+            al = a2_u(&r);
+        }
         nt w = nt_input(NT_F32, 5, (int64_t[]){1, 1, 3, 3, 3}, k);
         nt xp = a2_pad_edge(x, dl);
         nt y = nt_conv(xp, w, nullptr, nullptr, (int[]){dl, dl, dl}, 1);
@@ -706,6 +711,16 @@ int cmd_aug2test(int argc, char **argv)
         for (uint64_t sd = 2; sd < 14; sd++) a2_run(&ca, sd, nullptr, P, Pd, rc, rl, rv, x, t, m);
         a2_flipped = 0;
         a2_check(nwc_jit_get_stats().programs == p0, "12 crops, all but RandConv on at .5, host flips: new programs", nwc_jit_get_stats().programs - p0);
+    {   /* RandConv on and off at one dilation: one program (12-18: off was its own graph, a distill variant built at ~25 s each) */
+        ca = aug2_cfg_default();
+        ca.int_p = ca.il_p = ca.inv_p = ca.blank_p = 0, ca.rc_p = .5f, ca.rc_dlo = ca.rc_dhi = 2;
+        a2_flipped = 1;
+        a2_run(&ca, 1, nullptr, P, Pd, rc, rl, rv, x, t, m);
+        const int p0 = nwc_jit_get_stats().programs;
+        for (uint64_t sd = 2; sd < 14; sd++) a2_run(&ca, sd, nullptr, P, Pd, rc, rl, rv, x, t, m);
+        a2_flipped = 0;
+        a2_check(nwc_jit_get_stats().programs == p0, "12 crops, RandConv on at .5 at one dilation: new programs", nwc_jit_get_stats().programs - p0);
+    }
     }
     if (dump) {
         float *rf = malloc(sizeof *rf * (size_t)n);
