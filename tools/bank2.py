@@ -1,6 +1,6 @@
 """bank2.py: mega2's second distillation block bank (user 12-19: ~10x bank1, every eligible fine scan, no scroll over ~10%).
 
-  bank2.py plan OUT [--per-scroll N (2000)] [--held N (500)] [--seed S (2)]
+  bank2.py plan OUT [--per-scroll N (2000)] [--held N (500)] [--seed S (2)] [--block B (512; a multiple of 128)]
   bank2.py build OUT [--workers W (8)] [--shard N (500)] [--ahead K (5)] [--up REPO:PREFIX (verditelabs/mega-distill:d2/bank2)]
                      [--kmin K0 --kmax K1 (whole shards: this builder's share of the plan)]
 
@@ -227,7 +227,9 @@ def cmd_build(out, workers, shard, ahead, up, kmin, kmax):
 if __name__ == "__main__":
     a = sys.argv[1:]
     def opt(k, d): return a[a.index(k) + 1] if k in a else d
-    if a[:1] == ["plan"]: cmd_plan(a[1], int(opt("--per-scroll", 2000)), int(opt("--held", 500)), int(opt("--seed", 2)))
+    if a[:1] == ["plan"]:
+        BS = int(opt("--block", 512)); assert BS % 128 == 0, BS
+        cmd_plan(a[1], int(opt("--per-scroll", 2000)), int(opt("--held", 500)), int(opt("--seed", 2)))
     elif a[:1] == ["build"]: cmd_build(a[1], int(opt("--workers", 8)), int(opt("--shard", 500)), int(opt("--ahead", 5)),
                                        opt("--up", "verditelabs/mega-distill:d2/bank2"), int(opt("--kmin", 0)), int(opt("--kmax", 0)))
     else: sys.exit(__doc__)
