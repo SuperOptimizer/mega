@@ -267,3 +267,46 @@ void scanstat_unfield_f32(const scanstat *s, int64_t sh0, const int64_t o[3], co
                 if (*p > 0) *p = fminf(fmaxf(*p / scanstat_field(s, sh0, (double)(o[0] + z), (double)(o[1] + y), (double)(o[2] + x)), 1), 255);
             }
 }
+/* mega wscan ZARR [UM (9.362)]: ZARR.wscan.txt from the array ITSELF, for an item that is its whole scan and has no open-data pyramid
+   (the harness fragments frag5 / frag6: 7.91 um scans resampled to 9.362): bankstat.py's statistics computed alike - the array
+   mean-pooled by 2^L (L: UM 2^L nearest 37.45 um; the open-data pyramids are 2^3 means, checked 12-19), Otsu over the pooled voxels
+   > 0, the papyrus mu / sd; mode "self" */
+int cmd_wscan(int argc, char **argv)
+{
+    if (argc < 3) return fprintf(stderr, "usage: mega wscan ZARR [UM (9.362)]\n"), 2;
+    const double um = argc > 3 ? atof(argv[3]) : 9.362;
+    int L = 0;
+    for (int l = 1; l < 6; l++)
+        if (fabs(log(um * (1 << l) / 37.45)) < fabs(log(um * (1 << L) / 37.45))) L = l;
+    const int64_t B = (int64_t)1 << L;
+    nt_arr *a = nt_arr_open(argv[2]);
+    if (!a) return fprintf(stderr, "mega wscan: %s: cannot open\n", argv[2]), 1;
+    int64_t sh[3];
+    nt_arr_shape(a, sh);
+    const int64_t n1 = sh[1] / B, n2 = sh[2] / B, nsl = sh[1] * sh[2] * B;
+    float *buf = malloc(sizeof *buf * (size_t)nsl);
+    double *acc = malloc(sizeof *acc * (size_t)(n1 * n2));
+    int64_t h[256] = {0};
+    for (int64_t z = 0; z + B <= sh[0]; z += B) {
+        if (nt_arr_read(a, (int64_t[]){z, 0, 0, B, sh[1], sh[2]}, NT_D_F32, buf)) return fprintf(stderr, "mega wscan: read failed\n"), 1;
+        memset(acc, 0, sizeof *acc * (size_t)(n1 * n2));
+        for (int64_t dz = 0; dz < B; dz++)
+            for (int64_t y = 0; y < n1 * B; y++)
+                for (int64_t x = 0; x < n2 * B; x++) acc[(y / B) * n2 + x / B] += buf[(dz * sh[1] + y) * sh[2] + x];
+        for (int64_t i = 0; i < n1 * n2; i++) h[(int)fmin(fmax(nearbyint(acc[i] / (double)(B * B * B)), 0), 255)]++;
+    }
+    free(buf), free(acc);
+    const int t = otsu(h);
+    double s = 0, q = 0, k = 0;
+    for (int v = t + 1; v < 256; v++) s += (double)h[v] * v, q += (double)h[v] * v * v, k += (double)h[v];
+    if (k < 1e5) return fprintf(stderr, "mega wscan: %s: %.0f papyrus voxels: too few\n", argv[2], k), 1;
+    const double mu = s / k, sd = sqrt(fmax(q / k - mu * mu, 1e-12));
+    char p[PATH_MAX + 32];
+    snprintf(p, sizeof p, "%s.wscan.txt", argv[2]);
+    FILE *f = fopen(p, "w");
+    if (!f) return fprintf(stderr, "mega wscan: cannot write %s\n", p), 1;
+    fprintf(f, "wscan 1 %.9g %.9g self self\n", mu, sd);
+    fclose(f);
+    printf("mega wscan: %s: level %d (%.1f um), papyrus > %d mu %.2f sd %.2f (%.0f pooled voxels) -> %s\n", argv[2], L, um * (double)B, t, mu, sd, k, p);
+    return 0;
+}

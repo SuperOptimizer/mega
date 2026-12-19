@@ -1628,6 +1628,7 @@ int main(int argc, char **argv)
         if (argc >= 6) printf("field at %s %s %s: %.4f\n", argv[3], argv[4], argv[5], (double)scanstat_field(&s, sh[0], atof(argv[3]), atof(argv[4]), atof(argv[5])));
         return 0;
     }
+    if (argc >= 2 && !strcmp(argv[1], "wscan")) return cmd_wscan(argc, argv);   /* (mega wscan ZARR [UM]: ZARR.wscan.txt from the array itself) */
     if (argc >= 2 && !strcmp(argv[1], "cmp")) return cmd_cmp(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "box")) return cmd_box(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "bench")) return cmd_bench(argc, argv);
