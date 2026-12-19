@@ -803,7 +803,7 @@ int cmd_distill(int argc, char **argv)
     unet2_prec_defaults();
     if (argc < 4) return fprintf(stderr, "usage: mega distill WSM.pt.zst OUTDIR [--p P] [--steps N] [--lr LR] [--workers W] [--block BH] [--reuse R] [--sources TSV] [--log LOG] [--wh WH] [--eval E] [--aug I,R,L,V,B] [--dv DV.pt.zst] [--wdv W] [--save S (2000)]\n"), 2;
     const char *wsm = argv[2], *out = argv[3], *srcs = "data/sslsources.tsv", *dvf = nullptr;
-    int steps = 20000, nw = 4, ev = 500, prep = 0, sv = 2000, nhf = 64, evonly = 0;
+    int steps = 20000, nw = 4, ev = 500, prep = 0, nviews = 0, sv = 2000, nhf = 64, evonly = 0;
     snprintf(DCACHE, sizeof DCACHE, "%s/cache", argv[3]);
     double lr = 3e-4, wh = 1, wdv = 1;
     uint64_t seed = 1;
@@ -829,6 +829,7 @@ int cmd_distill(int argc, char **argv)
         else if (!strcmp(a, "--seed")) seed = strtoull(v, nullptr, 10);
         else if (!strcmp(a, "--cache")) snprintf(DCACHE, sizeof DCACHE, "%s", v);
         else if (!strcmp(a, "--prep")) prep = atoi(v);
+        else if (!strcmp(a, "--views")) nviews = atoi(v);
         else if (!strcmp(a, "--blocks")) snprintf(DBANK, sizeof DBANK, "%s", v);
         else if (!strcmp(a, "--make-blocks")) DMK_N = atoi(v);
         else if (!strcmp(a, "--make-plan")) snprintf(DPLAN, sizeof DPLAN, "%s", v);
@@ -874,6 +875,31 @@ int cmd_distill(int argc, char **argv)
         return 0;
     }
     if (*DBANK && dbank_load()) return 1;
+    if (nviews > 0) {   /* (--views N: N training views (block + views a / b) made on the CPU and timed, no GPU: a bank's loader check) */
+        uint8_t *v = malloc((size_t)(DBH * DBH * DBH)), *a = malloc((size_t)(DP * DP * DP)), *b = malloc((size_t)(DT * DT * DT));
+        float *af = malloc(sizeof *af * (size_t)(DP * DP * DP)), *bf = malloc(sizeof *bf * (size_t)(DT * DT * DT)), *tmp = malloc(sizeof *tmp * (size_t)DBH);
+        uint64_t r = 0x5eed1234ull + (uint64_t)seed;
+        int got = 0, fails = 0;
+        double tb = 0, tv = 0;
+        for (int i = 0; i < nviews; i++) {
+            int si = -1;
+            double t0 = now();
+            if (dblock(i % 8 == 0, &r, &si, (int64_t[3]){0}, v)) { fails++; continue; }
+            double t1 = now();
+            int ok = -1;
+            for (int t = 0; t < 8 && ok; t++) ok = dviews(v, DS[si].hum, &r, a, b, af, bf, tmp);
+            double t2 = now();
+            tb += t1 - t0, tv += t2 - t1;
+            int64_t nz = 0;
+            for (int64_t j = 0; j < DP * DP * DP; j++) nz += a[j] != 0;
+            printf("mega distill: view %d: %s (%s): %s, view a %.0f%% nonzero, block %.2f s, views %.2f s\n", i, DS[si].name, i % 8 == 0 ? "held" : "train",
+                   ok ? "no view" : "ok", 100.0 * (double)nz / (double)(DP * DP * DP), t1 - t0, t2 - t1);
+            got += !ok;
+        }
+        printf("mega distill: --views %d: %d made, %d without a block; mean block read %.2f s, views %.2f s (one CPU thread)\n", nviews, got, fails,
+               tb / (nviews - fails > 0 ? nviews - fails : 1), tv / (nviews - fails > 0 ? nviews - fails : 1));
+        return got > 0 ? 0 : 1;
+    }
     setenv("MEGA_BASE", "wsm2", 1);
     mega_set_base(wsm);
     const int64_t P = DP, T = DT, P3 = P * P * P, T3 = T * T * T;
