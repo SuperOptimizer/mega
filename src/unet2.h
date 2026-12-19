@@ -25,4 +25,15 @@ void unet2_norm(const uint8_t *u, int64_t n, float *dst);
 void unet2_meta_pre(void);
 int unet2_meta_post(const char *what, int train);
 void unet2_meta_tag(void);   /* (a trainer: the state holds this run's slab, whatever was loaded) */
+/* umbilicus input channels (MEGA2_UMB=1, user 12-18 "an umbilicus is allowed"): x gains 3 channels, the unit vector (z, y, x in the
+   crop's axes) from the crop's centre toward the umbilicus axis, perpendicular to the scan's z, constant over the crop (crops are
+   ~0.6 mm, the umbilicus mm to cm away); zeros: unknown (fragments, no sidecar, the 20 % dropout). The first conv's weight is then
+   concat(m2.<stem> [w][1][k^3], m2.umb.<stem> [w][3][k^3], zero at init), so a Cin=1 checkpoint (S1) loads unchanged.
+   The umbilicus of an array: ZARR.umb.txt, "z y x" lines in the array's own voxel frame (tools/umbside.py), sorted by z. */
+int unet2_umb(void);                         /* MEGA2_UMB */
+typedef struct { int n; double *z, *y, *x; } umb_line;
+int umb_load(const char *zarr, umb_line *u);   /* 0 with u->n > 1 when ZARR.umb.txt is there, else u->n 0 (absent: zeros) */
+void umb_vec(const umb_line *u, double cz, double cy, double cx, float v[3]);   /* the unit vector at (cz, cy, cx); zeros if absent */
+void umb_flip(float v[3], unsigned code);    /* as aug2_flip_code's flip of the crop: transpose y x (8), z y (16), then flips z y x (1 2 4) */
+nt umb_input(const float v[3], int64_t P, nt x);   /* x [1][1][P^3] -> [1][4][P^3] with v broadcast */
 #endif

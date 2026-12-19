@@ -186,6 +186,14 @@ static int64_t wnorm(const uint8_t *u, int64_t P, float *d, int scn, double mu2,
     par_for_z(P, wlut_range, &j);
     return nz;
 }
+/* MEGA2_UMB: the umbilicus channels on a window (zeros: none, or the compile windows) */
+static umb_line UMB;
+static nt i2x(nt x, int64_t P, const float *v)
+{
+    if (!unet2_umb()) return x;
+    static const float z[3] = {0, 0, 0};
+    return umb_input(v ? v : z, P, x);
+}
 static int64_t *starts(int64_t len, int64_t tile, int64_t stride, int *n)   /* (scrollsr's tile starts) */
 {
     int64_t *s = malloc(sizeof *s * (size_t)(len / stride + 3));
@@ -361,9 +369,9 @@ int cmd_infer2(int argc, char **argv)
         char cfg[2048], cp[1100];
         const char *e1 = getenv("MEGA_SCANNORM"), *e2 = getenv("MEGA_NORM_FIELD"), *e3 = getenv("MEGA2_PREC"), *e4 = getenv("MEGA2_SLAB");
         const int cl = snprintf(cfg, sizeof cfg, "ckpt %s\nsr4 %s\nzarr %s\nbox %lld %lld %lld %lld %lld %lld\ncube %lld margin %lld p %lld step %g sr %lld %lld\n"
-                                "MEGA_SCANNORM %s MEGA_NORM_FIELD %s MEGA2_PREC %s MEGA2_SLAB %s\n", ck, srck, zp, (long long)box[0], (long long)box[1],
+                                "MEGA_SCANNORM %s MEGA_NORM_FIELD %s MEGA2_PREC %s MEGA2_SLAB %s MEGA2_UMB %d\n", ck, srck, zp, (long long)box[0], (long long)box[1],
                                 (long long)box[2], (long long)n[0], (long long)n[1], (long long)n[2], (long long)C, (long long)M, (long long)P, step,
-                                (long long)T, (long long)OV, e1 ? e1 : "-", e2 ? e2 : "-", e3 ? e3 : "-", e4 ? e4 : "-");
+                                (long long)T, (long long)OV, e1 ? e1 : "-", e2 ? e2 : "-", e3 ? e3 : "-", e4 ? e4 : "-", unet2_umb());
         snprintf(cp, sizeof cp, "%s/cfg", pd);
         FILE *f = fopen(cp, "rb");
         if (f) {
@@ -383,6 +391,10 @@ int cmd_infer2(int argc, char **argv)
     scanstat ss;
     const int SCN = scanstat_on(), FLD = scanstat_field_on();
     const int SERN = getenv("MEGA_I2_SERNORM") && atoi(getenv("MEGA_I2_SERNORM"));
+    if (unet2_umb()) {
+        umb_load(zp, &UMB);
+        printf("mega infer2: umbilicus channels (MEGA2_UMB): %s\n", UMB.n ? "from ZARR.umb.txt" : "none for this array (zeros)");
+    }
     double OM = 0, OSD = 1, MU2 = 0, SD2 = 1;
     if ((SCN || FLD) && scanstat_get(a, zp, &ss)) return 1;
     if (SCN) {
@@ -396,7 +408,7 @@ int cmd_infer2(int argc, char **argv)
         float *zf = nt_host_alloc(sizeof(float) * (size_t)P3);
         unet2_norm(z8, P3, zf);
         nt_mega2_out mo;
-        nt_out(nt_sum_all(unet2_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, P, P, P}, zf), &mo)), yw);
+        nt_out(nt_sum_all(unet2_forward(i2x(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, P, P, P}, zf), P, nullptr), &mo)), yw);
         nt_step_end();
         free(z8);
         if (nt_load(srck)) return fprintf(stderr, "mega infer2: %s: cannot load\n", srck), 1;
@@ -545,7 +557,7 @@ int cmd_infer2(int argc, char **argv)
                                     float *zf = nt_host_alloc(sizeof(float) * (size_t)P3);
                                     unet2_norm(z8, P3, zf);
                                     nt_mega2_out mo;
-                                    nt_out(nt_sum_all(unet2_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, P, P, P}, zf), &mo)), yw);
+                                    nt_out(nt_sum_all(unet2_forward(i2x(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, P, P, P}, zf), P, nullptr), &mo)), yw);
                                     nt_step_end();
                                     free(z8);
                                     if (nt_load(srck)) return fprintf(stderr, "mega infer2: %s: cannot load\n", srck), 1;
@@ -605,7 +617,10 @@ int cmd_infer2(int argc, char **argv)
                             const double ts = now();
                             nt_step_begin();
                             nt_mega2_out mo;
-                            nt h = unet2_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, P, P, P}, xw), &mo);
+                            float uv[3] = {0, 0, 0};   /* (MEGA2_UMB: the umbilicus at the window's centre, in the array's 9 um voxels) */
+                            if (UMB.n) umb_vec(&UMB, (double)c0[0] + ((double)o[0] + 0.5 * (double)P) / 4, (double)c0[1] + ((double)o[1] + 0.5 * (double)P) / 4,
+                                               (double)c0[2] + ((double)o[2] + 0.5 * (double)P) / 4, uv);
+                            nt h = unet2_forward(i2x(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, P, P, P}, xw), P, uv), &mo);
                             nt_out(nt_sigmoid(nt_slice(h, (int64_t[]){0, U2_INK, 0, 0, 0}, (int64_t[]){1, U2_INK + 1, P, P, P})), yw);
                             nt_step_end();
                             tw += now() - ts, nwin++;

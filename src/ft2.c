@@ -31,15 +31,17 @@ typedef struct {
     int64_t sh[3], lo[3], hi[3];   /* (crops inside [lo, hi): the 9th column's box, else the whole array) */
     double w;
     int irt;
+    umb_line umb;      /* MEGA2_UMB: the item's umbilicus (ZARR.umb.txt; none: zeros) */
     int hasn;          /* snorm: the item's whole-scan papyrus statistics as f2norm's affine (scanstat.c; MEGA_SCANNORM=0: per crop) */
     double snorm[4];
 } f2row;
-typedef struct { uint8_t *ct, *tg, *cf, *va; double norm[4], lab; int irt; uint64_t seed; int row; aug2_geo g; int64_t d[3], off[3]; int flipped; } f2crop;   /* (flipped: aug2_flip_code's flip done here, on the host) */   /* (g.on with va null: the source box [d], sampled on the GPU) */
+typedef struct { uint8_t *ct, *tg, *cf, *va; double norm[4], lab; int irt; uint64_t seed; int row; aug2_geo g; int64_t d[3], off[3]; int flipped; float umb[3]; } f2crop;   /* (flipped: aug2_flip_code's flip done here, on the host) */   /* (g.on with va null: the source box [d], sampled on the GPU) */
 static f2row *FR;
 static int NFR;
 static char FTSV[1024];
 static int64_t FP = 256;
 static aug2_cfg FC;
+static double FUD = 0.2;   /* (MEGA2_UMB: the umbilicus channels' dropout, MEGA2_UMB_DROP; 0 for the --val crops) */
 static uint64_t FSEED = 1;
 static int FGPU = 1;   /* (--gpu-sample: the deform sampled in the step by nt_sample3; 0: on the CPU by the workers) */
 /* the GPU-sample path's source box, one shape for the run: FD^3 (FD = max_box P + 2, to 16), the box at off[] in it, zeros around.
@@ -87,6 +89,7 @@ static int f2rows(const char *tsv, f2row **out)
         for (int i = 0; i < 4; i++)
             if (hs[i]) nt_arr_cache(hs[i], cb);
         nt_arr_shape(r->ct, r->sh);
+        if (unet2_umb()) umb_load(ctp, &r->umb);
         if (scanstat_on()) {   /* (inference normalises by the scan's statistics: the crops alike) */
             scanstat ss;
             if (scanstat_get(r->ct, ctp, &ss)) return fprintf(stderr, "mega ft2: %s: scan statistics failed\n", nm), fclose(f), -1;
@@ -152,6 +155,12 @@ static int f2make(f2row *R, int nr, double wsum, uint64_t idx, f2crop *o)
         if (nz * 64 >= n * 3 / 10 && nl * 64 >= n / 10) break;
     }
     free(pt);
+    if (unet2_umb()) {   /* (the umbilicus at the crop's centre, dropped FUD of the time, flipped as the crop) */
+        uint64_t ru = f2mix(sd ^ 0x756d62);
+        umb_vec(&w->umb, (double)q[0] + 0.5 * (double)P, (double)q[1] + 0.5 * (double)P, (double)q[2] + 0.5 * (double)P, o->umb);
+        if (f2u(&ru) < FUD) o->umb[0] = o->umb[1] = o->umb[2] = 0;
+        umb_flip(o->umb, aug2_flip_code(&FC, sd));
+    }
     int64_t clo[3], chi[3];
     aug2_coarse_box(&FC, q, P, clo, chi);
     aug_vol C;
@@ -300,6 +309,7 @@ static nt f2loss(const aug2_cfg *c, const f2crop *k, const aug2_in *in)
     const int64_t P = FP;
     nt x, t, m;
     aug2_apply(c, k->seed, k->g.on ? &k->g : nullptr, P, in, &x, &t, &m);
+    if (unet2_umb()) x = umb_input(k->umb, P, x);
     nt_mega2_out o;
     nt h = unet2_forward(x, &o);
     /* MEGA2_SLAB=S: the loss per z-slab of S planes, each slab's mean weighted by its share (nwc's slice fold makes a slice of h
@@ -332,10 +342,12 @@ static int f2val_make(const char *tsv, int n)
     const aug2_cfg keep = FC;
     FC = aug2_cfg_default();
     FC.geo_p = FC.int_p = FC.rc_p = FC.il_p = FC.inv_p = FC.blank_p = 0, FC.flips = 0;
+    const double fud = FUD;
+    FUD = 0;
     VC = calloc((size_t)n, sizeof *VC);
     for (uint64_t idx = 0; VN < n && idx < (uint64_t)n * 8; idx++)
         if (!f2make(R, nr, ws, 0x7a1000000ull + idx, &VC[VN])) VN++;
-    FC = keep;
+    FC = keep, FUD = fud;
     const int64_t P3 = FP * FP * FP;
     for (int i = 0; i < 3; i++) VX[i] = nt_host_alloc(sizeof(float) * (size_t)P3);
     printf("mega ft2: --val %s: %d rows, %d fixed crops\n", tsv, nr, VN);
@@ -377,6 +389,7 @@ static void f2val(int step)
                       .valid = k->va ? nt_input_ref(NT_U8, 3, k->d, k->va) : nullptr, .irt = k->irt, .norm = {k->norm[0], k->norm[1], k->norm[2], k->norm[3]}};
         nt x, t, m;
         aug2_apply(&c, k->seed, nullptr, P, &in, &x, &t, &m);
+        if (unet2_umb()) x = umb_input(k->umb, P, x);
         nt_mega2_out o;
         nt hh = unet2_forward(x, &o);
         nt_out(nt_sigmoid(nt_slice(hh, (int64_t[]){0, U2_INK, 0, 0, 0}, (int64_t[]){1, U2_INK + 1, P, P, P})), VX[0]), nt_out(t, VX[1]), nt_out(m, VX[2]);
@@ -394,6 +407,23 @@ static void f2val(int step)
     }
     int64_t npos = 0, nall = 0;
     for (int i = 0; i < NB; i++) npos += h[i], nall += h[i] + h[NB + i];
+    if (unet2_umb()) {   /* (the umbilicus channels' weights: 0 at init; growing = the net uses them) */
+        const int np = unet2_params(nullptr, nullptr);
+        nt *p = malloc(sizeof *p * (size_t)np);
+        const char **nm = malloc(sizeof *nm * (size_t)np);
+        unet2_params(p, nm);
+        for (int i = 0; i < np; i++)
+            if (!strncmp(nm[i], "m2.umb.", 7)) {
+                const int64_t n = nt_numel(p[i]);
+                float *w = malloc(sizeof *w * (size_t)n);
+                nt_param_get(p[i], w);
+                double q = 0;
+                for (int64_t j = 0; j < n; j++) q += (double)w[j] * w[j];
+                printf("umbilicus weights at step %d: %s |w| %.4g (%lld)\n", step, nm[i], sqrt(q), (long long)n);
+                free(w);
+            }
+        free(p), free(nm);
+    }
     printf("val at step %d (%d crops, %lld labelled voxels, ink %.3f): AUC k 0 %.4f k 2 %.4f\n", step, VN, (long long)nall, nall ? (double)npos / (double)nall : 0.0,
            f2auc(h, h + NB, NB), f2auc(h + 2 * NB, h + 3 * NB, NB));
     fflush(stdout);
@@ -437,9 +467,15 @@ int cmd_ft2(int argc, char **argv)
         i++;
     }
     if (!*FTSV || FP % 32 || nw < 1) return fprintf(stderr, "mega ft2: --items TSV needed, --p a multiple of 32, --workers >= 1\n"), 2;
+    if (getenv("MEGA2_UMB_DROP")) FUD = atof(getenv("MEGA2_UMB_DROP"));
     f2row *R;
     const int nr = f2rows(FTSV, &R);
     if (nr <= 0) return fprintf(stderr, "mega ft2: no rows in %s\n", FTSV), 1;
+    if (unet2_umb()) {
+        int nu = 0;
+        for (int i = 0; i < nr; i++) nu += R[i].umb.n > 0;
+        printf("mega ft2: umbilicus channels (MEGA2_UMB): %d of %d rows have one (ZARR.umb.txt), dropout %.2f\n", nu, nr, FUD);
+    }
     FD = ((int64_t)ceil(FC.max_box * (double)FP) + 2 + 15) / 16 * 16;
     if (FGPU && FC.geo_p > 0)
         for (int i = 0; i < 3; i++) FPAD[i] = nt_host_alloc((size_t)(FD * FD * FD));
