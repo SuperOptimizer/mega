@@ -707,6 +707,17 @@ int cmd_distill(int argc, char **argv)
     memset(xa, 0, sizeof(float) * (size_t)P3), memset(xb, 0, sizeof(float) * (size_t)T3), memset(xt, 0, sizeof(float) * (size_t)T3);
     memset(xd, 0, sizeof(float) * (size_t)T3);
     for (int64_t i = 0; i < T3; i++) fg[i] = 1;
+    /* MEGA_DASYNC (default 1): the teachers' and the student's steps end with nt_step_end_async, so the next sample's host prep and the
+       next step's graph run while the device works (job 1091: device wait 54% of host time). The inputs go up from these page-locked
+       buffers asynchronously, so a second set is filled on odd steps; at most one step is in flight, so a set is free again two steps on.
+       The logged losses lag one step (an nt_out lands at the next step's end) */
+    const int dasync = !getenv("MEGA_DASYNC") || strcmp(getenv("MEGA_DASYNC"), "0");
+    float *xs[2][5] = {{xa, xb, xt, fg, xd}};
+    for (int k = 0; k < 5; k++) {
+        const size_t n = (size_t)(k ? T3 : P3);
+        xs[1][k] = dasync ? nt_host_alloc(sizeof(float) * n) : xs[0][k];
+        if (dasync) memcpy(xs[1][k], xs[0][k], sizeof(float) * n);
+    }
     /* the parameters: student, projection, teacher (loaded after this first build) */
     nt_step_begin();
     nt proj = nt_param("m2.dproj.w", 2, (int64_t[]){384, 480});
@@ -749,6 +760,7 @@ int cmd_distill(int argc, char **argv)
     const int dry = getenv("MCUDA_DRY") && *getenv("MCUDA_DRY") && strcmp(getenv("MCUDA_DRY"), "0");
     for (int it = (int)opt.t; it < steps; it++) {
         const double tq = now();
+        xa = xs[it & 1][0], xb = xs[it & 1][1], xt = xs[it & 1][2], fg = xs[it & 1][3], xd = xs[it & 1][4];
         dsamp s = dtake(0);
         const double tp0 = now();
         tw += tp0 - tq;
@@ -762,7 +774,8 @@ int cmd_distill(int argc, char **argv)
         th_ += tp1 - tp0;
         nt_step_begin();
         dprep(xt, fg, xd, it & 1, aon ? ac : nullptr, aseed, s.a, s.b);
-        nt_step_end();
+        if (dasync) nt_step_end_async();
+        else nt_step_end();
         const double tp2 = now();
         tdp += tp2 - tp1;
         nt_step_begin();
@@ -772,7 +785,8 @@ int cmd_distill(int argc, char **argv)
         nt_out(lt, lv), nt_out(lh, lv + 1);
         if (DDV) nt_out(ld, lv + 2);
         const double tp3 = now();
-        nt_step_end();
+        if (dasync) nt_step_end_async();
+        else nt_step_end();
         tst += tp3 - tp2, tse += now() - tp3;
         free(s.a), free(s.b);
         if (isfinite(lv[0]) && isfinite(lv[1]) && (!DDV || isfinite(lv[2]))) sl[0] += lv[0], sl[1] += lv[1], sl[2] += DDV ? lv[2] : 0, ns++;
@@ -792,6 +806,8 @@ int cmd_distill(int argc, char **argv)
             sl[0] = sl[1] = sl[2] = 0, ns = 0, t0 = now(), tw = 0;
         }
         if ((it + 1) % ev == 0 || it + 1 == steps) {   /* the held-out scrolls: forward only (the step's graph without its update) */
+            nt_sync();   /* (the step in flight may read xs[0]) */
+            xa = xs[0][0], xb = xs[0][1], xt = xs[0][2], fg = xs[0][3], xd = xs[0][4];
             double ht[2] = {0}, hh[2] = {0}, hd[2] = {0};
             const int nh = ev / 50 > 2 ? ev / 50 : 2;
             for (int k = 0; k < nh; k++) {
@@ -825,6 +841,7 @@ int cmd_distill(int argc, char **argv)
             if (system(d)) {}
         }
     }
+    nt_sync();
     atomic_store(&dstop, 1);
     pthread_mutex_lock(&dmu), pthread_cond_broadcast(&dcv2), pthread_mutex_unlock(&dmu);
     for (int i = 0; i < nw; i++) pthread_join(th[i], nullptr);
