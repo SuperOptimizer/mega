@@ -117,6 +117,8 @@ def fine_grid(hr, s):
     zz, yy, xx = np.meshgrid(g, g, g, indexing="ij")
     return np.clip(np.rint(map_coordinates(hr.astype(np.float32), [zz, yy, xx], order=1, mode="nearest")), 0, 255).astype(np.uint8)
 
+P4H_Z = (64512, 65024)   # p4h ink-eval box z, level 0 of PHercParis4 20260411134726
+
 def sources(only):
     rows = []
     for ln in open(os.path.join(ROOT, "data/sslsources.tsv")):
@@ -124,6 +126,9 @@ def sources(only):
         f = ln.rstrip("\n").split("\t")
         name, scroll, scan, um, url, zmax, zex0, zex1, fine = f[0], f[1], f[2], float(f[3]), f[6], int(f[9]), int(f[10]), int(f[11]), f[12]
         if fine != "1" or um < 1.0: continue        # (the 0.5 um scans: skipped)
+        # (the p4h / harness rule covers Paris 4's physical region, so the other Paris 4 scans are out wholly until registered to
+        # 20260411134726 - as distill; main 12-18. Pairs made before this rule: 79 of them, see P4H below)
+        if scroll == "PHercParis4" and scan != "20260411134726": continue
         if only and name not in only and scroll not in only: continue
         hl = 0 if um > 2.0 else 1                    # HR level: level 0, or level 1 of a 1.129 um scan (2.258 um)
         rows.append(dict(name=name, scroll=scroll, scan=scan, um=um, url=url, zmax=zmax, zex=(zex0, zex1), hl=hl))
@@ -164,6 +169,9 @@ def cmd_deg(out, per, seed, only, workers):
         L0 = 2 ** S["hl"]
         cz = (cand[:, 0] * f5 + f5 // 2) * L0
         ok = (cz < S["zmax"] - H * L0) & ~((cz >= S["zex"][0] - H * L0) & (cz < S["zex"][1] + H * L0) & (S["zex"][1] > 0))
+        # (and p4h's z, 64512-65024 of 20260411134726, with the 512 guard: sslsources' zex is the harness band only - two pairs,
+        # -0005 and -0020, were cut from that z before this, 12-18)
+        if S["name"] == "PHercParis4-20260411134726": ok &= ~((cz >= P4H_Z[0] - 512 - H * L0) & (cz < P4H_Z[1] + 512 + H * L0))
         cand = cand[ok]
         rng = np.random.default_rng([seed, si])
         split = "held" if S["scroll"] in HELD else "train"
