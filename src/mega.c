@@ -1617,6 +1617,17 @@ int main(int argc, char **argv)
     }
     if (argc >= 3 && !strcmp(argv[1], "infer")) mega_set_base(argv[2]);   /* (before infer_prec: the key names the base) */
     if (argc >= 2 && (!strcmp(argv[1], "box") || !strcmp(argv[1], "infer"))) infer_prec(argc, argv);
+    if (argc >= 3 && !strcmp(argv[1], "scanstat")) {   /* (mega scanstat ZARR [Z Y X]: the whole-scan statistics infer / infer2 / ft2 use, and the field at a voxel) */
+        nt_arr *a = nt_arr_open(argv[2]);
+        scanstat s;
+        if (!a || scanstat_get(a, argv[2], &s)) return fprintf(stderr, "mega scanstat: %s: failed\n", argv[2]), 1;
+        printf("papyrus > %d mu %.2f sd %.2f; > 0 %.2f / %.2f; field %.3f..%.3f%s\n", s.t, s.mu, s.sd, s.mu0, s.sd0, (double)s.fmin, (double)s.fmax,
+               s.src ? " (its source scan)" : "");
+        int64_t sh[3];
+        nt_arr_shape(a, sh);
+        if (argc >= 6) printf("field at %s %s %s: %.4f\n", argv[3], argv[4], argv[5], (double)scanstat_field(&s, sh[0], atof(argv[3]), atof(argv[4]), atof(argv[5])));
+        return 0;
+    }
     if (argc >= 2 && !strcmp(argv[1], "cmp")) return cmd_cmp(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "box")) return cmd_box(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "bench")) return cmd_bench(argc, argv);

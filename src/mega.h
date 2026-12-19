@@ -56,6 +56,8 @@ typedef struct scanstat_s {
     int64_t h[256];           /* the papyrus histogram (subsample) */
     double cy, cx, rmax;      /* the field's axis (the array's y x centre) and radius scale */
     float f[SS_NZ * SS_NR], fmin, fmax;
+    int src;                     /* from the full source scan (PATH.scanstat.txt, tools/scanstat.py): the field in its level-0 frame */
+    double so[3], ssc, sh0src;   /* item voxel -> source level-0 voxel: so + v ssc; the source's depth */
 } scanstat;
 int scanstat_on(void);
 int scanstat_field_on(void);

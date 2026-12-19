@@ -5,7 +5,7 @@
    smaller. The papyrus threshold t is Otsu's over the voxels > 0 (air / case below it, papyrus above); kept: the histogram of the
    voxels > t (papyrus), their mean / std (mu, sd: mega2's input, ft2's crops and infer2's windows), and the voxels > 0's (mu0, sd0:
    scrollsr upscale's convention, sr4's input, as the sr bank was made).
-   The field: the papyrus median per (z, radius from the array's y x centre) bin (16 z x 12 r), empty bins filled from their
+   The field: the papyrus mean per (z, radius from the array's y x centre) bin (16 z x 12 r), empty bins filled from their
    neighbours, 3 x 3 smoothed, over the papyrus median: dividing a voxel by it (scanstat_field) takes out cupping / beam hardening and
    flux / stitch drift along z. Applied only under MEGA_NORM_FIELD=1 (the A/B's third arm); its range is printed.
    Cached as a small text file per array (MEGA_SCANSTAT_DIR, default $NWC_CACHE/scanstat or ~/.cache/mega-scanstat; keyed by the
@@ -44,17 +44,6 @@ static int otsu(const int64_t h[256])
     }
     return t;
 }
-static double hmed(const int64_t *h, int lo)
-{
-    double n = 0, a = 0;
-    for (int v = lo; v < 256; v++) n += (double)h[v];
-    if (n <= 0) return 0;
-    for (int v = lo; v < 256; v++) {
-        if (a + (double)h[v] >= n / 2) return v;
-        a += (double)h[v];
-    }
-    return 255;
-}
 static void cache_path(const char *path, const int64_t sh[3], char *out, size_t on)
 {
     char rp[PATH_MAX];
@@ -76,7 +65,9 @@ static int load(const char *f, scanstat *s)
 {
     FILE *fp = fopen(f, "r");
     if (!fp) return -1;
-    int ver = 0, ok = fscanf(fp, "scanstat %d %d %lf %lf %lf %lf %lf %lf %lf", &ver, &s->t, &s->mu0, &s->sd0, &s->mu, &s->sd, &s->cy, &s->cx, &s->rmax) == 9 && ver == 1;
+    int ver = 0, ok = fscanf(fp, "scanstat %d %d %lf %lf %lf %lf %lf %lf %lf", &ver, &s->t, &s->mu0, &s->sd0, &s->mu, &s->sd, &s->cy, &s->cx, &s->rmax) == 9 && (ver == 1 || ver == 2);
+    s->src = ver == 2;
+    if (ok && s->src) ok = fscanf(fp, " map %lf %lf %lf %lf %lf", &s->so[0], &s->so[1], &s->so[2], &s->ssc, &s->sh0src) == 5;
     for (int v = 0; ok && v < 256; v++) { long long x; ok = fscanf(fp, "%lld", &x) == 1; s->h[v] = x; }
     for (int i = 0; ok && i < SS_NZ * SS_NR; i++) ok = fscanf(fp, "%f", &s->f[i]) == 1;
     ok = ok && fscanf(fp, "%f %f", &s->fmin, &s->fmax) == 2;
@@ -159,13 +150,13 @@ static int compute(nt_arr *a, const int64_t sh[3], scanstat *s)
     if (boxes(a, sh, hist1, &(binj){s, hb, sh})) return free(hb), -1;
     moments(s->h, 0, &s->mu, &s->sd);
     /* the field: bin medians over the scan's, filled, smoothed */
-    const double gm = fmax(hmed(s->h, 0), 1);
+    const double gm = fmax(s->mu, 1);   /* (per bin the papyrus mean over the scan's: a median of u8 moves in whole grey levels) */
     float m[SS_NZ * SS_NR];
     int ok[SS_NZ * SS_NR];
     for (int i = 0; i < SS_NZ * SS_NR; i++) {
-        int64_t n = 0;
-        for (int v = 0; v < 256; v++) n += hb[i][v];
-        ok[i] = n >= 2000, m[i] = ok[i] ? (float)(hmed(hb[i], 0) / gm) : 1;
+        double n = 0, a = 0;
+        for (int v = 0; v < 256; v++) n += (double)hb[i][v], a += (double)hb[i][v] * v;
+        ok[i] = n >= 2000, m[i] = ok[i] ? (float)(a / n / gm) : 1;
     }
     free(hb);
     float f2[SS_NZ * SS_NR];
@@ -205,8 +196,14 @@ int scanstat_get(nt_arr *a, const char *path, scanstat *s)
 {
     int64_t sh[3];
     nt_arr_shape(a, sh);
-    char f[PATH_MAX + 64];
+    char f[PATH_MAX + 64], side[PATH_MAX + 32];
     cache_path(path, sh, f, sizeof f);
+    /* (a crop item: tools/scanstat.py's PATH.scanstat.txt, the statistics and field of its full source scan (main 12-18), first) */
+    snprintf(side, sizeof side, "%s.scanstat.txt", path);
+    {
+        struct stat st_;
+        if (!stat(side, &st_)) snprintf(f, sizeof f, "%s", side);
+    }
     pthread_mutex_lock(&smu);
     for (int i = 0; i < NMEMO; i++)
         if (!strcmp(MEMO[i].key, f)) { *s = MEMO[i].s; pthread_mutex_unlock(&smu); return 0; }
@@ -217,14 +214,18 @@ int scanstat_get(nt_arr *a, const char *path, scanstat *s)
     MEMO = realloc(MEMO, sizeof *MEMO * (size_t)(NMEMO + 1));
     snprintf(MEMO[NMEMO].key, sizeof MEMO[NMEMO].key, "%s", f), MEMO[NMEMO++].s = *s;
     pthread_mutex_unlock(&smu);
-    fprintf(stderr, "mega scanstat: %s: papyrus > %d: mu %.2f sd %.2f (voxels > 0: %.2f / %.2f); field %.3f .. %.3f (%s, %.1f s)\n", path, s->t, s->mu,
-            s->sd, s->mu0, s->sd0, s->fmin, s->fmax, cached ? "cached" : "computed", now() - t0);
+    fprintf(stderr, "mega scanstat: %s%s: papyrus > %d: mu %.2f sd %.2f (voxels > 0: %.2f / %.2f); field %.3f .. %.3f (%s, %.1f s)\n", path, s->src ? " (its source scan)" : "", s->t, s->mu,
+            s->sd, s->mu0, s->sd0, s->fmin, s->fmax, cached ? (s->src ? "full source scan" : "cached") : "computed (this array)", now() - t0);
     return 0;
 }
 /* the field at an array voxel (bilinear over the bins' centres) */
-float scanstat_field(const scanstat *s, const int64_t sh0, double z, double y, double x)
+float scanstat_field(const scanstat *s, int64_t sh0, double z, double y, double x)
 {
-    const double zf = fmin(fmax(z * SS_NZ / (double)sh0 - 0.5, 0), SS_NZ - 1), rf = fmin(fmax(hypot(y - s->cy, x - s->cx) * SS_NR / s->rmax - 0.5, 0), SS_NR - 1);
+    double zz = z;
+    if (s->src) z = s->so[0] + z * s->ssc, y = s->so[1] + y * s->ssc, x = s->so[2] + x * s->ssc, zz = z;   /* (the source scan's level-0 voxels) */
+    (void)zz;
+    const double D = s->src ? s->sh0src : (double)sh0;
+    const double zf = fmin(fmax(z * SS_NZ / D - 0.5, 0), SS_NZ - 1), rf = fmin(fmax(hypot(y - s->cy, x - s->cx) * SS_NR / s->rmax - 0.5, 0), SS_NR - 1);
     const int z0 = (int)zf, r0 = (int)rf, z1 = z0 + 1 < SS_NZ ? z0 + 1 : z0, r1 = r0 + 1 < SS_NR ? r0 + 1 : r0;
     const double a = zf - z0, b = rf - r0;
     return (float)((1 - a) * ((1 - b) * s->f[z0 * SS_NR + r0] + b * s->f[z0 * SS_NR + r1]) + a * ((1 - b) * s->f[z1 * SS_NR + r0] + b * s->f[z1 * SS_NR + r1]));

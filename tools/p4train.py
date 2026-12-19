@@ -21,6 +21,10 @@ for i, a in enumerate(sys.argv):
     if a == "--boxes": K = int(sys.argv[i + 1])
     if a == "--edge": E = int(sys.argv[i + 1])
     if a == "--band": TA, TB = int(sys.argv[i + 1]), int(sys.argv[i + 2])
+# --inside: the boxes from the harness band itself (z [50000, 55000)) instead of outside it - user 12-18: only the reserved third is held
+# out; the band's labels go to S2 (main), p4h (z 64512-65024, outside the band) stays out as the optimistic measure. --dry: the
+# boxes' supervised / ink point counts only, nothing fetched
+INSIDE, DRY = "--inside" in sys.argv, "--dry" in sys.argv
 Z0, Z1, CLEAR, UM = 50000, 55000, 500, 2.4
 URL = "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHercParis4/volumes/20260411134726-2.400um-0.2m-78keV-masked.zarr/0"
 
@@ -47,7 +51,7 @@ for seg in sorted(glob.glob(L + "/*/")):
         x, y, z, okm, ink, sup = x[:h, :w], y[:h, :w], z[:h, :w], okm[:h, :w], ink[:h, :w], sup[:h, :w]
         pos = np.stack([z, y, x], -1)
         nr = np.cross(np.gradient(pos, axis=1), np.gradient(pos, axis=0)); nr /= np.maximum(np.linalg.norm(nr, axis=-1, keepdims=True), 1e-9)
-        sel = okm & (sup > 127) & ((z < Z0 - CLEAR) | (z >= Z1 + CLEAR))
+        sel = okm & (sup > 127) & (((z >= Z0) & (z < Z1)) if INSIDE else ((z < Z0 - CLEAR) | (z >= Z1 + CLEAR)))
         sel[-5:] = False   # (the band's last rows overlap the next band's first)
         P.append(pos[sel]); N.append(nr[sel]); I.append(ink[sel] > 127)
     print(f"{os.path.basename(seg[:-1])}: {sum(len(p) for p in P)} supervised points so far", flush=True)
@@ -68,7 +72,8 @@ for _ in range(K):
     best, bc = -1, None
     for c in cells:
         o = lo + c * (E // 2)
-        if o[0] < Z1 + CLEAR and o[0] + E > Z0 - CLEAR: continue
+        if not INSIDE and o[0] < Z1 + CLEAR and o[0] + E > Z0 - CLEAR: continue
+        if INSIDE and o[0] + E > 64512 - 512 and o[0] < 65024 + 512: continue   # (never p4h: band boxes end by z ~56300 anyway)
         ks = [((c[0] + a) * 4096 + c[1] + b) * 4096 + c[2] + d for a in (0, 1) for b in (0, 1) for d in (0, 1)]
         if any(k in taken for k in ks): continue
         sc_ = sum(cnt.get(k, 0) + inkc.get(k, 0) for k in ks)
@@ -77,6 +82,8 @@ for _ in range(K):
     c, ks = bc; o = lo + c * (E // 2); taken.update(ks)
     inb = np.all((P >= o + 32) & (P < o + E - 32), 1)
     boxes.append((o, inb))
+    if DRY: print(f"box {len(boxes) - 1}: z0 {o[0]} y0 {o[1]} x0 {o[2]}: {inb.sum()} supervised points, ink {I[inb].mean() if inb.any() else 0:.3f}", flush=True)
+if DRY: sys.exit(0)
 del cell, inv
 
 def fetch_box(url, d, o, e, c=128):
