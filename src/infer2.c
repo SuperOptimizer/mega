@@ -203,7 +203,16 @@ static int64_t *starts(int64_t len, int64_t tile, int64_t stride, int *n)   /* (
     if (s[*n - 1] != len - tile) s[(*n)++] = len - tile;
     return s;
 }
-static int64_t reflect(int64_t i, int64_t n) { return n == 1 ? 0 : i < n ? i : 2 * (n - 1) - i; }
+/* (numpy's reflect, repeated: a cube under half a tile - 0814's 2-voxel edge core, an 18-voxel cube under 64 - reads i up to 2n and past;
+   the single reflection went negative there: job 1229/1237's segfault. For i < 2n - 1 the same values as before) */
+static int64_t reflect(int64_t i, int64_t n)
+{
+    if (n == 1) return 0;
+    const int64_t p = 2 * (n - 1);
+    i %= p;
+    if (i < 0) i += p;
+    return i < n ? i : p - i;
+}
 static int64_t clampi(int64_t i, int64_t n) { return i < 0 ? 0 : i >= n ? n - 1 : i; }
 
 typedef struct { float *F; const float *W[3]; int64_t s[3]; double *m1, *m2; } srnorm_j;   /* (F / weight sums; sums per z plane) */
