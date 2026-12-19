@@ -49,7 +49,7 @@ for it in $ITEMS; do
               run ${b%/}; set -- "$@" ${b%/} ${b%/}/pred-$N
               echo "   $(basename $b): $(nice $PY tools/fragscore.py ${b%/} ${b%/}/pred-$N --k 2 | grep -oE "AUC [0-9.]+")" >> $D/val/$N.items.txt; done ;;
     esac
-    echo "== $it ($N, prec ${NWC_PREC_SET:-${MEGA_INFER_PREC:-fp8 data/prec-infer.set}})" | tee -a $D/val/$N.txt
+    echo "== $it ($N, $([ "${INFER:-infer}" = infer2 ] && echo "infer2, prec env NWC_ACT=${NWC_ACT:-default}" || echo "prec ${NWC_PREC_SET:-${MEGA_INFER_PREC:-fp8 data/prec-infer.set}}"))" | tee -a $D/val/$N.txt
     t0=$(date +%s.%N)
     MEGA_STATUS_RUN=val-$N MEGA_STATUS_ITEM=$it MEGA_STATUS_CKPT=$C systemd-run --user --scope -q -p MemoryMax=40G nice $PY tools/fragscore.py "$@" | tee -a $D/val/$N.txt
     # (p4h's labels sit ~2.5 voxels inside the ink, along the normal (mega 2026-12-17): a second column at the measured face)
