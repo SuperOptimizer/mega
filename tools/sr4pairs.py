@@ -14,10 +14,11 @@ OUT/boxes.log before it is fetched; the Paris 4 harness band (sslsources zex) an
   sr4pairs.py deg OUT [--per-scan N (40)] [--seed S (1)] [--scans S1,S2,...] [--workers W (6)]
   sr4pairs.py real OUT BULKDIR        (BULKDIR: tools/bulkpairs.sh's output, run with C=none GPURUN='nice -n 19')
   sr4pairs.py index OUT               (OUT/index.tsv: name split kind scroll scan lr_um hr_um, one line a pair)
+  sr4pairs.py vc Q BULKDIR            (BULKDIR's ct9 / subNN_ct2 .u8.zst -> volcomp .zarr: ct9 lossless, ct2 at Q; real reads either)
 
 A pair: OUT/<kind>/<name>/lr.u8.zst (64^3), hr.u8.zst (256^3) (zstd frames of u8, C order z y x) and meta.json (its boxes, um, seed).
 Run on forlindesk2 under nice 19, from the mega checkout (build/reserved). Never reads a reserved box: the check runs before the fetch."""
-import json, math, os, subprocess, sys
+import json, math, os, shutil, subprocess, sys
 import numpy as np
 from concurrent.futures import ThreadPoolExecutor
 
@@ -39,6 +40,47 @@ def zst_write(path, a):
 def zst_read(path, shape):
     from numcodecs import Zstd
     return np.frombuffer(Zstd().decode(open(path, "rb").read()), np.uint8).reshape(shape)
+
+def u8_read(base, shape):
+    """BASE.u8.zst, or BASE.zarr (volcomp, after `sr4pairs.py vc`) when the .zst is gone"""
+    if os.path.exists(base + ".u8.zst"): return zst_read(base + ".u8.zst", shape)
+    import zarr, vccodec  # noqa: F401 (registers the volcomp codec)
+    a = zarr.open_array(base + ".zarr", mode="r")[:]
+    assert a.shape == tuple(shape), (base, a.shape, shape)
+    return a
+
+def zarr_write(path, a, q):
+    import shutil, zarr, vccodec
+    if os.path.exists(path + ".part"): shutil.rmtree(path + ".part")
+    z = zarr.open_array(path + ".part", mode="w", shape=a.shape, chunks=(128,) * 3, dtype="u1", zarr_format=2,
+                        compressor=vccodec.Volcomp(q), fill_value=0)
+    z[:] = a
+    os.replace(path + ".part", path)
+
+def cmd_vc(q, bulk):
+    """BULKDIR's ct9.u8.zst (lossless: the input) and subNN_ct2.u8.zst (at Q, like the pairs' hr) -> .zarr (volcomp), read back;
+    each .zst removed (exact path) only when its zarr is exact (Q 0) or >= 40 dB (Q >= 1)"""
+    tb = ta = bad = 0
+    for r in sorted(os.listdir(bulk)):
+        pj = os.path.join(bulk, r, "pair.json")
+        if not os.path.exists(pj): continue
+        P = json.load(open(pj)); R = P["R"]; H = P["sub"] * P["fine"]
+        todo = [("ct9", (R,) * 3, 0.0)] + [(f"sub{k:02d}_ct2", (H,) * 3, q) for k in range(len(P["subs_zyx"]))]
+        line = []
+        for nm, shp, qq in todo:
+            base = os.path.join(bulk, r, nm)
+            if not os.path.exists(base + ".u8.zst"): continue
+            a = zst_read(base + ".u8.zst", shp)
+            zarr_write(base + ".zarr", a, qq)
+            import zarr
+            b = zarr.open_array(base + ".zarr", mode="r")[:]
+            e = a.astype(np.float64) - b; mse = (e * e).mean(); psnr = 99.0 if mse == 0 else 10 * math.log10(255 ** 2 / mse)
+            n0 = os.path.getsize(base + ".u8.zst")
+            n1 = sum(os.path.getsize(os.path.join(p, f)) for p, _, fs in os.walk(base + ".zarr") for f in fs)
+            if (mse == 0) if qq == 0 else psnr >= 40: os.remove(base + ".u8.zst"); tb += n0; ta += n1
+            else: bad += 1; line.append(f"{nm} KEPT {psnr:.1f} dB")
+        print(f"sr4pairs vc: {r}: {len(todo)} arrays{' | ' + ' | '.join(line) if line else ''}", flush=True)
+    print(f"sr4pairs vc: {tb / 1e9:.2f} GB -> {ta / 1e9:.2f} GB, {bad} kept")
 
 def reserved_ok(lines, log):
     """lines: 'SCROLL SCAN Z0 Y0 X0 Z1 Y1 X1' (level-0 voxels of SCAN); True when none is reserved (build/reserved -r)"""
@@ -167,7 +209,7 @@ def cmd_real(out, bulk):
         if FS != N_LR or FF != F: print(f"sr4pairs real: {r}: sub {FS} fine {FF}, skipped"); continue
         if not reserved_ok([l for l in open(os.path.join(bulk, r, "boxes.txt")).read().splitlines() if l.strip()], os.path.join(out, "boxes.log")):
             print(f"sr4pairs real: {r}: RESERVED, skipped"); continue
-        ct9 = zst_read(os.path.join(bulk, r, "ct9.u8.zst"), (R, R, R))
+        ct9 = u8_read(os.path.join(bulk, r, "ct9"), (R, R, R))
         import glob, re
         tf = glob.glob(os.path.join(TRANSFORMS, P["scroll"], "transforms", f"{P['moving']}_to_{P['fixed']}", "transform.json"))
         lum = float(re.search(r"-([0-9.]+)um-", json.load(open(tf[0]))["fixed_volume"]).group(1)) if tf else None
@@ -178,7 +220,10 @@ def cmd_real(out, bulk):
             if os.path.exists(os.path.join(d, "meta.json")): continue
             os.makedirs(d, exist_ok=True)
             zst_write(os.path.join(d, "lr.u8.zst"), ct9[so[0]:so[0] + FS, so[1]:so[1] + FS, so[2]:so[2] + FS])
-            os.link(os.path.join(bulk, r, f"sub{k:02d}_ct2.u8.zst"), os.path.join(d, "hr.u8.zst")) if not os.path.exists(os.path.join(d, "hr.u8.zst")) else None
+            hb = os.path.join(bulk, r, f"sub{k:02d}_ct2")
+            if os.path.exists(os.path.join(d, "hr.u8.zst")) or os.path.exists(os.path.join(d, "hr.zarr")): pass
+            elif os.path.exists(hb + ".u8.zst"): os.link(hb + ".u8.zst", os.path.join(d, "hr.u8.zst"))
+            else: shutil.copytree(hb + ".zarr", os.path.join(d, "hr.zarr"), copy_function=os.link)
             json.dump(dict(kind="real", split=split, scroll=P["scroll"], scan=P["fixed"], moving=P["moving"], lr_um=lum, hr_um=lum / F if lum else None,
                            region=r, sub_zyx=so, centre_zyx=P["centre_zyx"], R=R), open(os.path.join(d, "meta.json"), "w"))
         print(f"sr4pairs real: {r} ({split}): {len(P['subs_zyx'])} pairs", flush=True)
@@ -209,4 +254,5 @@ if __name__ == "__main__":
         cmd_deg(a[1], int(opt("--per-scan", 40)), int(opt("--seed", 1)), only, int(opt("--workers", 6)))
     elif a[:1] == ["real"]: cmd_real(a[1], a[2])
     elif a[:1] == ["index"]: cmd_index(a[1])
+    elif a[:1] == ["vc"]: cmd_vc(float(a[1]), a[2])
     else: sys.exit(__doc__)
