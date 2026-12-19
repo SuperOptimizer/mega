@@ -51,7 +51,7 @@ A training item is allowed only if every one of these holds:
 3. **Its labels**, if derived from data, come from allowed data. For ATLAS-15k that means only patches with
    3DINK_PRIZE_ALLOWED = true. The CT read around the patch must still pass item 1.
 
-A source whose provenance can't be shown to meet these is excluded until it can be.
+A source whose provenance can't be shown to meet these is excluded until it can be, except that a scan (CT) is allowed unless the reserved regions disqualify it (user 2026-12-19: build/reserved -r on every box, crop and item).
 
 ## Sources
 
@@ -123,7 +123,8 @@ model as an example, so WSM may be covered. But it isn't named.
 
 - data/allowed.tsv: one source a line, ID VERDICT NOTE; VERDICT allowed, pending (experiments only, flagged), lower (a Grand-Prize
   scroll: allowed only with reserved-checked, i.e. the item's boxes passed build/reserved -r when it was built) or excluded. An ID
-  not in the table is excluded.
+  not in the table is allowed (user 2026-12-19: all data is allowed unless the prize's reserved regions disqualify it; the
+  table is a deny-list of rulings, and build/reserved -r stays mandatory on every box, crop and item).
 - Every mega ft item names its sources in a 7th field (its scan's scroll, its labels, reserved-checked where it applies); up-res
   pair lists take them as a second field; the base is base:dg or base:wsm2. The item builders write them (tools/p4train.py,
   pseudo.py --labels, segitems.py; existing tables converted 2026-12-15).

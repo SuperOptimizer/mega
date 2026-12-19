@@ -1,6 +1,8 @@
 # mega's prize data filter (src/allow.c, docs/prize-data.md): ID VERDICT NOTE. VERDICT: allowed | pending | lower | excluded.
 # lower = a Grand-Prize scroll: only its lower two-thirds, allowed for an item that also lists reserved-checked (build/reserved -r at build).
-# An ID not listed here is excluded. Every training item names its scan's scroll, its labels and, for ft, the base (base:*).
+# An ID not listed here is ALLOWED (user 2026-12-19: all data is allowed unless the 3D Ink Prize's reserved regions disqualify it;
+# build/reserved -r stays mandatory on every box, crop and item). The rows below are rulings (lower, excluded, pending); allowed rows
+# are documentation. Every training item names its scan's scroll, its labels and, for ft, the base (base:*).
 #
 # --- bases (the checkpoint a run starts from) ---
 base:dg	allowed	ink_3d_dino_guided ckpt_78k_fullsup: trained on non-GP scrolls (Paris4 0139 0500P2 0814 0841 1667 MAN5 0009B)

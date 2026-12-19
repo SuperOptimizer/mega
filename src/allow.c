@@ -6,8 +6,10 @@
      lower     a Grand-Prize scroll: only its lower two-thirds; allowed when the item also lists "reserved-checked" (its boxes
                passed build/reserved -r when it was built, logged there), excluded otherwise
      excluded  not usable
-   A training item names its sources (comma-separated IDs: the scan's scroll, its labels, ...); an ID the table lacks counts as
-   excluded. The reserved-region geometry itself stays build/reserved's (data/reserved.tsv), run where items are built. */
+   A training item names its sources (comma-separated IDs: the scan's scroll, its labels, ...). An ID the table lacks is allowed
+   (user 2026-12-19: all data is allowed unless the 3D Ink Prize's reserved regions disqualify it; the table is a deny-list of
+   rulings - the Grand-Prize scrolls' lower verdicts, the excluded sources - not an allow-list). The reserved-region geometry
+   itself stays build/reserved's (data/reserved.tsv), run where items are built and mandatory there. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,9 +55,9 @@ int allow_check(const char *srcs, char *why, size_t wn)
         int v = -1;
         for (int i = 0; i < nT; i++)
             if (!strcmp(T[i].id, s)) { v = T[i].v; break; }
-        const char *tag = v < 0 ? "unknown" : v == ALLOW_EXCLUDED ? "excluded" : v == ALLOW_PENDING ? "pending" : nullptr;
+        if (v < 0) v = ALLOW_OK;   /* (not listed: allowed, user 2026-12-19) */
+        const char *tag = v == ALLOW_EXCLUDED ? "excluded" : v == ALLOW_PENDING ? "pending" : nullptr;
         if (v == ALLOW_LOWER) v = checked ? ALLOW_OK : ALLOW_EXCLUDED, tag = checked ? nullptr : "Grand-Prize scroll without reserved-checked";
-        if (v < 0) v = ALLOW_EXCLUDED;
         if (tag && why && wl < wn) wl += (size_t)snprintf(why + wl, wn - wl, "%s%s (%s)", wl ? ", " : "", s, tag);
         if (v == ALLOW_EXCLUDED) worst = ALLOW_EXCLUDED;
         else if (v == ALLOW_PENDING && worst == ALLOW_OK) worst = ALLOW_PENDING;
