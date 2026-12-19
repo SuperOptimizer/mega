@@ -625,21 +625,35 @@ static dsamp dtake(int held)
    read ahead (dheld_get). In memory they were 1.07 GB a view at P1024: the default 64, 70 GB of host (12-19) */
 static char DHDIR[1300];
 typedef struct { uint8_t *a, *b; int k, rc; } dhjob;
-static void *dheld_put(void *arg)
+static void *dheld_put(void *arg)   /* (streamed: views a then b through one compressor, no staging copy) */
 {
     dhjob *j = arg;
-    const size_t na = (size_t)(DP * DP * DP), nb = (size_t)(DT * DT * DT), bound = ZSTD_compressBound(na + nb);
-    uint8_t *src = malloc(na + nb), *dst = malloc(bound);
+    char p[1400];
+    snprintf(p, sizeof p, "%s/h%03d.zst", DHDIR, j->k);
+    FILE *f = fopen(p, "wb");
+    ZSTD_CStream *z = ZSTD_createCStream();
+    const size_t no = ZSTD_CStreamOutSize();
+    uint8_t *o = malloc(no);
     j->rc = -1;
-    if (src && dst) {
-        memcpy(src, j->a, na), memcpy(src + na, j->b, nb);
-        const size_t n = ZSTD_compress(dst, bound, src, na + nb, 1);
-        char p[1400];
-        snprintf(p, sizeof p, "%s/h%03d.zst", DHDIR, j->k);
-        FILE *f = ZSTD_isError(n) ? nullptr : fopen(p, "wb");
-        if (f) j->rc = fwrite(dst, 1, n, f) == n ? 0 : -1, j->rc |= fclose(f) ? -1 : 0;
+    if (f && z && o && !ZSTD_isError(ZSTD_initCStream(z, 1))) {
+        int bad = 0;
+        const struct { const uint8_t *p; size_t n; } part[2] = {{j->a, (size_t)(DP * DP * DP)}, {j->b, (size_t)(DT * DT * DT)}};
+        for (int s = 0; s < 2 && !bad; s++) {
+            ZSTD_inBuffer in = {part[s].p, part[s].n, 0};
+            while (in.pos < in.size && !bad) {
+                ZSTD_outBuffer ob = {o, no, 0};
+                bad |= ZSTD_isError(ZSTD_compressStream(z, &ob, &in)) || fwrite(o, 1, ob.pos, f) != ob.pos;
+            }
+        }
+        for (size_t left = 1; left && !bad;) {
+            ZSTD_outBuffer ob = {o, no, 0};
+            left = ZSTD_endStream(z, &ob);
+            bad |= ZSTD_isError(left) || fwrite(o, 1, ob.pos, f) != ob.pos;
+        }
+        j->rc = bad ? -1 : 0;
     }
-    free(src), free(dst), free(j->a), free(j->b);
+    if (f && fclose(f)) j->rc = -1;
+    ZSTD_freeCStream(z), free(o), free(j->a), free(j->b);
     return nullptr;
 }
 static int dheld_make(int n, const char *out)
@@ -675,24 +689,40 @@ static int dheld_make(int n, const char *out)
     if (k < n) return fprintf(stderr, "mega distill: held set: %d of %d views\n", k, n), -1;
     return 0;
 }
-/* view k of the fixed held set into a (P^3) and b (T^3); 0, -1 */
+/* view k of the fixed held set into a (P^3) and b (T^3), streamed (no staging copy); 0, -1 */
 static int dheld_read(int k, uint8_t *a, uint8_t *b)
 {
     char p[1400];
     snprintf(p, sizeof p, "%s/h%03d.zst", DHDIR, k);
     FILE *f = fopen(p, "rb");
-    if (!f) return -1;
-    fseek(f, 0, SEEK_END);
-    const long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    uint8_t *c = malloc((size_t)n), *u = malloc((size_t)(DP * DP * DP + DT * DT * DT));
+    ZSTD_DStream *z = ZSTD_createDStream();
+    const size_t ni = ZSTD_DStreamInSize();
+    uint8_t *ib = malloc(ni);
     int rc = -1;
-    if (c && u && fread(c, 1, (size_t)n, f) == (size_t)n) {
-        const size_t m = ZSTD_decompress(u, (size_t)(DP * DP * DP + DT * DT * DT), c, (size_t)n);
-        if (!ZSTD_isError(m) && m == (size_t)(DP * DP * DP + DT * DT * DT))
-            memcpy(a, u, (size_t)(DP * DP * DP)), memcpy(b, u + DP * DP * DP, (size_t)(DT * DT * DT)), rc = 0;
+    if (f && z && ib && !ZSTD_isError(ZSTD_initDStream(z))) {
+        ZSTD_outBuffer ob[2] = {{a, (size_t)(DP * DP * DP), 0}, {b, (size_t)(DT * DT * DT), 0}};
+        int s = 0, bad = 0;
+        size_t got, ret = 1;
+        while (!bad && (got = fread(ib, 1, ni, f)) > 0) {
+            ZSTD_inBuffer in = {ib, got, 0};
+            while (in.pos < in.size && !bad) {
+                if (s < 2 && ob[s].pos == ob[s].size) s++;
+                if (s == 2) { bad = 1; break; }   /* (more than a view holds) */
+                ret = ZSTD_decompressStream(z, &ob[s], &in);
+                bad |= ZSTD_isError(ret);
+            }
+        }
+        for (int g = 0; !bad && ret != 0 && g < 64; g++) {   /* (output the decoder still holds once the input is read) */
+            if (s < 2 && ob[s].pos == ob[s].size) s++;
+            if (s == 2) { bad = 1; break; }
+            ZSTD_inBuffer in = {ib, 0, 0};
+            ret = ZSTD_decompressStream(z, &ob[s], &in);
+            bad |= ZSTD_isError(ret);
+        }
+        rc = !bad && ret == 0 && ob[0].pos == ob[0].size && ob[1].pos == ob[1].size ? 0 : -1;
     }
-    fclose(f), free(c), free(u);
+    if (f) fclose(f);
+    ZSTD_freeDStream(z), free(ib);
     return rc;
 }
 typedef struct { uint8_t *a, *b; int k, rc; } dhread;
