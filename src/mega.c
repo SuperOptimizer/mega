@@ -38,6 +38,7 @@
 #include "sheets.h"
 #include "aug/volume.h"
 #include "aug2.h"
+#include "volcomp.h"
 
 double now(void)
 {
@@ -496,6 +497,176 @@ static int cmd_wsm(int argc, char **argv)
         wt_slot *w = &r.s[k];
         free(w->u), free(w->b96), free(w->f96), free(w->x), free(w->fg), free(w->bp), free(w->p96), free(w->d96), free(w->q96);
     }
+    return 0;
+}
+/* atlas-mini-h and nets of its shape (vincentl065/prism, ss3d-zero): test and scoring only, keep their outputs out of training sets.
+   atlas_fwd: one S^3 u8 window -> band probability (sigmoid) [S^3] and normal [3][S^3] (x y z, up to sign). The input standardise()d
+   as wsm_norm (u8 scale); the backbone is resenc's WSM / DINOvol one (MEGA_BASE=wsmb, MEGA_NO_INK: it stops at the tokens). */
+static int atlas_fwd(const char *ck, const uint8_t *u, int64_t S, float *x, float *bp, float *nv, int *loaded)
+{
+    const int64_t S3 = S * S * S;
+    wsm_norm(u, S3, x);
+    nt_step_begin();
+    nt h[RESENC_MAXH];
+    resenc_forward(&RESENC_DINO_GUIDED, nt_input(NT_F32, 5, (int64_t[]){1, 1, S, S, S}, x), h);
+    nt bd, nm;
+    mega_atlas_dec(&bd, &nm);
+    if (!*loaded) {
+        const int a = nt_load_pt(ck, "teacher", nullptr), b = nt_load_pt(ck, "decoder", nullptr);
+        if (a < 0 || b < 0) return fprintf(stderr, "mega atlas: %s: cannot load\n", ck), 1;
+        *loaded = 1;
+    }
+    nt_out(nt_sigmoid(bd), bp);
+    if (nv) nt_out(nm, nv);
+    nt_step_end();
+    return 0;
+}
+static void atlas_setup(void)
+{
+    setenv("MEGA_BASE", "wsmb", 1);
+    mega_set_base(nullptr);
+    MEGA_NO_INK = 1;
+}
+/* mega atlasref CKPT DIR: atlas-mini-h on DIR/ct.u8 (S^3) against tools/atlasref.py's DIR/band.f32 (logits: compared as sigmoid)
+   and normal.f32 (compared up to sign per voxel) */
+static int cmd_atlasref(int argc, char **argv)
+{
+    if (argc < 4) return fprintf(stderr, "usage: mega atlasref CKPT DIR\n"), 2;
+    char p[1100];
+    snprintf(p, sizeof p, "%s/ct.u8", argv[3]);
+    FILE *f = fopen(p, "rb");
+    if (!f) return fprintf(stderr, "mega atlasref: no %s\n", p), 1;
+    fseek(f, 0, SEEK_END);
+    const int64_t N = ftell(f), S = (int64_t)llround(cbrt((double)N));
+    rewind(f);
+    uint8_t *u = malloc((size_t)N);
+    if (fread(u, 1, (size_t)N, f) != (size_t)N) return 1;
+    fclose(f);
+    atlas_setup();
+    float *x = malloc(sizeof *x * (size_t)N), *bp = malloc(sizeof *bp * (size_t)N), *nv = malloc(sizeof *nv * 3 * (size_t)N);
+    int loaded = 0;
+    if (atlas_fwd(argv[2], u, S, x, bp, nv, &loaded)) return 1;
+    int bad = 0;
+    float *r;
+    if ((r = wr_read(argv[3], "x.f32", N))) bad |= wr_cmp("x (standardise)", x, r, N), free(r);
+    if ((r = wr_read(argv[3], "band.f32", N))) {
+        for (int64_t i = 0; i < N; i++) r[i] = 1 / (1 + expf(-r[i]));
+        bad |= wr_cmp("band (sigmoid)", bp, r, N), free(r);
+    }
+    if ((r = wr_read(argv[3], "normal.f32", 3 * N))) {
+        double dmin = 1, dsum = 0;
+        int64_t nlow = 0;
+        for (int64_t i = 0; i < N; i++) {
+            const double d = fabs((double)nv[i] * r[i] + (double)nv[N + i] * r[N + i] + (double)nv[2 * N + i] * r[2 * N + i]);
+            dmin = fmin(dmin, d), dsum += d, nlow += d < 0.99;
+        }
+        printf("  normal |cos|: mean %.6f, min %.4f, %lld voxels under 0.99\n", dsum / (double)N, dmin, (long long)nlow);
+        bad |= dsum / (double)N < 0.999;
+        free(r);
+    }
+    printf("mega atlasref: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+/* mega atlas CKPT SRC Z0 Y0 X0 Z1 Y1 X1 OUTDIR [--zc A,B] [--margin 32] [--normals] [--q Q]: atlas-mini-h over the 128^3 chunks of
+   SRC (a u8 zarr) whose index range covers [Z0, Z1) x [Y0, Y1) x [X0, X1) (voxels, rounded out to chunks); each chunk from the
+   window of the chunk plus MARGIN voxels a side (zeros outside the array), its core kept. A chunk with no nonzero CT is skipped.
+   OUTDIR/band.zarr: u8 round(255 sigmoid(band)) as zarr v2 in SRC's own grid and shape (128^3 chunks, volcomp q Q, default 1);
+   --normals: OUTDIR/n{x,y,z}.zarr, u8 round(127.5 (n + 1)), the sign made n_z >= 0 (normals are up to sign). --zc A,B: only chunk
+   rows A..B-1 (z chunk indices; a job's share). Chunks already written are kept (a rerun resumes). */
+static int atlas_put(const char *dir, const char *nm, const int64_t c[3], const uint8_t *v, float q, uint8_t *e)
+{
+    char p[1400];
+    snprintf(p, sizeof p, "%s/%s/%lld.%lld.%lld", dir, nm, (long long)c[0], (long long)c[1], (long long)c[2]);
+    size_t n = 0;
+    FILE *f;
+    if (volcomp_encode(v, q, e, VOLCOMP_ENCODE_BOUND, &n) != VOLCOMP_OK || !(f = fopen(p, "wb"))) return 1;
+    const int bad = fwrite(e, 1, n, f) != n;
+    return fclose(f) || bad;
+}
+static int atlas_zarray(const char *dir, const char *nm, const int64_t sh[3], float q)
+{
+    char p[1400];
+    snprintf(p, sizeof p, "%s/%s", dir, nm);
+    mkdir(p, 0755);
+    snprintf(p, sizeof p, "%s/%s/.zarray", dir, nm);
+    FILE *f = fopen(p, "w");
+    if (!f) return 1;
+    fprintf(f, "{\"zarr_format\": 2, \"shape\": [%lld, %lld, %lld], \"chunks\": [128, 128, 128], \"dtype\": \"|u1\", \"compressor\": {\"id\": \"volcomp\", \"q\": %g}, "
+               "\"fill_value\": 0, \"order\": \"C\", \"filters\": null, \"dimension_separator\": \".\"}\n", (long long)sh[0], (long long)sh[1], (long long)sh[2], (double)q);
+    return fclose(f);
+}
+static int cmd_atlas(int argc, char **argv)
+{
+    if (argc < 11) return fprintf(stderr, "usage: mega atlas CKPT SRC Z0 Y0 X0 Z1 Y1 X1 OUTDIR [--zc A,B] [--margin 32] [--normals] [--q Q]\n"), 2;
+    const int64_t lo[3] = {atoll(argv[4]), atoll(argv[5]), atoll(argv[6])}, hi[3] = {atoll(argv[7]), atoll(argv[8]), atoll(argv[9])};
+    const char *od = argv[10];
+    int64_t M = 32, za = -1, zb = -1;
+    int wn = 0;
+    float q = 1;
+    for (int i = 11; i < argc; i++) {
+        if (!strcmp(argv[i], "--margin") && i + 1 < argc) M = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--normals")) wn = 1;
+        else if (!strcmp(argv[i], "--q") && i + 1 < argc) q = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--zc") && i + 1 < argc) {
+            long long a0, a1;
+            if (sscanf(argv[++i], "%lld,%lld", &a0, &a1) == 2) za = a0, zb = a1;
+        }
+    }
+    const int64_t C = 128, S = C + 2 * M, C3 = C * C * C, S3 = S * S * S;
+    if (M % 4) return fprintf(stderr, "mega atlas: --margin a multiple of 4\n"), 2;
+    nt_arr *a = nt_arr_open(argv[3]);
+    if (!a) return fprintf(stderr, "mega atlas: cannot open %s: %s\n", argv[3], nt_data_error()), 1;
+    nt_arr_cache(a, (int64_t)4 << 30);
+    int64_t sh[3], c0[3], c1[3];
+    nt_arr_shape(a, sh);
+    for (int k = 0; k < 3; k++) c0[k] = lo[k] / C, c1[k] = (hi[k] + C - 1) / C;
+    if (za >= 0) c0[0] = za > c0[0] ? za : c0[0], c1[0] = zb < c1[0] ? zb : c1[0];
+    mkdir(od, 0755);
+    if (atlas_zarray(od, "band.zarr", sh, q) || (wn && (atlas_zarray(od, "nx.zarr", sh, q) || atlas_zarray(od, "ny.zarr", sh, q) || atlas_zarray(od, "nz.zarr", sh, q))))
+        return fprintf(stderr, "mega atlas: cannot write %s\n", od), 1;
+    atlas_setup();
+    uint8_t *u = malloc((size_t)S3), *o = malloc((size_t)C3 * 4), *e = malloc(VOLCOMP_ENCODE_BOUND);
+    float *x = malloc(sizeof *x * (size_t)S3), *bp = malloc(sizeof *bp * (size_t)S3), *nv = wn ? malloc(sizeof *nv * 3 * (size_t)S3) : nullptr;
+    int loaded = 0;
+    int64_t nrun = 0, nskip = 0, nkeep = 0;
+    const double t0 = now();
+    for (int64_t cz = c0[0]; cz < c1[0]; cz++)
+        for (int64_t cy = c0[1]; cy < c1[1]; cy++)
+            for (int64_t cx = c0[2]; cx < c1[2]; cx++) {
+                const int64_t cc[3] = {cz, cy, cx};
+                char p[1400];
+                struct stat sb;
+                snprintf(p, sizeof p, "%s/band.zarr/%lld.%lld.%lld", od, (long long)cz, (long long)cy, (long long)cx);
+                if (!stat(p, &sb) && sb.st_size > 0) { nkeep++; continue; }
+                const int64_t rd[6] = {cz * C - M, cy * C - M, cx * C - M, S, S, S};
+                if (nt_arr_read(a, rd, NT_D_U8, u)) return fprintf(stderr, "mega atlas: read: %s\n", nt_data_error()), 1;
+                int64_t nz = 0;
+                for (int64_t z = M; z < M + C && !nz; z++)
+                    for (int64_t y = M; y < M + C && !nz; y++)
+                        for (int64_t xx = M; xx < M + C; xx++) if (u[(z * S + y) * S + xx]) { nz = 1; break; }
+                if (!nz) { nskip++; continue; }
+                if (atlas_fwd(argv[2], u, S, x, bp, nv, &loaded)) return 1;
+                for (int64_t z = 0; z < C; z++)
+                    for (int64_t y = 0; y < C; y++)
+                        for (int64_t xx = 0; xx < C; xx++) {
+                            const int64_t i = ((z + M) * S + y + M) * S + xx + M, j = (z * C + y) * C + xx;
+                            o[j] = (uint8_t)lrintf(fminf(fmaxf(bp[i] * 255, 0), 255));
+                            if (wn) {
+                                const float sg = nv[2 * S3 + i] < 0 ? -1.0f : 1.0f;
+                                for (int k = 0; k < 3; k++) o[(k + 1) * C3 + j] = (uint8_t)lrintf(fminf(fmaxf(127.5f * (sg * nv[k * S3 + i] + 1), 0), 255));
+                            }
+                        }
+                if ((wn && (atlas_put(od, "nx.zarr", cc, o + C3, q, e) || atlas_put(od, "ny.zarr", cc, o + 2 * C3, q, e) || atlas_put(od, "nz.zarr", cc, o + 3 * C3, q, e))) ||
+                    atlas_put(od, "band.zarr", cc, o, q, e))   /* (band last: its file marks the chunk done) */
+                    return fprintf(stderr, "mega atlas: cannot write chunk %lld.%lld.%lld\n", (long long)cz, (long long)cy, (long long)cx), 1;
+                nrun++;
+                if (nrun % 50 == 0) fprintf(stderr, "mega atlas: %lld chunks, %.2f s a chunk\n", (long long)nrun, (now() - t0) / (double)nrun);
+            }
+    printf("mega atlas: chunks z %lld..%lld y %lld..%lld x %lld..%lld: %lld run, %lld kept, %lld empty, %.1f s (%.2f s a chunk) -> %s\n", (long long)c0[0],
+           (long long)c1[0], (long long)c0[1], (long long)c1[1], (long long)c0[2], (long long)c1[2], (long long)nrun, (long long)nkeep, (long long)nskip, now() - t0,
+           nrun ? (now() - t0) / (double)nrun : 0, od);
+    nt_arr_close(a);
+    free(u), free(o), free(e), free(x), free(bp), free(nv);
     return 0;
 }
 /* mega infer ... --wins FILE [--keep FILE]: the windows listed (one "Z Y X" origin a line, the array's voxels), blended as --box
@@ -1830,6 +2001,8 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "sheets")) return cmd_sheets(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "wsmref")) return cmd_wsmref(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "wsm")) return cmd_wsm(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "atlasref")) return cmd_atlasref(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "atlas")) return cmd_atlas(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "upinfer")) return cmd_upinfer(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "ft")) return cmd_ft(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "aug2test")) return cmd_aug2test(argc, argv);
