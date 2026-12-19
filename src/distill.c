@@ -809,7 +809,7 @@ static void dnorm(const uint8_t *u, int64_t n, double p[4])
    view's own foreground z-score (dnorm) */
 static void dnormp(const uint8_t *u, int64_t n, int viewc, double p[4])
 {
-    if (DSCN) p[0] = 0, p[1] = 255, p[2] = DNM[2 * viewc], p[3] = DNM[2 * viewc + 1] > 0 ? 1 / DNM[2 * viewc + 1] : 1;   /* (no sample yet: the first build's zeros) */
+    if (DSCN) p[0] = 0, p[1] = 255, p[2] = DNM[2 * viewc], p[3] = DNM[2 * viewc + 1] > 0 ? 1 / fmax(DNM[2 * viewc + 1], 1) : 1;   /* (no sample yet: the first build's zeros; sd clamped to >= 1 u8 level) */
     else dnorm(u, n, p);
 }
 static nt dnorm_in(const uint8_t *u, int64_t S, int ref, int viewc)
@@ -1121,7 +1121,7 @@ int cmd_distill(int argc, char **argv)
     for (int i = 0; i < nw; i++) pthread_create(&th[i], nullptr, dworker, (void *)(intptr_t)i);
     double t0 = now(), sl[3] = {0}, tw = 0, th_ = 0, tdp = 0, tst = 0, tse = 0;   /* (per 50 steps: host prep, dprep, student trace, student step end) */
     int nsw = 0;   /* (steps in the window: 50, or fewer at the run's last step - a short timing run reports its step too) */
-    int ns = 0;
+    int ns = 0, dnf = 0;   /* (dnf: non-finite steps so far) */
     const int dry = getenv("MCUDA_DRY") && *getenv("MCUDA_DRY") && strcmp(getenv("MCUDA_DRY"), "0");
     for (int it = (int)opt.t; it < steps; it++) {
         if (evonly) goto held;
@@ -1161,11 +1161,15 @@ int cmd_distill(int argc, char **argv)
         tst += tp3 - tp2, tse += now() - tp3;
         free(s.a), free(s.b);
         if (isfinite(lv[0]) && isfinite(lv[1]) && (!DDV || isfinite(lv[2]))) sl[0] += lv[0], sl[1] += lv[1], sl[2] += DDV ? lv[2] : 0, ns++;
+        else if (!dnf++) {   /* (the window means skip non-finite steps: the first one is said when it happens, the window line counts them) */
+            printf("mega distill: step %d: first non-finite loss (tok %g head %g dv %g, lr %.3g)\n", it + 1, (double)lv[0], (double)lv[1], DDV ? (double)lv[2] : 0.0, opt.lr);
+            fflush(stdout);
+        }
         nsw++;
         if ((it + 1) % 50 == 0 || it + 1 == steps) {
             const double K = 1000.0 / nsw;   /* (seconds summed over the window -> ms a step) */
-            printf("step %d: tok %.4f head %.4f dv %.4f lr %.3g | %.0f ms/step (wait %.0f) | %lld blocks %.1f GB\n", it + 1, sl[0] / fmax(ns, 1), sl[1] / fmax(ns, 1),
-                   sl[2] / fmax(ns, 1), opt.lr, (now() - t0) * K, tw * K, (long long)dblocks, (double)dbytes / 1e9);
+            printf("step %d: tok %.4f head %.4f dv %.4f lr %.3g | %.0f ms/step (wait %.0f) | %lld blocks %.1f GB | %d of %d steps finite\n", it + 1,
+                   sl[0] / fmax(ns, 1), sl[1] / fmax(ns, 1), sl[2] / fmax(ns, 1), opt.lr, (now() - t0) * K, tw * K, (long long)dblocks, (double)dbytes / 1e9, ns, nsw);
             printf("  step parts (ms/step): host prep %.0f, teachers (dprep, begin..end) %.0f, student trace %.0f, student step end %.0f\n", th_ * K, tdp * K,
                    tst * K, tse * K);
             printf("  student trace parts (ms/step): dnorm %.0f, u8 input %.0f, aug2 %.0f, forward %.0f, losses %.0f, grad %.0f, opt %.0f, outs %.0f\n", DTR[0] * K,
