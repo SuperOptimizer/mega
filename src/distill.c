@@ -245,6 +245,7 @@ static int dreserved_ok(const dsrc *s, const int64_t b0[3], const int64_t b1[3])
     return r == 0;
 }
 static char DPLAN[1024];   /* (--make-plan FILE: below) */
+static int DMK_N;   /* (--make-blocks N: below) */
 static int dsources(const char *path)
 {
     FILE *f = fopen(path, "r");
@@ -284,10 +285,22 @@ static int dsources(const char *path)
     for (int i = 0; i < NDS; i++) {
         dsrc *s = &DS[i];
         if (s->ncand < 100) { fprintf(stderr, "mega distill: %s: no shape or no papyrus at level 5, skipped\n", s->name); continue; }
+        /* (a view's crop is H = ceil(DT 9.362 / hum) + 2 block voxels: a source finer than the block allows can never yield a view (at P512,
+           the 2.215 / 2.258 um scans: H 532-543 > 512), and its blocks used to be fetched and retried forever - compiler #16, 12-19. Bank
+           making (--make-blocks / --make-plan) keeps every source: the block size is the bank's) */
+        const int64_t H = (int64_t)ceil((double)DT * 9.362 / s->hum) + 2;
+        if (!DMK_N && !*DPLAN && H > DBH) {
+            fprintf(stderr, "mega distill: %s (%s, %.3f um): a P%lld view needs %lld^3 block voxels, --block is %lld: source dropped\n", s->name,
+                    s->held ? "held" : "train", s->hum, (long long)DP, (long long)H, (long long)DBH);
+            continue;
+        }
         printf("mega distill: source %s (%s, %.3f um, level %d): %lld candidates\n", s->name, s->held ? "held" : "train", s->hum, s->hl, (long long)s->ncand);
         DS[k++] = *s;
     }
     fflush(stdout);
+    int nh = 0;
+    for (int i = 0; i < k; i++) nh += DS[i].held;
+    if (k && !nh && !DMK_N && !*DPLAN) return fprintf(stderr, "mega distill: no held source left at P%lld with --block %lld (raise --block)\n", (long long)DP, (long long)DBH), -1;
     return NDS = k;
 }
 static void dcand(dsrc *s, int idx)
@@ -467,7 +480,6 @@ static int dbank_load(void)
     return ok > 0 && nh > 0 ? 0 : -1;
 }
 static atomic_int dmk_next;
-static int DMK_N;
 /* --make-plan FILE (tools/bank2.py plan's plan.tsv: k name held level z y x, HR-level voxels) --plan-k0 K0 --plan-k1 K1: the bank's
    blocks k in [K0, K1) of that plan instead of dblock's draws (bank2's builders on pods: no python there, 12-19). A block under half
    foreground is listed in DIR/drop.txt; index.tsv lines carry the plan row (distill reads its first three fields). */
