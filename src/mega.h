@@ -18,6 +18,9 @@ int64_t teacher_wins(const char *ckpt, nt_arr *a, const int64_t (*wl)[3], int64_
 /* --qmatch REF (M4's test-time quantile matching): a 256-entry map of the item's u8 CT onto the reference's distribution (the
    training items' nonzero voxels, tools/qref.py), applied to every window before its own p1/p99 normalisation; null: off */
 extern const uint8_t *INFER_LUT;
+/* mega infer's whole-scan arms (opt-in there: MEGA_SCANNORM=1 the windows by net_norm_hist of the scan's papyrus histogram, MEGA_NORM_FIELD=1
+   the field divided out first; the old checkpoints' harness stays per window by default) */
+
 int qmatch_lut(nt_arr *a, const int64_t o[3], const int64_t n[3], const char *ref, uint8_t lut[256]);
 /* infer.c: one step of the teacher on x [1][1][T][T][T] host floats, its ink logits into out (the checkpoint, torch or mega ft's .nwc,
    loaded on the first) */
@@ -43,4 +46,25 @@ void status_line(const char *event, const char *fmt, ...);
 enum { ALLOW_OK, ALLOW_PENDING, ALLOW_LOWER, ALLOW_EXCLUDED };
 int allow_check(const char *srcs, char *why, size_t wn);
 const char *allow_name(int v);
+/* scanstat.c: whole-scan intensity statistics from a subsample (papyrus = voxels above Otsu's threshold) and the opt-in
+   low-frequency field (papyrus median per z x radius bin); cached per array. scanstat_on: MEGA_SCANNORM (default 1); field: MEGA_NORM_FIELD=1 */
+enum { SS_NZ = 16, SS_NR = 12 };
+typedef struct scanstat_s {
+    int t;                    /* papyrus threshold: voxels > t */
+    double mu, sd;            /* papyrus voxels */
+    double mu0, sd0;          /* voxels > 0 (scrollsr upscale's convention) */
+    int64_t h[256];           /* the papyrus histogram (subsample) */
+    double cy, cx, rmax;      /* the field's axis (the array's y x centre) and radius scale */
+    float f[SS_NZ * SS_NR], fmin, fmax;
+} scanstat;
+int scanstat_on(void);
+int scanstat_field_on(void);
+int scanstat_get(nt_arr *a, const char *path, scanstat *s);
+float scanstat_field(const scanstat *s, int64_t sh0, double z, double y, double x);
+void scanstat_unfield_u8(const scanstat *s, int64_t sh0, const int64_t o[3], const int64_t n[3], uint8_t *u);
+void scanstat_unfield_f32(const scanstat *s, int64_t sh0, const int64_t o[3], const int64_t n[3], float *u);
+extern const scanstat *INFER_SS;
+extern int INFER_SCAN, INFER_FIELD;
+extern int64_t INFER_SH0;
+extern double INFER_SNP[4];
 #endif

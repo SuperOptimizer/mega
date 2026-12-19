@@ -60,6 +60,10 @@ static void teacher_step(const char *ckpt, const float *x, int64_t T, float *out
 void teacher_run(const char *ckpt, const float *x, int64_t T, float *out) { teacher_step(ckpt, x, T, out, 0); }
 
 const uint8_t *INFER_LUT;
+const scanstat *INFER_SS;
+int INFER_SCAN, INFER_FIELD;
+int64_t INFER_SH0;
+double INFER_SNP[4];
 /* the item's nonzero CT distribution (64-deep slabs every 192 z, whole y x) matched to REF's quantiles (a text file: 1001 values, the
    reference's 0.0 .. 100.0 % quantiles of its nonzero u8 voxels): lut[v] = Qref(F_item(v)), 0 kept 0 (outside the scan) */
 int qmatch_lut(nt_arr *a, const int64_t o[3], const int64_t n[3], const char *ref, uint8_t lut[256])
@@ -136,7 +140,10 @@ static void read_window(reader *r, int64_t w, wbuf *b)
     for (int64_t i = 0; i < T3; i++) nz += b->u[i] != 0;
     if (nz < T3 / 200) { b->skip = 1; return; }   /* outside the scan's mask (zeros): no papyrus to read */
     if (INFER_LUT) for (int64_t i = 0; i < T3; i++) b->u[i] = INFER_LUT[b->u[i]];
-    net_norm(b->u, T3, b->x);
+    if (INFER_SS && INFER_FIELD) scanstat_unfield_u8(INFER_SS, INFER_SH0, crop, (int64_t[]){r->T, r->T, r->T}, b->u);
+    if (INFER_SS && INFER_SCAN)
+        for (int64_t i = 0; i < T3; i++) b->x[i] = (float)((fmin(fmax(b->u[i], INFER_SNP[0]), INFER_SNP[1]) - INFER_SNP[2]) * INFER_SNP[3]);
+    else net_norm(b->u, T3, b->x);
 }
 typedef struct { reader *r; int t, n; } rjob;
 static void *reader_main(void *p)

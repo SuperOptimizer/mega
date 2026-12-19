@@ -6,7 +6,8 @@
    mean of ct; w the row's sampling weight; enc irt | prob, prob when missing; a 9th column box z0,y0,x0,z1,y1,x1 (or "-"): crops only inside it). A crop: a row by w, a place at random (16 tries for
    >= 30 % foreground and, irt rows, >= 10 % labelled), aug2's deform (geo_p G) sampled in the step by nwc's nt_sample3 from the source box the workers read
    (--gpu-sample 0: on the CPU by the workers), then aug2_apply in the step (intensity, RandConv, illumination, inversion, blank boxes, the 32 flips); the input normalised
-   as unet2_norm (the crop's foreground z-score). Loss: nt_soft_bce_dice of the ink head (U2_INK) against the target over aug2's
+   as unet2_norm (the crop's foreground z-score; since 12-18 by default the item's whole-scan papyrus statistics instead, scanstat.c, as infer2's
+   windows; MEGA_SCANNORM=0: per crop). Loss: nt_soft_bce_dice of the ink head (U2_INK) against the target over aug2's
    mask. AdamW (wd 0.05), linear warm-up then a cosine to the min lr. OUTDIR/f-<step>.nwc every N steps and at the end (last.nwc,
    resumed when present). --val TSV: held-out rows (p4n: items2-p4n-val.tsv, b3 b9; train on items2-p4n-train.tsv), the AUC every
    --val-every steps (f2val below). Held-out scoring is the ink harness's on the checkpoints (G4: frag5 frag6 p4h 0814 w029 ink9). */
@@ -30,6 +31,8 @@ typedef struct {
     int64_t sh[3], lo[3], hi[3];   /* (crops inside [lo, hi): the 9th column's box, else the whole array) */
     double w;
     int irt;
+    int hasn;          /* snorm: the item's whole-scan papyrus statistics as f2norm's affine (scanstat.c; MEGA_SCANNORM=0: per crop) */
+    double snorm[4];
 } f2row;
 typedef struct { uint8_t *ct, *tg, *cf, *va; double norm[4], lab; int irt; uint64_t seed; int row; aug2_geo g; int64_t d[3], off[3]; int flipped; } f2crop;   /* (flipped: aug2_flip_code's flip done here, on the host) */   /* (g.on with va null: the source box [d], sampled on the GPU) */
 static f2row *FR;
@@ -84,6 +87,11 @@ static int f2rows(const char *tsv, f2row **out)
         for (int i = 0; i < 4; i++)
             if (hs[i]) nt_arr_cache(hs[i], cb);
         nt_arr_shape(r->ct, r->sh);
+        if (scanstat_on()) {   /* (inference normalises by the scan's statistics: the crops alike) */
+            scanstat ss;
+            if (scanstat_get(r->ct, ctp, &ss)) return fprintf(stderr, "mega ft2: %s: scan statistics failed\n", nm), fclose(f), -1;
+            r->hasn = 1, r->snorm[0] = 0, r->snorm[1] = 255, r->snorm[2] = ss.mu, r->snorm[3] = 1 / ss.sd;
+        }
         long long b[6];
         const int hb = *bx && strcmp(bx, "-") && sscanf(bx, "%lld,%lld,%lld,%lld,%lld,%lld", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6;
         for (int a = 0; a < 3; a++) r->lo[a] = hb ? b[a] : 0, r->hi[a] = hb ? b[3 + a] : r->sh[a];
@@ -178,6 +186,7 @@ static int f2make(f2row *R, int nr, double wsum, uint64_t idx, f2crop *o)
         int64_t h[256], nl = 0;
         aug2_geo_hist(&g, o->ct, P, h);
         f2norm(h, o->norm);
+        if (w->hasn) memcpy(o->norm, w->snorm, sizeof o->norm);
         const int64_t nn = g.nk[0] * g.nk[1] * g.nk[2];
         for (int a = 0; a < 3; a++) {
             float mn = 0;
@@ -212,6 +221,7 @@ static int f2make(f2row *R, int nr, double wsum, uint64_t idx, f2crop *o)
     int64_t h[256];
     aug2_hist(o->ct, n, h);
     f2norm(h, o->norm);
+    if (w->hasn) memcpy(o->norm, w->snorm, sizeof o->norm);
     o->irt = w->irt, o->seed = sd, o->row = ri;
     int64_t nl = 0;
     for (int64_t i = 0; i < n; i += 8) nl += (w->irt ? o->tg[i] != 0 : 1) && o->va[i] && (!o->cf || o->cf[i]);

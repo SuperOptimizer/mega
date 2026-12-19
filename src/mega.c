@@ -411,6 +411,20 @@ static int cmd_infer(int argc, char **argv)
         if (qmatch_lut(a, o, n, qm, lut)) return 1;
         INFER_LUT = lut;
     }
+    static scanstat iss;
+    {
+        const char *e1 = getenv("MEGA_SCANNORM");
+        INFER_SCAN = e1 && !strcmp(e1, "1"), INFER_FIELD = scanstat_field_on();
+        if (INFER_SCAN || INFER_FIELD) {
+            if (scanstat_get(a, argv[3], &iss)) return 1;
+            int64_t sh[3];
+            nt_arr_shape(a, sh);
+            INFER_SS = &iss, INFER_SH0 = sh[0];
+            int64_t tn = 0;
+            for (int v = 0; v < 256; v++) tn += iss.h[v];
+            net_norm_hist(iss.h, tn, INFER_SNP);
+        }
+    }
     if (wf) return infer_wins(argv, a, T, wf, kf);
     const int64_t N = n[0] * n[1] * n[2];
     float *y = malloc(sizeof *y * (size_t)N);

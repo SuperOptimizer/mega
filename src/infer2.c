@@ -10,7 +10,7 @@
    upscale pads; the convs see zeros past a tile). One read of the cube is all the data its prediction uses; only the core is kept, so
    every output voxel comes from exactly one cube. Asserted: each cube's extent <= floor(2500 / U) voxels (U the input's voxel um,
    9.362: 267).
-   Normalisation per window, never the array's: sr4's input z-scored by the cube's foreground (voxels > 0; all if 1000 or fewer),
+   Normalisation (MEGA_SCANNORM=0; the default is the whole scan's since 12-18, see the prepass below): per window, never the array's: sr4's input z-scored by the cube's foreground (voxels > 0; all if 1000 or fewer),
    its output given the cube's scale and made u8 exactly as `scrollsr upscale --u8` does (the sr bank's, mega2's training input); each
    mega2 window (P^3 of the 4x cube, steps of F P apart, edge-replicated where the cube is under P) z-scored by unet2_norm (its own
    foreground). The ink head's sigmoid, weighted by a gaussian over the window (sigma P / 8, villa's), summed into the 9.362 um voxel
@@ -299,6 +299,65 @@ int cmd_infer2(int argc, char **argv)
     int64_t ntile = 0, nwin = 0, ncube = 0, nskip = 0, cmax[3] = {0};
     int loaded = 0;
     float *rd = nullptr;
+    /* whole-scan normalisation (user 12-18; the default, MEGA_SCANNORM=0 the per-cube / per-window one): sr4's input z-scored by the
+       scan's voxels > 0 (scrollsr upscale's, as the sr bank was made), its output by constants from a prepass of 27 sr4 tiles over
+       the array (OM / OSD, all voxels, as scrollsr's whole-output statistics), mega2's windows by the papyrus statistics (voxels > the
+       scan's threshold) of those tiles' u8 (MU2 / SD2: ft2 normalises its crops by the item's papyrus statistics alike).
+       MEGA_NORM_FIELD=1: every read divided by the scan's low-frequency field first (scanstat.c). */
+    scanstat ss;
+    const int SCN = scanstat_on(), FLD = scanstat_field_on();
+    double OM = 0, OSD = 1, MU2 = 0, SD2 = 1;
+    if ((SCN || FLD) && scanstat_get(a, zp, &ss)) return 1;
+    if (SCN) {
+        /* (the nets first: a zero tile and window compile them, then the weights) */
+        memset(tin, 0, sizeof(float) * (size_t)T3);
+        nt_step_begin();
+        nt_out(sr4_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, tin)), tout);
+        nt_step_end();
+        nt_step_begin();
+        uint8_t *z8 = calloc((size_t)P3, 1);
+        float *zf = nt_host_alloc(sizeof(float) * (size_t)P3);
+        unet2_norm(z8, P3, zf);
+        nt_mega2_out mo;
+        nt_out(nt_sum_all(unet2_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, P, P, P}, zf), &mo)), yw);
+        nt_step_end();
+        free(z8);
+        if (nt_load(srck)) return fprintf(stderr, "mega infer2: %s: cannot load\n", srck), 1;
+        unet2_meta_pre();
+        if (nt_load(ck)) return fprintf(stderr, "mega infer2: %s: cannot load\n", ck), 1;
+        if (unet2_meta_post("mega infer2", 0)) return 3;
+        loaded = 1;
+        float *pt = malloc(sizeof(float) * (size_t)T3);
+        double m1 = 0, m2 = 0, nn = 0, p1 = 0, p2 = 0, pn = 0;
+        for (int pass = 0; pass < 2; pass++)
+            for (int i3 = 0; i3 < 27; i3++) {
+                const int64_t ii[3] = {i3 / 9, i3 / 3 % 3, i3 % 3};
+                int64_t o[3], e[3];
+                for (int k = 0; k < 3; k++) e[k] = sh[k] < T ? sh[k] : T, o[k] = (int64_t)llround((double)ii[k] * (double)(sh[k] - e[k]) / 2);
+                if (nt_arr_read(a, (int64_t[]){o[0], o[1], o[2], e[0], e[1], e[2]}, NT_D_F32, pt)) return fprintf(stderr, "mega infer2: read: %s\n", nt_data_error()), 1;
+                if (FLD) scanstat_unfield_f32(&ss, sh[0], o, e, pt);
+                for (int64_t z = 0; z < T; z++)
+                    for (int64_t y = 0; y < T; y++)
+                        for (int64_t x = 0; x < T; x++)
+                            tin[(z * T + y) * T + x] = (float)((pt[(reflect(z, e[0]) * e[1] + reflect(y, e[1])) * e[2] + reflect(x, e[2])] - ss.mu0) / ss.sd0);
+                nt_step_begin();
+                nt_out(sr4_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, tin)), tout);
+                nt_step_end();
+                for (int64_t i = 0; i < S2 * S2 * S2; i++) {
+                    const double v = tout[i];
+                    if (!pass) { m1 += v, m2 += v * v, nn++; continue; }
+                    const double u = fmin(fmax(nearbyint((v - OM) / OSD * ss.sd0 + ss.mu0), 0), 255);
+                    if (u > ss.t) p1 += u, p2 += u * u, pn++;
+                }
+                if (pass == 0 && i3 == 26) OM = m1 / nn, OSD = fmax(sqrt(fmax(m2 / nn - OM * OM, 0)), 1e-6);
+            }
+        free(pt);
+        if (pn > 1000) MU2 = p1 / pn, SD2 = fmax(sqrt(fmax(p2 / pn - MU2 * MU2, 0)), 1e-6);
+        else MU2 = ss.mu, SD2 = ss.sd;
+        printf("mega infer2: whole-scan normalisation%s: sr4 in mu %.2f sd %.2f, out %.4g / %.4g; mega2 papyrus (> %d) mu %.2f sd %.2f; nets loaded + prepass %.1f s\n",
+               FLD ? " + field" : "", ss.mu0, ss.sd0, OM, OSD, ss.t, MU2, SD2, now() - t0);
+        fflush(stdout);
+    }
     for (int64_t kz = 0; kz < nk[0]; kz++)
         for (int64_t ky = 0; ky < nk[1]; ky++)
             for (int64_t kx = 0; kx < nk[2]; kx++) {
@@ -319,6 +378,7 @@ int cmd_infer2(int argc, char **argv)
                 /* the one read: everything this cube's prediction sees */
                 if (nt_arr_read(a, (int64_t[]){c0[0], c0[1], c0[2], cn[0], cn[1], cn[2]}, NT_D_F32, rd))
                     return fprintf(stderr, "mega infer2: read: %s\n", nt_data_error()), 1;
+                if (FLD) scanstat_unfield_f32(&ss, sh[0], c0, cn, rd);
                 double sf = 0, qf = 0, sa = 0, qa = 0;
                 int64_t nfg = 0, nfgk = 0;
                 for (int64_t z = 0; z < cn[0]; z++)
@@ -334,7 +394,8 @@ int cmd_infer2(int argc, char **argv)
                         }
                 if ((double)nfgk < 1e-3 * (double)(kn[0] * kn[1] * kn[2])) { nskip++; continue; }
                 const int fg = nfg > 1000;
-                const double nn = fg ? (double)nfg : (double)cN, mu = (fg ? sf : sa) / nn, sd = fmax(sqrt(fmax((fg ? qf : qa) / nn - mu * mu, 0)), 1e-6);
+                const double nn = fg ? (double)nfg : (double)cN, mu = SCN ? ss.mu0 : (fg ? sf : sa) / nn,
+                             sd = SCN ? ss.sd0 : fmax(sqrt(fmax((fg ? qf : qa) / nn - mu * mu, 0)), 1e-6);
                 /* sr4 over the cube: scrollsr upscale's tiles, Hann blend, then its u8 pass */
                 const int64_t dp[3] = {cn[0] > T ? cn[0] : T, cn[1] > T ? cn[1] : T, cn[2] > T ? cn[2] : T};
                 const int64_t fs[3] = {4 * dp[0], 4 * dp[1], 4 * dp[2]}, os[3] = {4 * cn[0], 4 * cn[1], 4 * cn[2]};
@@ -400,7 +461,7 @@ int cmd_infer2(int argc, char **argv)
                 double s1 = 0, s2 = 0;
                 for (int64_t z = 0; z < os[0]; z++) s1 += m1[z], s2 += m2[z];
                 const int64_t oN = os[0] * os[1] * os[2];
-                const double om = s1 / (double)oN, osd = fmax(sqrt(fmax(s2 / (double)oN - om * om, 0)), 1e-6);
+                const double om = SCN ? OM : s1 / (double)oN, osd = SCN ? OSD : fmax(sqrt(fmax(s2 / (double)oN - om * om, 0)), 1e-6);
                 uint8_t *U = malloc((size_t)oN);
                 par_for(oN, sru8_range, &(sru8_j){F, U, oN, om, osd, sd, mu});
                 free(F), free(m1), free(m2);
@@ -423,7 +484,9 @@ int cmd_infer2(int argc, char **argv)
                             int64_t nz = 0;
                             for (int64_t i = 0; i < P3; i++) nz += uw[i] != 0;
                             if (!nz) continue;
-                            unet2_norm(uw, P3, xw);
+                            if (SCN)
+                                for (int64_t i = 0; i < P3; i++) xw[i] = (float)((uw[i] - MU2) / SD2);
+                            else unet2_norm(uw, P3, xw);
                             const double ts = now();
                             nt_step_begin();
                             nt_mega2_out mo;
