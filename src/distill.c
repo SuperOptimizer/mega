@@ -460,7 +460,7 @@ static int dblock(int held, uint64_t *r, int *si, int64_t o[3], uint8_t *v)
     return -1;
 }
 /* views a (P^3 u8) and b (T^3 u8) of a crop of block v at a random place; -1 when b is mostly masked */
-static int dviews(const uint8_t *v, double hum, uint64_t *r, uint8_t *a, uint8_t *b, float *af, float *bf, float *tmp)
+static int dviews(const uint8_t *v, double hum, uint64_t *r, uint8_t *a, uint8_t *b, double *af, float *bf, float *tmp)
 {
     const double s = 9.362 / hum, sp = s / 4;   /* (block voxels a view-a voxel) */
     const int64_t H = (int64_t)ceil((double)DT * s) + 2, P = DP, T = DT;
@@ -468,23 +468,13 @@ static int dviews(const uint8_t *v, double hum, uint64_t *r, uint8_t *a, uint8_t
     const double org[3] = {(double)(dxs(r) % (uint64_t)(DBH - H + 1)), (double)(dxs(r) % (uint64_t)(DBH - H + 1)), (double)(dxs(r) % (uint64_t)(DBH - H + 1))};
     const double z0[3] = {0, 0, 0};
     const double tr0 = now();
-    feed_resample(v, DBH, 1.0, z0, org, sp, P, af);   /* (block-voxel units: point k at org + (k + 1/2) sp - 1/2) */
+    /* (view a straight to u8 and its 4^3 box sums into af (T^3 doubles): no P^3 float cube, 12-19) */
+    feed_resample_u8box(v, DBH, 1.0, z0, org, sp, P, a, af);   /* (block-voxel units: point k at org + (k + 1/2) sp - 1/2) */
     int64_t nz = 0;
-    for (int64_t z = 0; z < T; z++)
-        for (int64_t y = 0; y < T; y++)
-            for (int64_t x = 0; x < T; x++) {
-                double m = 0;
-                for (int dz = 0; dz < 4; dz++)
-                    for (int dy = 0; dy < 4; dy++) {
-                        const float *q = af + ((4 * z + dz) * P + 4 * y + dy) * P + 4 * x;
-                        m += q[0] + q[1] + q[2] + q[3];
-                    }
-                bf[(z * T + y) * T + x] = (float)(m / 64), nz += m > 32;
-            }
+    for (int64_t i = 0; i < T * T * T; i++) bf[i] = (float)(af[i] / 64), nz += af[i] > 32;
     const double tr1 = now();
     dt_res += (long long)((tr1 - tr0) * 1e6);
     if (nz < T * T * T * 6 / 10) return -1;
-    for (int64_t i = 0; i < P * P * P; i++) a[i] = (uint8_t)(af[i] < 0 ? 0 : af[i] > 255 ? 255 : lrintf(af[i]));
     feed_degrade(bf, T, r, b, tmp);
     dt_deg += (long long)((now() - tr1) * 1e6);
     return 0;
@@ -624,7 +614,8 @@ static void *dworker(void *arg)
     const int id = (int)(intptr_t)arg, held = id == 0;   /* (worker 0 serves the held-out split) */
     uint64_t r = 0x9e3779b97f4a7c15ull * (uint64_t)(id + 1) + 12345;
     uint8_t *v = malloc((size_t)(DBH * DBH * DBH));
-    float *af = malloc(sizeof *af * (size_t)(DP * DP * DP)), *bf = malloc(sizeof *bf * (size_t)(DT * DT * DT)), *tmp = malloc(sizeof *tmp * (size_t)DBH);
+    double *af = malloc(sizeof *af * (size_t)(DT * DT * DT));
+    float *bf = malloc(sizeof *bf * (size_t)(DT * DT * DT)), *tmp = malloc(sizeof *tmp * (size_t)DBH);
     int si = -1, uses = 0;
     while (!atomic_load(&dstop)) {
         if (si < 0 || uses >= DR) {
@@ -665,7 +656,8 @@ static dsamp *dheld_make(int n)
     dsamp *hs = calloc((size_t)n, sizeof *hs);
     uint64_t r = 0x48454c4430313231ull;   /* (constant: the same set for every --seed) */
     uint8_t *v = malloc((size_t)(DBH * DBH * DBH));
-    float *af = malloc(sizeof *af * (size_t)(DP * DP * DP)), *bf = malloc(sizeof *bf * (size_t)(DT * DT * DT)), *tmp = malloc(sizeof *tmp * (size_t)DBH);
+    double *af = malloc(sizeof *af * (size_t)(DT * DT * DT));
+    float *bf = malloc(sizeof *bf * (size_t)(DT * DT * DT)), *tmp = malloc(sizeof *tmp * (size_t)DBH);
     const int per = n >= 16 ? n / 16 : 1;
     int si = -1, k = 0;
     for (int tries = 0; k < n && tries < 64 * n; tries++) {
@@ -917,7 +909,8 @@ int cmd_distill(int argc, char **argv)
     if (*DBANK && dbank_load()) return 1;
     if (nviews > 0) {   /* (--views N: N training views (block + views a / b) made on the CPU and timed, no GPU: a bank's loader check) */
         uint8_t *v = malloc((size_t)(DBH * DBH * DBH)), *a = malloc((size_t)(DP * DP * DP)), *b = malloc((size_t)(DT * DT * DT));
-        float *af = malloc(sizeof *af * (size_t)(DP * DP * DP)), *bf = malloc(sizeof *bf * (size_t)(DT * DT * DT)), *tmp = malloc(sizeof *tmp * (size_t)DBH);
+        double *af = malloc(sizeof *af * (size_t)(DT * DT * DT));
+    float *bf = malloc(sizeof *bf * (size_t)(DT * DT * DT)), *tmp = malloc(sizeof *tmp * (size_t)DBH);
         uint64_t r = 0x5eed1234ull + (uint64_t)seed;
         int got = 0, fails = 0;
         double tb = 0, tv = 0;
@@ -931,9 +924,12 @@ int cmd_distill(int argc, char **argv)
             double t2 = now();
             tb += t1 - t0, tv += t2 - t1;
             int64_t nz = 0;
-            for (int64_t j = 0; j < DP * DP * DP; j++) nz += a[j] != 0;
-            printf("mega distill: view %d: %s (%s): %s, view a %.0f%% nonzero, block %.2f s, views %.2f s\n", i, DS[si].name, i % 8 == 0 ? "held" : "train",
-                   ok ? "no view" : "ok", 100.0 * (double)nz / (double)(DP * DP * DP), t1 - t0, t2 - t1);
+            uint64_t ha = 1469598103934665603ull, hb = ha;   /* (FNV-1a of views a and b: equal views across builds) */
+            for (int64_t j = 0; j < DP * DP * DP; j++) nz += a[j] != 0, ha = (ha ^ a[j]) * 1099511628211ull;
+            for (int64_t j = 0; j < DT * DT * DT; j++) hb = (hb ^ b[j]) * 1099511628211ull;
+            printf("mega distill: view %d: %s (%s): %s, view a %.0f%% nonzero, block %.2f s, views %.2f s, a %016llx b %016llx\n", i, DS[si].name,
+                   i % 8 == 0 ? "held" : "train", ok ? "no view" : "ok", 100.0 * (double)nz / (double)(DP * DP * DP), t1 - t0, t2 - t1,
+                   (unsigned long long)ha, (unsigned long long)hb);
             got += !ok;
         }
         printf("mega distill: --views %d: %d made, %d without a block; mean block read %.2f s, views %.2f s (one CPU thread)\n", nviews, got, fails,
