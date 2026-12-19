@@ -59,8 +59,11 @@ int cmd_unet2(int argc, char **argv)
    and its band / Q / phase heads (T^3, trilinear x4 to P^3). The student on view a (even steps) or c (odd): loss = 1 - the mean
    cosine of its level-5 tokens (a 384 -> 480 projection, m2.dproj) to the teacher's + WH x (BCE of the sheet head to sigmoid(band)
    + MSE of the 5 Q heads to Q + the band-weighted MSE of the phase heads (cos, sin) to WSM's demodulated phase). Scrolls
-   PHerc0814 / PHerc1667 (the ink harness's) are never trained on: every E steps, E/50 of their samples give the held-out loss
-   and token cosine. --aug I,R,L,V,B (0.5,0.3,0.3,0,0; "0" all off): aug2's intensity / RandConv / illumination / inversion /
+   PHerc0814 / PHerc1667 (the ink harness's) are never trained on: every E steps the held-out loss and token cosine over a FIXED
+   held set (--held N, 64; 12-19): N views of those scrolls made once at the start from a constant seed (16 blocks, N/16 views each:
+   the same set in every eval, run and resume with the same bank and P), so evals compare across steps and checkpoints (Phase A's
+   random 20 a time swung .59-.79 in token cosine). --held 0: the old E/50 fresh samples a time. --evalonly: OUTDIR/last.nwc's held
+   eval, then exit (no training, no checkpoint): score saved checkpoints on the same set. --aug I,R,L,V,B (0.5,0.3,0.3,0,0; "0" all off): aug2's intensity / RandConv / illumination / inversion /
    blank-box probabilities on the student's input only (the teacher sees view b clean; no flips, no deform yet: the deform comes with
    nwc's nt_sample3), view a at 2.4 um (RandConv dilation 4..8, gain nodes every 256) and view c before its x4 at 9.362 um (1..2, 64);
    the held-out loss is unaugmented. --dv FILE (tools/dvprefix.py's DinoVol g256 compassrope, dv.* names): DinoVol as a second
@@ -495,6 +498,28 @@ static dsamp dtake(int held)
     pthread_mutex_unlock(&dmu);
     return s;
 }
+/* the fixed held set (--held): N views of the held split from a constant seed, made once in this thread */
+static dsamp *dheld_make(int n)
+{
+    dsamp *hs = calloc((size_t)n, sizeof *hs);
+    uint64_t r = 0x48454c4430313231ull;   /* (constant: the same set for every --seed) */
+    uint8_t *v = malloc((size_t)(DBH * DBH * DBH));
+    float *af = malloc(sizeof *af * (size_t)(DP * DP * DP)), *bf = malloc(sizeof *bf * (size_t)(DT * DT * DT)), *tmp = malloc(sizeof *tmp * (size_t)DBH);
+    const int per = n >= 16 ? n / 16 : 1;
+    int si = -1, k = 0;
+    for (int tries = 0; k < n && tries < 64 * n; tries++) {
+        if (k % per == 0 || si < 0)
+            if (dblock(1, &r, &si, (int64_t[3]){0}, v)) { si = -1; continue; }
+        uint8_t *a = malloc((size_t)(DP * DP * DP)), *b = malloc((size_t)(DT * DT * DT));
+        int ok = -1;
+        for (int t = 0; t < 8 && ok; t++) ok = dviews(v, DS[si].hum, &r, a, b, af, bf, tmp);
+        if (ok) { free(a), free(b), si = -1; continue; }
+        hs[k++] = (dsamp){a, b, 1};
+    }
+    free(v), free(af), free(bf), free(tmp);
+    if (k < n) return fprintf(stderr, "mega distill: held set: %d of %d views\n", k, n), free(hs), nullptr;
+    return hs;
+}
 static nt dch(nt x, int64_t lo, int64_t hi)   /* channels lo..hi of [N][C][...] */
 {
     int64_t st[5] = {0, lo, 0, 0, 0}, sp[5];
@@ -653,7 +678,7 @@ int cmd_distill(int argc, char **argv)
     unet2_prec_defaults();
     if (argc < 4) return fprintf(stderr, "usage: mega distill WSM.pt.zst OUTDIR [--p P] [--steps N] [--lr LR] [--workers W] [--block BH] [--reuse R] [--sources TSV] [--log LOG] [--wh WH] [--eval E] [--aug I,R,L,V,B] [--dv DV.pt.zst] [--wdv W] [--save S (2000)]\n"), 2;
     const char *wsm = argv[2], *out = argv[3], *srcs = "data/sslsources.tsv", *dvf = nullptr;
-    int steps = 20000, nw = 4, ev = 500, prep = 0, sv = 2000;
+    int steps = 20000, nw = 4, ev = 500, prep = 0, sv = 2000, nhf = 64, evonly = 0;
     snprintf(DCACHE, sizeof DCACHE, "%s/cache", argv[3]);
     double lr = 3e-4, wh = 1, wdv = 1;
     uint64_t seed = 1;
@@ -673,6 +698,8 @@ int cmd_distill(int argc, char **argv)
         else if (!strcmp(a, "--log")) snprintf(DLOG, sizeof DLOG, "%s", v);
         else if (!strcmp(a, "--wh")) wh = atof(v);
         else if (!strcmp(a, "--eval")) ev = atoi(v);
+        else if (!strcmp(a, "--held")) nhf = atoi(v) > 0 ? atoi(v) : 0;
+        else if (!strcmp(a, "--evalonly")) evonly = atoi(v) != 0;
         else if (!strcmp(a, "--save")) sv = atoi(v) > 0 ? atoi(v) : 2000;
         else if (!strcmp(a, "--seed")) seed = strtoull(v, nullptr, 10);
         else if (!strcmp(a, "--cache")) snprintf(DCACHE, sizeof DCACHE, "%s", v);
@@ -769,12 +796,22 @@ int cmd_distill(int argc, char **argv)
            "aug %.2f,%.2f,%.2f,%.2f,%.2f\n", (long long)P, (long long)T, (long long)(T / 8), (double)unet2_count() / 1e6, NDS, lr, wh, steps, (long long)opt.t,
            ac[0].int_p, ac[0].rc_p, ac[0].il_p, ac[0].inv_p, ac[0].blank_p);
     fflush(stdout);
+    dsamp *HS = nullptr;
+    if (nhf) {
+        const double th0 = now();
+        if (!(HS = dheld_make(nhf))) return 1;
+        printf("mega distill: fixed held set: %d views of the held split (%.1f s)\n", nhf, now() - th0);
+        fflush(stdout);
+    }
+    if (evonly && access(d, R_OK)) return fprintf(stderr, "mega distill: --evalonly needs %s\n", d), 2;
+    if (evonly) steps = (int)opt.t + 1;
     pthread_t *th = malloc(sizeof *th * (size_t)nw);
     for (int i = 0; i < nw; i++) pthread_create(&th[i], nullptr, dworker, (void *)(intptr_t)i);
     double t0 = now(), sl[3] = {0}, tw = 0, th_ = 0, tdp = 0, tst = 0, tse = 0;   /* (per 50 steps: host prep, dprep, student trace, student step end) */
     int ns = 0;
     const int dry = getenv("MCUDA_DRY") && *getenv("MCUDA_DRY") && strcmp(getenv("MCUDA_DRY"), "0");
     for (int it = (int)opt.t; it < steps; it++) {
+        if (evonly) goto held;
         const double tq = now();
         xa = xs[it & 1][0], xb = xs[it & 1][1], xt = xs[it & 1][2], fg = xs[it & 1][3], xd = xs[it & 1][4];
         dsamp s = dtake(0);
@@ -829,13 +866,14 @@ int cmd_distill(int argc, char **argv)
             fflush(stdout);
             sl[0] = sl[1] = sl[2] = 0, ns = 0, t0 = now(), tw = 0;
         }
-        if ((it + 1) % ev == 0 || it + 1 == steps) {   /* the held-out scrolls: forward only (the step's graph without its update) */
+    held:
+        if (evonly || (it + 1) % ev == 0 || it + 1 == steps) {   /* the held-out scrolls: forward only (the step's graph without its update) */
             nt_sync();   /* (the step in flight may read xs[0]) */
             xa = xs[0][0], xb = xs[0][1], xt = xs[0][2], fg = xs[0][3], xd = xs[0][4];
             double ht[2] = {0}, hh[2] = {0}, hd[2] = {0};
-            const int nh = ev / 50 > 2 ? ev / 50 : 2;
+            const int nh = HS ? nhf : ev / 50 > 2 ? ev / 50 : 2;
             for (int k = 0; k < nh; k++) {
-                dsamp q = dtake(1);
+                dsamp q = HS ? HS[k] : dtake(1);
                 unet2_norm(q.a, P3, xa), unet2_norm(q.b, T3, xb), wsm_norm(q.b, T3, xt);
                 if (DDV) mad_norm(q.b, T3, xd);
                 for (int64_t i = 0; i < T3; i++) fg[i] = q.b[i] != 0;
@@ -850,12 +888,13 @@ int cmd_distill(int argc, char **argv)
                     nt_step_end();
                     ht[vc] += lv[0], hh[vc] += lv[1], hd[vc] += DDV ? lv[2] : 1;
                 }
-                free(q.a), free(q.b);
+                if (!HS) free(q.a), free(q.b);
             }
-            printf("held at step %d (%d samples): view a: token cosine %.4f head %.4f dv cosine %.4f | view c: token cosine %.4f head %.4f dv cosine %.4f\n",
-                   it + 1, nh, 1 - ht[0] / nh, hh[0] / nh, 1 - hd[0] / nh, 1 - ht[1] / nh, hh[1] / nh, 1 - hd[1] / nh);
+            printf("held at step %d (%d samples%s): view a: token cosine %.4f head %.4f dv cosine %.4f | view c: token cosine %.4f head %.4f dv cosine %.4f\n",
+                   evonly ? it : it + 1, nh, HS ? ", fixed" : "", 1 - ht[0] / nh, hh[0] / nh, 1 - hd[0] / nh, 1 - ht[1] / nh, hh[1] / nh, 1 - hd[1] / nh);
             fflush(stdout);
             t0 = now();
+            if (evonly) break;
         }
         if (((it + 1) % sv == 0 || it + 1 == steps) && !dry) {   /* (no checkpoint from gpurun's dry pass: the real run would resume from it and train nothing) */
             char pth[1300];

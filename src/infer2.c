@@ -17,6 +17,10 @@
    it lies in (4^3 fine voxels): a voxel's ink is the weighted mean over its fine voxels and the windows covering them.
    --cubes FILE: only the cores listed ("cz cy cx" core indices, one a line: tools/val.sh's INFER=infer2 lists those holding labelled
    surface points); the rest stay 0. A cube whose core is under 0.1% nonzero is skipped (0).
+   Resume (12-19): each finished core is written at once to OUTDIR/parts/KZ.KY.KX.u8.zst (a core with no data: KZ.KY.KX.skip, empty);
+   a rerun with the same OUTDIR loads those cores and runs only the rest, so a timeout or a lost host costs one core. OUTDIR/parts/cfg
+   stamps the run's settings (checkpoints, array, box, cube, margin, P, step, sr tiles, normalisation, MEGA2 env): a rerun under other
+   settings is refused (remove the parts dir by hand to start over). MEGA_I2_PARTS=0: no parts (the old behaviour).
    Precision: whatever the environment sets (one process: sr4 and mega2 alike). MEGA2_SLAB (unet2's default 64) must be the checkpoint's
    training slab (m2.meta.slab; refused otherwise, unet2_meta_post). */
 #include <math.h>
@@ -24,7 +28,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <zstd.h>
 #include "nt.h"
 #include "nt_data.h"
 #include "mega.h"
@@ -134,6 +140,51 @@ static void par_for_z(int64_t n, void (*fn)(int64_t, int64_t, void *), void *arg
     pz_main(&j[0]);
     for (int t = 1; t < nt; t++)
         if (th[t]) pthread_join(th[t], nullptr);
+}
+/* a window's norm on 16 cores (compiler #15's read 12-19: the nonzero count, unet2_norm and the float pass were 3 serial passes over
+   P^3 per window, most of the 12 s host time a cube): per-plane u8 histograms (integer sums: exact, so mu / sd are unet2_norm's to the
+   bit), then a 256-entry table. Returns the window's nonzero count. */
+typedef struct { const uint8_t *u; float *d; int64_t pl; int64_t (*h)[256]; const float *lut; } wn_j;
+static void whist_range(int64_t lo, int64_t hi, void *p)
+{
+    const wn_j *j = p;
+    for (int64_t z = lo; z < hi; z++) {
+        int64_t *h = j->h[z];
+        memset(h, 0, sizeof *j->h);
+        const uint8_t *u = j->u + z * j->pl;
+        for (int64_t i = 0; i < j->pl; i++) h[u[i]]++;
+    }
+}
+static void wlut_range(int64_t lo, int64_t hi, void *p)
+{
+    const wn_j *j = p;
+    for (int64_t i = lo * j->pl; i < hi * j->pl; i++) j->d[i] = j->lut[j->u[i]];
+}
+static int64_t wnorm(const uint8_t *u, int64_t P, float *d, int scn, double mu2, double sd2)
+{
+    const int64_t pl = P * P, n = P * pl;
+    int64_t (*h)[256] = malloc(sizeof *h * (size_t)P);
+    wn_j j = {u, d, pl, h, nullptr};
+    par_for_z(P, whist_range, &j);
+    int64_t c[256] = {0};
+    for (int64_t z = 0; z < P; z++)
+        for (int v = 0; v < 256; v++) c[v] += h[z][v];
+    free(h);
+    const int64_t nz = n - c[0];
+    if (!nz) return 0;
+    double mu = mu2, sd = sd2;
+    if (!scn) {   /* (unet2_norm's statistics: foreground if over 1000 voxels, else all) */
+        double s = 0, q = 0;
+        for (int v = 1; v < 256; v++) s += (double)c[v] * v, q += (double)c[v] * v * v;
+        const int fg = nz > 1000;
+        const double nn = fg ? (double)nz : (double)n;
+        mu = s / nn, sd = fmax(sqrt(fmax(q / nn - mu * mu, 0)), 1e-6);
+    }
+    float lut[256];
+    for (int v = 0; v < 256; v++) lut[v] = (float)((v - mu) / sd);
+    j.lut = lut;
+    par_for_z(P, wlut_range, &j);
+    return nz;
 }
 static int64_t *starts(int64_t len, int64_t tile, int64_t stride, int *n)   /* (scrollsr's tile starts) */
 {
@@ -299,6 +350,31 @@ int cmd_infer2(int argc, char **argv)
     int64_t ntile = 0, nwin = 0, ncube = 0, nskip = 0, cmax[3] = {0};
     int loaded = 0;
     float *rd = nullptr;
+    /* parts: the resume store (see the header) */
+    const char *pe = getenv("MEGA_I2_PARTS");
+    const int PARTS = !pe || strcmp(pe, "0");
+    char pd[1024];
+    snprintf(pd, sizeof pd, "%s/parts", od);
+    int64_t nres = 0;
+    if (PARTS) {
+        mkdir(od, 0777), mkdir(pd, 0777);
+        char cfg[2048], cp[1100];
+        const char *e1 = getenv("MEGA_SCANNORM"), *e2 = getenv("MEGA_NORM_FIELD"), *e3 = getenv("MEGA2_PREC"), *e4 = getenv("MEGA2_SLAB");
+        const int cl = snprintf(cfg, sizeof cfg, "ckpt %s\nsr4 %s\nzarr %s\nbox %lld %lld %lld %lld %lld %lld\ncube %lld margin %lld p %lld step %g sr %lld %lld\n"
+                                "MEGA_SCANNORM %s MEGA_NORM_FIELD %s MEGA2_PREC %s MEGA2_SLAB %s\n", ck, srck, zp, (long long)box[0], (long long)box[1],
+                                (long long)box[2], (long long)n[0], (long long)n[1], (long long)n[2], (long long)C, (long long)M, (long long)P, step,
+                                (long long)T, (long long)OV, e1 ? e1 : "-", e2 ? e2 : "-", e3 ? e3 : "-", e4 ? e4 : "-");
+        snprintf(cp, sizeof cp, "%s/cfg", pd);
+        FILE *f = fopen(cp, "rb");
+        if (f) {
+            char old[2048];
+            const size_t r = fread(old, 1, sizeof old - 1, f);
+            fclose(f);
+            old[r] = 0;
+            if (strcmp(old, cfg))
+                return fprintf(stderr, "mega infer2: %s holds parts of a run under other settings:\n%s--- this run:\n%sremove it to start over\n", pd, old, cfg), 2;
+        } else if (wfile(pd, "cfg", cfg, (size_t)cl)) return 1;
+    }
     /* whole-scan normalisation (user 12-18; the default, MEGA_SCANNORM=0 the per-cube / per-window one): sr4's input z-scored by the
        scan's voxels > 0 (scrollsr upscale's, as the sr bank was made), its output by constants from a prepass of 27 sr4 tiles over
        the array (OM / OSD, all voxels, as scrollsr's whole-output statistics), mega2's windows by the papyrus statistics (voxels > the
@@ -306,6 +382,7 @@ int cmd_infer2(int argc, char **argv)
        MEGA_NORM_FIELD=1: every read divided by the scan's low-frequency field first (scanstat.c). */
     scanstat ss;
     const int SCN = scanstat_on(), FLD = scanstat_field_on();
+    const int SERN = getenv("MEGA_I2_SERNORM") && atoi(getenv("MEGA_I2_SERNORM"));
     double OM = 0, OSD = 1, MU2 = 0, SD2 = 1;
     if ((SCN || FLD) && scanstat_get(a, zp, &ss)) return 1;
     if (SCN) {
@@ -373,6 +450,34 @@ int cmd_infer2(int argc, char **argv)
                     if (cn[k] > CMAX) return fprintf(stderr, "mega infer2: WINDOW RULE: cube axis %d of %lld voxels > %lld\n", k, (long long)cn[k], (long long)CMAX), 3;
                     cmax[k] = cn[k] > cmax[k] ? cn[k] : cmax[k];
                 }
+                if (PARTS) {
+                    /* a core done by an earlier run: its part into the output, or its skip mark */
+                    char pn[64], pp[1200];
+                    snprintf(pn, sizeof pn, "%lld.%lld.%lld", (long long)kz, (long long)ky, (long long)kx);
+                    snprintf(pp, sizeof pp, "%s/%s.skip", pd, pn);
+                    struct stat st;
+                    if (!stat(pp, &st)) { nskip++, nres++; continue; }
+                    snprintf(pp, sizeof pp, "%s/%s.u8.zst", pd, pn);
+                    FILE *f = stat(pp, &st) ? nullptr : fopen(pp, "rb");
+                    if (f) {
+                        const size_t kN = (size_t)(kn[0] * kn[1] * kn[2]), zn = (size_t)st.st_size;
+                        void *zb = malloc(zn ? zn : 1);
+                        uint8_t *kb = malloc(kN);
+                        const size_t got = fread(zb, 1, zn, f);
+                        fclose(f);
+                        const size_t r = got == zn ? ZSTD_decompress(kb, kN, zb, zn) : 0;
+                        free(zb);
+                        if (got == zn && !ZSTD_isError(r) && r == kN) {
+                            for (int64_t z = 0; z < kn[0]; z++)
+                                for (int64_t y = 0; y < kn[1]; y++)
+                                    memcpy(out + ((k0[0] + z) * n[1] + k0[1] + y) * n[2] + k0[2], kb + (z * kn[1] + y) * kn[2], (size_t)kn[2]);
+                            free(kb), ncube++, nres++;
+                            continue;
+                        }
+                        free(kb);
+                        fprintf(stderr, "mega infer2: part %s unreadable: rerunning that core\n", pp);
+                    }
+                }
                 const int64_t cN = cn[0] * cn[1] * cn[2];
                 rd = realloc(rd, sizeof *rd * (size_t)cN);
                 /* the one read: everything this cube's prediction sees */
@@ -392,7 +497,15 @@ int cmd_infer2(int argc, char **argv)
                                 nfgk += az >= 0 && az < kn[0] && ay >= 0 && ay < kn[1] && ax >= 0 && ax < kn[2];
                             }
                         }
-                if ((double)nfgk < 1e-3 * (double)(kn[0] * kn[1] * kn[2])) { nskip++; continue; }
+                if ((double)nfgk < 1e-3 * (double)(kn[0] * kn[1] * kn[2])) {
+                    nskip++;
+                    if (PARTS) {
+                        char pn[64];
+                        snprintf(pn, sizeof pn, "%lld.%lld.%lld.skip", (long long)kz, (long long)ky, (long long)kx);
+                        if (wfile(pd, pn, "", 0)) return 1;
+                    }
+                    continue;
+                }
                 const int fg = nfg > 1000;
                 const double nn = fg ? (double)nfg : (double)cN, mu = SCN ? ss.mu0 : (fg ? sf : sa) / nn,
                              sd = SCN ? ss.sd0 : fmax(sqrt(fmax((fg ? qf : qa) / nn - mu * mu, 0)), 1e-6);
@@ -481,12 +594,14 @@ int cmd_infer2(int argc, char **argv)
                         for (int64_t ix = 0; ix < wn[2]; ix++) {
                             const int64_t o[3] = {wp[0][iz], wp[1][iy], wp[2][ix]};
                             par_for_z(P, wget_range, &(wget_j){U, uw, P, {os[0], os[1], os[2]}, {o[0], o[1], o[2]}});
-                            int64_t nz = 0;
-                            for (int64_t i = 0; i < P3; i++) nz += uw[i] != 0;
-                            if (!nz) continue;
-                            if (SCN)
-                                for (int64_t i = 0; i < P3; i++) xw[i] = (float)((uw[i] - MU2) / SD2);
-                            else unet2_norm(uw, P3, xw);
+                            if (SERN) {   /* (MEGA_I2_SERNORM=1: the old serial passes, for the bit-identity check of wnorm) */
+                                int64_t nz = 0;
+                                for (int64_t i = 0; i < P3; i++) nz += uw[i] != 0;
+                                if (!nz) continue;
+                                if (SCN)
+                                    for (int64_t i = 0; i < P3; i++) xw[i] = (float)((uw[i] - MU2) / SD2);
+                                else unet2_norm(uw, P3, xw);
+                            } else if (!wnorm(uw, P, xw, SCN, MU2, SD2)) continue;
                             const double ts = now();
                             nt_step_begin();
                             nt_mega2_out mo;
@@ -507,6 +622,22 @@ int cmd_infer2(int argc, char **argv)
                             out[((k0[0] + z) * n[1] + k0[1] + y) * n[2] + k0[2] + x] = (uint8_t)lround(fmin(fmax(v, 0), 1) * 255);
                         }
                 free(num), free(den), free(U);
+                if (PARTS) {
+                    /* the core as a part (written to .tmp, then renamed: a part is whole or absent) */
+                    const size_t kN = (size_t)(kn[0] * kn[1] * kn[2]);
+                    uint8_t *kb = malloc(kN);
+                    for (int64_t z = 0; z < kn[0]; z++)
+                        for (int64_t y = 0; y < kn[1]; y++)
+                            memcpy(kb + (z * kn[1] + y) * kn[2], out + ((k0[0] + z) * n[1] + k0[1] + y) * n[2] + k0[2], (size_t)kn[2]);
+                    char pn[64], a1[1200], a2[1200];
+                    snprintf(pn, sizeof pn, "%lld.%lld.%lld.tmp.zst", (long long)kz, (long long)ky, (long long)kx);
+                    const int w = wfile(pd, pn, kb, kN);
+                    free(kb);
+                    if (w) return 1;
+                    snprintf(a1, sizeof a1, "%s/%s", pd, pn);
+                    snprintf(a2, sizeof a2, "%s/%lld.%lld.%lld.u8.zst", pd, (long long)kz, (long long)ky, (long long)kx);
+                    if (rename(a1, a2)) return fprintf(stderr, "mega infer2: cannot rename %s\n", a1), 1;
+                }
                 ncube++;
                 tcpu += now() - tc0 - tg - tw;
                 printf("mega infer2: cube %lld %lld %lld (%lld x %lld x %lld at %lld %lld %lld): sr4 %d tiles %.1f s, mega2 %lld^3 -> windows %.1f s, "
@@ -516,6 +647,7 @@ int cmd_infer2(int argc, char **argv)
                 fflush(stdout);
             }
     nt_arr_close(a);
+    if (nres) printf("mega infer2: %lld cores resumed from %s\n", (long long)nres, pd);
     if (wfile(od, "ink.u8.zst", out, (size_t)N)) return 1;
     char b[1024];
     const int m = snprintf(b, sizeof b,
