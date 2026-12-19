@@ -65,7 +65,7 @@ int cmd_unet2(int argc, char **argv)
    nwc's nt_sample3), view a at 2.4 um (RandConv dilation 4..8, gain nodes every 256) and view c before its x4 at 9.362 um (1..2, 64);
    the held-out loss is unaugmented. --dv FILE (tools/dvprefix.py's DinoVol g256 compassrope, dv.* names): DinoVol as a second
    frozen teacher on view b (mad_norm'd): + WDV (--wdv, 1) x (1 - the token cosine through a second projection, m2.dproj2).
-   OUTDIR/d-<step>.nwc every 2000 steps and at the end (weights + optimiser; the teacher's are in it too). */
+   OUTDIR/d-<step>.nwc every --save S steps (2000) and at the end (weights + optimiser; the teacher's are in it too). */
 #include <pthread.h>
 #include <stdatomic.h>
 #include <unistd.h>
@@ -651,9 +651,9 @@ static int dload(const char *f)
 int cmd_distill(int argc, char **argv)
 {
     unet2_prec_defaults();
-    if (argc < 4) return fprintf(stderr, "usage: mega distill WSM.pt.zst OUTDIR [--p P] [--steps N] [--lr LR] [--workers W] [--block BH] [--reuse R] [--sources TSV] [--log LOG] [--wh WH] [--eval E] [--aug I,R,L,V,B] [--dv DV.pt.zst] [--wdv W]\n"), 2;
+    if (argc < 4) return fprintf(stderr, "usage: mega distill WSM.pt.zst OUTDIR [--p P] [--steps N] [--lr LR] [--workers W] [--block BH] [--reuse R] [--sources TSV] [--log LOG] [--wh WH] [--eval E] [--aug I,R,L,V,B] [--dv DV.pt.zst] [--wdv W] [--save S (2000)]\n"), 2;
     const char *wsm = argv[2], *out = argv[3], *srcs = "data/sslsources.tsv", *dvf = nullptr;
-    int steps = 20000, nw = 4, ev = 500, prep = 0;
+    int steps = 20000, nw = 4, ev = 500, prep = 0, sv = 2000;
     snprintf(DCACHE, sizeof DCACHE, "%s/cache", argv[3]);
     double lr = 3e-4, wh = 1, wdv = 1;
     uint64_t seed = 1;
@@ -673,6 +673,7 @@ int cmd_distill(int argc, char **argv)
         else if (!strcmp(a, "--log")) snprintf(DLOG, sizeof DLOG, "%s", v);
         else if (!strcmp(a, "--wh")) wh = atof(v);
         else if (!strcmp(a, "--eval")) ev = atoi(v);
+        else if (!strcmp(a, "--save")) sv = atoi(v) > 0 ? atoi(v) : 2000;
         else if (!strcmp(a, "--seed")) seed = strtoull(v, nullptr, 10);
         else if (!strcmp(a, "--cache")) snprintf(DCACHE, sizeof DCACHE, "%s", v);
         else if (!strcmp(a, "--prep")) prep = atoi(v);
@@ -856,7 +857,7 @@ int cmd_distill(int argc, char **argv)
             fflush(stdout);
             t0 = now();
         }
-        if (((it + 1) % 2000 == 0 || it + 1 == steps) && !dry) {   /* (no checkpoint from gpurun's dry pass: the real run would resume from it and train nothing) */
+        if (((it + 1) % sv == 0 || it + 1 == steps) && !dry) {   /* (no checkpoint from gpurun's dry pass: the real run would resume from it and train nothing) */
             char pth[1300];
             snprintf(pth, sizeof pth, "%s/d-%08d.nwc", out, it + 1);
             if (nt_save_opt(pth, &opt)) return fprintf(stderr, "mega distill: cannot write %s\n", pth), 1;
