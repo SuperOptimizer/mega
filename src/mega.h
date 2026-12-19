@@ -62,6 +62,11 @@ typedef struct scanstat_s {
 int scanstat_on(void);
 int scanstat_field_on(void);
 int scanstat_get(nt_arr *a, const char *path, scanstat *s);
+/* whole-scan normalisation, mode 1 (user 12-19; docs/plan.md "Normalisation"; m2.meta.norm 1): PATH.wscan.txt, "wscan 1 MU SD NAME MODE"
+   written by tools/bankstat.py --item (the item's source scan at ~37 um: native / real 9 um scans their own papyrus mu sd, items degraded
+   from a 2.4 um scan its M1-degraded mu_d sd_d). mega2's input x = (u8 - MU) / SD. 0 read, -1 none / bad (printed). MEGA_WSCAN=1: ft2 uses it */
+int wscan_get(const char *path, double *mu, double *sd);
+int wscan_on(void);
 float scanstat_field(const scanstat *s, int64_t sh0, double z, double y, double x);
 void scanstat_unfield_u8(const scanstat *s, int64_t sh0, const int64_t o[3], const int64_t n[3], uint8_t *u);
 void scanstat_unfield_f32(const scanstat *s, int64_t sh0, const int64_t o[3], const int64_t n[3], float *u);

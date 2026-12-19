@@ -19,6 +19,22 @@
 #include <sys/stat.h>
 #include "mega.h"
 
+int wscan_on(void)
+{
+    const char *e = getenv("MEGA_WSCAN");
+    return e && !strcmp(e, "1");
+}
+int wscan_get(const char *path, double *mu, double *sd)
+{
+    char p[PATH_MAX + 32];
+    snprintf(p, sizeof p, "%s.wscan.txt", path);
+    FILE *f = fopen(p, "r");
+    int v = 0;
+    const int ok = f && fscanf(f, "wscan %d %lf %lf", &v, mu, sd) == 3 && v == 1 && *sd > 0;
+    if (f) fclose(f);
+    if (!ok) fprintf(stderr, "mega: %s: no whole-scan statistics (tools/bankstat.py --item)\n", p);
+    return ok ? 0 : -1;
+}
 int scanstat_on(void)
 {
     const char *e = getenv("MEGA_SCANNORM");

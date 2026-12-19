@@ -24,7 +24,12 @@ void unet2_norm(const uint8_t *u, int64_t n, float *dst);
    warned of; train: the state then holds this run's slab (its checkpoints carry it). */
 void unet2_meta_pre(void);
 int unet2_meta_post(const char *what, int train);
-void unet2_meta_tag(void);   /* (a trainer: the state holds this run's slab, whatever was loaded) */
+void unet2_meta_tag(void);
+/* the input normalisation as checkpoint metadata, m2.meta.norm (user 12-19; docs/plan.md "Normalisation"): 0 each view's own
+   foreground z-score (Phase A and before), 1 whole-scan (tools/bankstat.py: x = (u8 - mu) / sd of the source scan), 2 scanstat.c's v2 whole-scan sidecars (ft2 12-18). A trainer sets its
+   mode before unet2_meta_tag; unet2_meta_norm() is the loaded checkpoint's (-1 untagged: per-view, as every checkpoint before 12-19) */
+void unet2_set_norm(int mode);
+int unet2_meta_norm(void);   /* (a trainer: the state holds this run's slab, whatever was loaded) */
 /* umbilicus input channels (MEGA2_UMB=1, user 12-18 "an umbilicus is allowed"): x gains 3 channels, the unit vector (z, y, x in the
    crop's axes) from the crop's centre toward the umbilicus axis, perpendicular to the scan's z, constant over the crop (crops are
    ~0.6 mm, the umbilicus mm to cm away); zeros: unknown (fragments, no sidecar, the 20 % dropout). The first conv's weight is then

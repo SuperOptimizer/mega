@@ -72,6 +72,8 @@
 - **Paris 4:** its labels are native 2.4 µm.
 - **Existing ink items** (items-synTo, seg9 strips, synthetic ink) go in at 9 µm, passed through sr4.
 - **Recipe:** the same as the current base's: crush and the other augmentations, RandConv, per-source sampler, 8-bit fine-tune.
+- **Teacher (user 12-19):** the public 2.5D ink models distilled through a volumetric pseudo-label teacher (section "S2 teacher" below).
+- **Normalisation:** whole-scan (section "Normalisation" below).
 
 **S3, evaluation.**
 - The current harness (frag5, frag6, p4h, 0814, w029 ink9) runs at 9 µm → sr4 → mega2, at k 2 AUC, against r9synTod-s8.
@@ -79,6 +81,74 @@
 - An optional joint sr4 + mega2 fine-tune comes last.
 
 **S4, small and fast.** Narrower students distilled from the S2 model, put on the winding-loop speed path (8-bit by the precision rules).
+
+## Normalisation: whole-scan statistics (user 12-19)
+The next S1 phase (P1024, bank3, and any P512 rerun on bank2), S2 and mega2 inference all use one per-scan mapping. Per-crop
+z-scores (distill's dnorm, unet2_norm) remain only behind the old flag, for Phase A checkpoints and the r9synTod line.
+- **Statistics:** computed once per source scan, on the CPU, by tools/bankstat.py.
+  - **Level:** the pyramid level nearest 37.45 µm (4 × 9.362). That is level 4 of a 2.4 µm scan and level 2 of a 9.362 µm scan, so training and inference scans are measured at the same physical resolution.
+  - **Sampling:** mid-planes of every chunk at that level. Each chunk's level-0 box goes through build/reserved -r, and a reserved chunk is never read. Paris 4's p4h box and harness band are skipped.
+  - **Values:** Otsu t over the voxels > 0, then the papyrus voxels' (> t) mu and sd.
+  - **View c:** the same histogram mapped through M1's intensity curve gives mu_d and sd_d, since view c is a degraded 9 µm view.
+- **Mapping:** x = (u8 − mu) / sd, using the stats of the scan the voxels come from.
+  - **Training:** view a uses mu/sd; view c uses mu_d/sd_d.
+  - **Inference:** the u8 is sr4's output for a 9 µm scan (sr4 keeps its input's intensity scale), and the stats are that 9 µm scan's own, from the same tool.
+- **Storage:** the table goes beside each bank index (HF mega-distill d2/bank3/scanstat.tsv, d2/bank2/scanstat.tsv). `mega distill --scanstat TSV` refuses a bank source that has no row. The S2 items and the infer2 harness items get ZARR.wscan.txt sidecars (`bankstat.py --item`) from their source scan's row: native 2.4 µm and real 9 µm items take mu/sd, and items degraded from a 2.4 µm scan take mu_d/sd_d. `mega ft2` uses them under MEGA_WSCAN=1 and refuses an INIT checkpoint of the other mode. `mega infer2` uses them automatically for a checkpoint whose m2.meta.norm is 1.
+- **Teachers:** they keep their own input conventions (wsm_norm, mad_norm). Only the student's input changes.
+- **Records:** every checkpoint records its norm mode (m2.meta), and train and inference must match per model (rule 12-19).
+
+## S2 teacher: volumetric pseudo-labels from the public 2.5D ink models (user 12-19)
+**Goal:** distil every public ink model into mega2's 3D ink head through a soft volumetric teacher. Lead #9 owns the design. The ink agent (a6da78f57ede5fa23) owns the surface render, depth-offset and splat tooling.
+
+1. **Surfaces / local frames:**
+   - from the sheet, normal and phase heads of WSM v2 (and later mega2): phase iso-surfaces, one per sheet (a mesh per wrap); or
+   - with no segmentation, local normal-aligned patches around sample points (p, n from the normal head).
+
+   Surface quality per point: the sheet-head confidence, the normal's local coherence, and the phase-gradient magnitude. Low means a sheet switch or compressed wraps.
+2. **Render** 33-layer stacks at depth offsets d ∈ {−4..+4} (9 µm voxels; step 1 to start, step 2 if the pilot shows a smooth profile). This reuses the ink agent's surfrender shift mode (inkqual `shifts`).
+3. **Run the public models:** Reader v3/v4, Studio and gambiarra; Hecate and TimeSformer only in their own domain (the scrolls and fragments they were trained on). No Qualzz20 models. Each 2D prediction at offset d is splatted to 3D at x = p + d·n (trilinear, weight-accumulated) on the 9.362 µm grid, then upsampled to 2.4 µm for mega2 the way 9 µm labels are.
+4. **Calibrate and combine:**
+   - each model is Platt-calibrated, then weighted by its k2 AUC on the Paris 4 native 3D labels and frag6, into one soft teacher volume T;
+   - a confidence volume C = (model agreement: 1 − the weighted std across models) × surface quality;
+   - voxels off every rendered surface get no teacher (C = 0).
+5. **S2 loss:**
+   - teacher term: C-weighted BCE of mega2's ink head to T, over all non-reserved data (tools/reserved -r on every box, prize filter);
+   - real-label term: real 3D labels (Paris 4 native, synthetic ink) sharpen depth.
+
+   The real-label weight is kept high enough that the teacher's depth blur cannot dominate.
+
+**Compute:**
+- **Measured (inkqual job 1300, one 5060 Ti class card at ~$0.11/h, 33-layer stacks):**
+  - a 4441 × 4097 px sheet (16 cm² at 9.362 µm) takes 20 s per offset each for Reader v3 and v4, and 548 s per offset for Studio;
+  - render 9 s.
+- **Per cm² and 9 offsets:** Readers ~23 s, Studio ~310 s, render ~5 s, so ~340 s ≈ $0.010 per cm². Studio is 90% of it, and Studio at step 2 offsets halves it.
+- **Per region:**
+
+  | Region | Area (est.) | GPU h | $ |
+  |---|---|---|---|
+  | Paris 4 box (pilot) | ~10 cm² | ~1 | ~$0.1 |
+  | 1756p sandwich-v5 pilot | ~50–100 cm² | ~5–10 | ~$0.5–1 |
+  | one full scroll (all wraps, ~1500–3000 cm²) | | ~140–280 | ~$15–30 |
+  | the S2 training subset (a few hundred cm² per scroll × 8–10 scrolls) | | ~100–200 | ~$10–20 |
+
+  The full-scroll line exceeds the per-job cap, so it would be split into jobs of ≤$3 and needs main's go. Gambiarra, Hecate and TimeSformer are priced after the pilot measures them.
+- **Storage:** T and C are u8, volcomp-compressed, on the 9 µm grid: ~2 bytes per voxel near surfaces only.
+
+**Validation:**
+- on Paris 4 / frag6, the teacher volume's 3D metrics (below) against the labels, per model and combined;
+- a short mega2 ink fine-tune (≤$3) with and without the teacher term, judged on the 3D metrics and the harness k2 AUC.
+
+**Order:** this design note; then the pilot on 1756p sandwich-v5 and one Paris 4 box (the ink agent renders and runs the models; mega splats and combines); then the A/B.
+
+## 3D ink metrics (user 12-19: true volumetric ink is mega2's headline output)
+mega2 is judged in 3D, not only by surface AUC. The metrics are reported for the teacher volume T and for every mega2 ink checkpoint, beside the harness k2 AUC table. Region: the Paris 4 native 2.4 µm labels (p4h eval box), plus frag6 where labels allow.
+- **Voxel AUC:** ROC AUC of the 2.4 µm prediction against the native 3D Paris 4 labels, over the labelled papyrus voxels (k0, and k2 with the same dilation convention as the harness).
+- **Depth localisation:** along the surface normal at labelled ink points, the profile of the prediction across the sheet thickness:
+  - the FWHM in µm;
+  - the peak offset in µm from the labelled face (the inner face, toward the umbilicus; signed).
+- **Recto/verso:** the share of labelled ink points whose prediction peak lies on the labelled face's side of the sheet's mid-surface (from the sheet/phase heads).
+- **Leakage:** the mean prediction in the neighbouring wraps (±1 sheet along the normal, past the inter-sheet gap) over the labelled point's own peak, as a ratio. Lower is better.
+- **Tool:** tools/ink3d.py PRED LABELS SHEET → one row per checkpoint in val/ink3d.tsv.
 
 ## Gates and timeline
 **Rules:**
@@ -197,4 +267,4 @@ the downstream metrics: the rules above are the yardstick, read as a trade-off t
 - **nwc:** CPU tests for the mega2 forward and backward against a double reference (ufsm's test_attn and test_hybrid_identity pattern). The memory dry-build prints bytes per voxel and is checked against the targets. The gate passes.
 - **sr4:** held-out pair metrics, plus a fly-through video of one fragment, 9 µm against sr4 against real 2.4 µm.
 - **Distillation:** teacher-feature cosine on held-out boxes, and sheetcmp2 of the student's winding heads against WSM.
-- **Ink:** the harness table per checkpoint, scored on the desk, identical to how the base was scored.
+- **Ink:** the harness table per checkpoint, scored on the desk, identical to how the base was scored. Beside it, the 3D ink metrics (voxel AUC, depth FWHM / peak offset, recto/verso, leakage) for the teacher volume and each mega2 checkpoint.

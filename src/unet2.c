@@ -101,18 +101,23 @@ int unet2_params(nt *p, const char **names)
     return NREG;
 }
 int64_t unet2_count(void) { return NPAR; }
-static nt META;
+static nt META, METAN;
+static int NORM_LOADED = -1, NORM_SET;
 void unet2_meta_pre(void)
 {
     if (!META) META = nt_state("m2.meta.slab", 1, (int64_t[]){1});
+    if (!METAN) METAN = nt_state("m2.meta.norm", 1, (int64_t[]){1});
     const float v = -1;
-    nt_param_set(META, &v);
+    nt_param_set(META, &v), nt_param_set(METAN, &v);
 }
+int unet2_meta_norm(void) { return NORM_LOADED; }
+void unet2_set_norm(int mode) { NORM_SET = mode; }
 int unet2_meta_post(const char *what, int train)
 {
     if (!META) unet2_meta_pre();
-    float v;
-    nt_param_get(META, &v);
+    float v, vn;
+    nt_param_get(META, &v), nt_param_get(METAN, &vn);
+    NORM_LOADED = vn < 0 ? -1 : (int)vn;
     const int s = unet2_cfg()->slab, any = getenv("MEGA2_SLAB_ANY") && strcmp(getenv("MEGA2_SLAB_ANY"), "0");
     if (v < 0) fprintf(stderr, "%s: untagged checkpoint (no m2.meta.slab): its training slab unknown; this run's MEGA2_SLAB %d\n", what, s);
     else if ((int)v != s) {
@@ -126,8 +131,9 @@ int unet2_meta_post(const char *what, int train)
 void unet2_meta_tag(void)
 {
     if (!META) META = nt_state("m2.meta.slab", 1, (int64_t[]){1});
-    const float w = (float)unet2_cfg()->slab;
-    nt_param_set(META, &w);
+    if (!METAN) METAN = nt_state("m2.meta.norm", 1, (int64_t[]){1});
+    const float w = (float)unet2_cfg()->slab, wn = (float)NORM_SET;
+    nt_param_set(META, &w), nt_param_set(METAN, &wn);
 }
 void unet2_norm(const uint8_t *u, int64_t n, float *dst)
 {

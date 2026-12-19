@@ -405,6 +405,7 @@ int cmd_infer2(int argc, char **argv)
         printf("mega infer2: umbilicus channels (MEGA2_UMB): %s\n", UMB.n ? "from ZARR.umb.txt" : "none for this array (zeros)");
     }
     double OM = 0, OSD = 1, MU2 = 0, SD2 = 1;
+    int WS = 0;   /* (the checkpoint's m2.meta.norm is 1: mega2's windows by ZARR.wscan.txt; needs the whole-scan path, MEGA_SCANNORM on) */
     if ((SCN || FLD) && scanstat_get(a, zp, &ss)) return 1;
     if (SCN) {
         /* (the nets first: a zero tile and window compile them, then the weights) */
@@ -425,6 +426,7 @@ int cmd_infer2(int argc, char **argv)
         if (nt_load(ck)) return fprintf(stderr, "mega infer2: %s: cannot load\n", ck), 1;
         if (unet2_meta_post("mega infer2", 0)) return 3;
         loaded = 1;
+        if (unet2_meta_norm() == 1) WS = 1;
         float *pt = malloc(sizeof(float) * (size_t)T3);
         double m1 = 0, m2 = 0, nn = 0, p1 = 0, p2 = 0, pn = 0;
         for (int pass = 0; pass < 2; pass++)
@@ -452,6 +454,11 @@ int cmd_infer2(int argc, char **argv)
         free(pt);
         if (pn > 1000) MU2 = p1 / pn, SD2 = fmax(sqrt(fmax(p2 / pn - MU2 * MU2, 0)), 1e-6);
         else MU2 = ss.mu, SD2 = ss.sd;
+        if (WS) {   /* (m2.meta.norm 1: the checkpoint was trained on bankstat's whole-scan mapping; the prepass's MU2 / SD2 printed for reference) */
+            printf("mega infer2: prepass papyrus mu %.2f sd %.2f; the checkpoint is m2.meta.norm 1: ", MU2, SD2);
+            if (wscan_get(zp, &MU2, &SD2)) return 1;
+            printf("ZARR.wscan.txt mu %.2f sd %.2f\n", MU2, SD2);
+        }
         printf("mega infer2: whole-scan normalisation%s: sr4 in mu %.2f sd %.2f, out %.4g / %.4g; mega2 papyrus (> %d) mu %.2f sd %.2f; nets loaded + prepass %.1f s\n",
                FLD ? " + field" : "", ss.mu0, ss.sd0, OM, OSD, ss.t, MU2, SD2, now() - t0);
         fflush(stdout);
@@ -573,6 +580,7 @@ int cmd_infer2(int argc, char **argv)
                                     unet2_meta_pre();
                                     if (nt_load(ck)) return fprintf(stderr, "mega infer2: %s: cannot load\n", ck), 1;
                                     if (unet2_meta_post("mega infer2", 0)) return 3;
+                                    if (unet2_meta_norm() == 1) return fprintf(stderr, "mega infer2: the checkpoint is m2.meta.norm 1 (whole-scan): MEGA_SCANNORM=0 does not apply\n"), 3;
                                     loaded = 1;
                                     printf("mega infer2: %d sr4 parameters, %.2fM mega2 parameters; first tile + window %.1f s (load + compile)\n", SP.n,
                                            (double)unet2_count() / 1e6, now() - t0);

@@ -90,7 +90,11 @@ static int f2rows(const char *tsv, f2row **out)
             if (hs[i]) nt_arr_cache(hs[i], cb);
         nt_arr_shape(r->ct, r->sh);
         if (unet2_umb()) umb_load(ctp, &r->umb);
-        if (scanstat_on()) {   /* (inference normalises by the scan's statistics: the crops alike) */
+        double wmu, wsd;
+        if (wscan_on()) {   /* (mode 1, bankstat: the S1 bank's mapping, x = (u8 - mu) / sd of the source scan) */
+            if (wscan_get(ctp, &wmu, &wsd)) return fclose(f), -1;
+            r->hasn = 1, r->snorm[0] = 0, r->snorm[1] = 255, r->snorm[2] = wmu, r->snorm[3] = 1 / wsd;
+        } else if (scanstat_on()) {   /* (inference normalises by the scan's statistics: the crops alike) */
             scanstat ss;
             if (scanstat_get(r->ct, ctp, &ss)) return fprintf(stderr, "mega ft2: %s: scan statistics failed\n", nm), fclose(f), -1;
             r->hasn = 1, r->snorm[0] = 0, r->snorm[1] = 255, r->snorm[2] = ss.mu, r->snorm[3] = 1 / ss.sd;
@@ -499,6 +503,9 @@ int cmd_ft2(int argc, char **argv)
     unet2_meta_pre();
     if (strcmp(init, "-") && nt_load(init)) return fprintf(stderr, "mega ft2: %s: cannot load\n", init), 1;
     if (strcmp(init, "-") && unet2_meta_post("mega ft2: INIT", 0)) return 1;
+    if (strcmp(init, "-") && (unet2_meta_norm() == 1) != wscan_on())
+        return fprintf(stderr, "mega ft2: INIT %s was trained with m2.meta.norm %d, this run %s: set MEGA_WSCAN=%d (train and infer normalisation match per model)\n",
+                       init, unet2_meta_norm(), wscan_on() ? "MEGA_WSCAN=1" : "not", unet2_meta_norm() == 1), 2;
     const int np = unet2_params(nullptr, nullptr);
     nt *p = malloc(sizeof *p * (size_t)np), *g = malloc(sizeof *g * (size_t)np);
     unet2_params(p, nullptr);
@@ -511,6 +518,7 @@ int cmd_ft2(int argc, char **argv)
         if (nt_load_opt(d, &opt)) return fprintf(stderr, "mega ft2: %s: cannot resume\n", d), 1;
         if (unet2_meta_post("mega ft2: resume", 0)) return 1;
     }
+    unet2_set_norm(wscan_on() ? 1 : scanstat_on() ? 2 : 0);   /* (m2.meta.norm 2: scanstat.c's whole-scan v2 sidecars, level-0 boxes; S2 moves to 1, bankstat) */
     unet2_meta_tag();
     atomic_store(&fnext, (long long)opt.t * 2);
     printf("mega ft2: P %lld, %d rows (%s), init %s, %.2fM parameters, lr %.3g -> %.3g (warm-up %d), %d steps from %lld, geo %.2f aug %.2f,%.2f,%.2f,%.2f,%.2f\n",

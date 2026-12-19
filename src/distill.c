@@ -86,8 +86,10 @@ typedef struct {
     int64_t shp[3], zmax, zex0, zex1;
     int32_t *cand;   /* level-5 papyrus points (z y x) */
     int64_t ncand;
+    float smu, ssd, smud, ssdd;   /* (--scanstat: the scan's whole-scan papyrus mean / sd, raw and as M1 degrades it; tools/bankstat.py) */
+    int shas;
 } dsrc;
-typedef struct { uint8_t *a, *b; int held; } dsamp;
+typedef struct { uint8_t *a, *b; int held; float mu, sd, mud, sdd; } dsamp;
 static dsrc *DS;
 static int NDS;
 static int64_t DP = 256, DT = 64, DBH = 512;
@@ -100,6 +102,38 @@ static char DRES[1200], DLOG[1200], DCACHE[1200];
 static char DBANK[1200];
 static int *DBSI, *DBHELD, NBK;
 static int DDV;   /* (--dv: DinoVol the second teacher) */
+/* --scanstat TSV (user 12-19: the next phase, S2 and inference normalise by whole-scan statistics; docs/plan.md "Normalisation"):
+   tools/bankstat.py's table (name ... mu sd ... mu_d sd_d). The student's input is x = (u8 - mu) / sd with its block's scan's stats:
+   view a mu / sd, view c (from the degraded view b) mu_d / sd_d; the held set alike. Without it: each view's own foreground z-score
+   (dnorm / unet2_norm, Phase A's). A source of the bank with no row is refused. Checkpoints carry the mode: m2.meta.norm (unet2.h) */
+static int DSCN;
+static double DNM[4];   /* (the sample in the step: mu_a, sd_a, mu_c, sd_c; set by the trainer before dprep / dgraph) */
+static void dset(const dsamp *s) { DNM[0] = s->mu, DNM[1] = s->sd, DNM[2] = s->mud, DNM[3] = s->sdd; }
+static int dscan_load(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return fprintf(stderr, "mega distill: --scanstat %s: cannot read\n", path), -1;
+    char ln[1024], nm[128];
+    int n = 0;
+    while (fgets(ln, sizeof ln, f)) {
+        if (ln[0] == '#') continue;
+        double c[13];
+        if (sscanf(ln, "%127s %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf", nm, &c[0], &c[1], &c[2], &c[3], &c[4], &c[5], &c[6], &c[7], &c[8], &c[9],
+                   &c[10], &c[11], &c[12]) != 14) continue;
+        for (int i = 0; i < NDS; i++)
+            if (!strcmp(DS[i].name, nm)) DS[i].smu = (float)c[6], DS[i].ssd = (float)c[7], DS[i].smud = (float)c[11], DS[i].ssdd = (float)c[12], DS[i].shas = 1, n++;
+    }
+    fclose(f);
+    printf("mega distill: whole-scan normalisation (--scanstat %s): %d sources\n", path, n);
+    return 0;
+}
+/* the view's float input: whole-scan (DSCN) or its own foreground z-score */
+static void dfloat(const uint8_t *u, int64_t n, float *dst, int viewc)
+{
+    if (!DSCN) { unet2_norm(u, n, dst); return; }
+    const double mu = DNM[2 * viewc], is = 1 / DNM[2 * viewc + 1];
+    for (int64_t i = 0; i < n; i++) dst[i] = (float)((u[i] - mu) * is);
+}
 static void *dcand_w(void *arg);
 static void dthin(dsrc *s, const char *cp);
 static pthread_mutex_t dmu = PTHREAD_MUTEX_INITIALIZER, dlogmu = PTHREAD_MUTEX_INITIALIZER;
@@ -474,6 +508,8 @@ static int dbank_load(void)
                 if (!strcmp(DS[i].name, nm)) { DBSI[k] = i, DBHELD[k] = h, ok++; break; }
     fclose(f);
     NBK = n;
+    for (int i = 0; i < n && DSCN; i++)
+        if (DBSI[i] >= 0 && !DS[DBSI[i]].shas) return fprintf(stderr, "mega distill: --scanstat: no row for %s (block %d): run tools/bankstat.py on the bank\n", DS[DBSI[i]].name, i), -1;
     int nh = 0;
     for (int i = 0; i < n; i++) nh += DBHELD[i] == 1;
     printf("mega distill: block bank %s: %d blocks (%d held) of %lld^3, of %d sources\n", DBANK, ok, nh, (long long)DBH, NDS);
@@ -606,7 +642,7 @@ static void *dworker(void *arg)
         pthread_mutex_lock(&dmu);
         while (dqn[held] == DQ && !atomic_load(&dstop)) pthread_cond_wait(&dcv2, &dmu);
         dt_full += (long long)((now() - tq) * 1e6), dsamples++;
-        DQB[held][(dqh[held] + dqn[held]++) % DQ] = (dsamp){a, b, held};
+        DQB[held][(dqh[held] + dqn[held]++) % DQ] = (dsamp){a, b, held, DS[si].smu, DS[si].ssd, DS[si].smud, DS[si].ssdd};
         pthread_cond_broadcast(&dcv);
         pthread_mutex_unlock(&dmu);
     }
@@ -639,7 +675,7 @@ static dsamp *dheld_make(int n)
         int ok = -1;
         for (int t = 0; t < 8 && ok; t++) ok = dviews(v, DS[si].hum, &r, a, b, af, bf, tmp);
         if (ok) { free(a), free(b), si = -1; continue; }
-        hs[k++] = (dsamp){a, b, 1};
+        hs[k++] = (dsamp){a, b, 1, DS[si].smu, DS[si].ssd, DS[si].smud, DS[si].ssdd};
     }
     free(v), free(af), free(bf), free(tmp);
     if (k < n) return fprintf(stderr, "mega distill: held set: %d of %d views\n", k, n), free(hs), nullptr;
@@ -722,6 +758,7 @@ static void dprep(float *xt, float *fg, float *xd, int viewc, const aug2_cfg *ac
         const uint8_t *u = viewc ? ub : ua;
         aug2_in in = {.irt = 0};
         dnorm(u, S * S * S, in.norm);
+        if (DSCN) in.norm[2] = DNM[2 * viewc], in.norm[3] = 1 / DNM[2 * viewc + 1];
         in.ct = in.tg = nt_input(NT_U8, 3, (int64_t[]){S, S, S}, u);
         nt xx, t_, m_;
         aug2_apply(&ac[viewc], aseed, nullptr, S, &in, &xx, &t_, &m_);
@@ -741,7 +778,8 @@ static nt dgraph(float *xa, float *xb, float *xt, float *fg, int viewc, nt proj,
         const uint8_t *u = viewc ? ub : ua;
         aug2_in in = {.irt = 0};
         const double q0 = now();
-        dnorm(u, S * S * S, in.norm);
+        if (DSCN) in.norm[0] = 0, in.norm[1] = 255, in.norm[2] = DNM[2 * viewc], in.norm[3] = 1 / DNM[2 * viewc + 1];
+        else dnorm(u, S * S * S, in.norm);
         const double q1 = now();
         in.ct = in.tg = nt_input(NT_U8, 3, (int64_t[]){S, S, S}, u);
         const double q2 = now();
@@ -802,7 +840,7 @@ int cmd_distill(int argc, char **argv)
 {
     unet2_prec_defaults();
     if (argc < 4) return fprintf(stderr, "usage: mega distill WSM.pt.zst OUTDIR [--p P] [--steps N] [--lr LR] [--workers W] [--block BH] [--reuse R] [--sources TSV] [--log LOG] [--wh WH] [--eval E] [--aug I,R,L,V,B] [--dv DV.pt.zst] [--wdv W] [--save S (2000)]\n"), 2;
-    const char *wsm = argv[2], *out = argv[3], *srcs = "data/sslsources.tsv", *dvf = nullptr;
+    const char *wsm = argv[2], *out = argv[3], *srcs = "data/sslsources.tsv", *dvf = nullptr, *sst = nullptr;
     int steps = 20000, nw = 4, ev = 500, prep = 0, nviews = 0, sv = 2000, nhf = 64, evonly = 0;
     snprintf(DCACHE, sizeof DCACHE, "%s/cache", argv[3]);
     double lr = 3e-4, wh = 1, wdv = 1;
@@ -836,6 +874,7 @@ int cmd_distill(int argc, char **argv)
         else if (!strcmp(a, "--plan-k0")) DPK0 = atoi(v);
         else if (!strcmp(a, "--plan-k1")) DPK1 = atoi(v);
         else if (!strcmp(a, "--dv")) dvf = v, DDV = 1;
+        else if (!strcmp(a, "--scanstat")) sst = v, DSCN = 1;
         else if (!strcmp(a, "--wdv")) wdv = atof(v);
         else if (!strcmp(a, "--aug")) {
             ac[0].int_p = ac[0].rc_p = ac[0].il_p = ac[0].inv_p = ac[0].blank_p = 0;
@@ -857,6 +896,7 @@ int cmd_distill(int argc, char **argv)
     if (system(d)) return 1;
     if (feed_deg_init("data/degmodel-v1.json", seed)) return 1;
     if (dsources(srcs) <= 0) return fprintf(stderr, "mega distill: no sources\n"), 1;
+    if (sst && dscan_load(sst)) return 1;
     if (prep) return 0;   /* (--prep 1: the sources' candidates into the cache, no GPU) */
     if (*DPLAN) {   /* (--make-plan: the bank's blocks from a plan; DMK_N only has to be > 0) */
         if (dplan_load()) return 1;
@@ -948,6 +988,7 @@ int cmd_distill(int argc, char **argv)
         if (nt_load_opt(d, &opt)) return fprintf(stderr, "mega distill: %s: cannot resume\n", d), 1;
         if (unet2_meta_post("mega distill: resume", 0)) return 1;
     }
+    unet2_set_norm(DSCN);   /* (m2.meta.norm: 1 whole-scan --scanstat, 0 per-view z-score) */
     unet2_meta_tag();
     if (wsm_load_torch(wsm) || dload(dvf)) return 1;   /* (the teachers' values again: a resumed file holds them too, as they were) */
     printf("mega distill: P %lld (teacher %lld^3 at 9.362 um, %lld^3 tokens), %.2fM student parameters, %d sources, lr %.3g, wh %.2f, %d steps from %lld, "
@@ -975,7 +1016,8 @@ int cmd_distill(int argc, char **argv)
         dsamp s = dtake(0);
         const double tp0 = now();
         tw += tp0 - tq;
-        if (!aon) unet2_norm(s.a, P3, xa), unet2_norm(s.b, T3, xb);   /* (with aug2 the student reads the u8 views, not these: P^3 floats a step) */
+        dset(&s);
+        if (!aon) dfloat(s.a, P3, xa, 0), dfloat(s.b, T3, xb, 1);   /* (with aug2 the student reads the u8 views, not these: P^3 floats a step) */
         wsm_norm(s.b, T3, xt);
         if (DDV) mad_norm(s.b, T3, xd);
         for (int64_t i = 0; i < T3; i++) fg[i] = s.b[i] != 0;
@@ -1032,7 +1074,8 @@ int cmd_distill(int argc, char **argv)
             const int nh = HS ? nhf : ev / 50 > 2 ? ev / 50 : 2;
             for (int k = 0; k < nh; k++) {
                 dsamp q = HS ? HS[k] : dtake(1);
-                unet2_norm(q.a, P3, xa), unet2_norm(q.b, T3, xb), wsm_norm(q.b, T3, xt);
+                dset(&q);
+                dfloat(q.a, P3, xa, 0), dfloat(q.b, T3, xb, 1), wsm_norm(q.b, T3, xt);
                 if (DDV) mad_norm(q.b, T3, xd);
                 for (int64_t i = 0; i < T3; i++) fg[i] = q.b[i] != 0;
                 nt_step_begin();
