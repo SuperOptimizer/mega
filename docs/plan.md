@@ -148,7 +148,8 @@ mega2 is judged in 3D, not only by surface AUC. The metrics are reported for the
   - the peak offset in µm from the labelled face (the inner face, toward the umbilicus; signed).
 - **Recto/verso:** the share of labelled ink points whose prediction peak lies on the labelled face's side of the sheet's mid-surface (from the sheet/phase heads).
 - **Leakage:** the mean prediction in the neighbouring wraps (±1 sheet along the normal, past the inter-sheet gap) over the labelled point's own peak, as a ratio. Lower is better.
-- **Tool:** tools/ink3d.py PRED LABELS SHEET → one row per checkpoint in val/ink3d.tsv.
+- **Tool:** tools/ink3d.py ITEM=DIRS --pred NAMES [--out val/ink3d.tsv] (NAME/fine: infer2 MEGA_I2_FINE's 2.4 µm ink).
+- **Baseline to beat (p4h b0-b3, 12-19):** r9synTod-s8 voxel AUC .674, k2 .689, FWHM 140 µm, peak +21 µm, recto .647, **leakage .74** (main 12-19: the number mega2 must beat); gamb2x .553 / .563 / 63 µm / +26 µm / .600 / .52.
 
 ## Gates and timeline
 **Rules:**
