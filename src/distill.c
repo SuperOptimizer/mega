@@ -516,13 +516,19 @@ static nt dup4z(nt x, int64_t a, int64_t b)
 /* aug2_in's norm: unet2_norm's foreground z-score as x = (clamp(u, 0, 255) - mu) / sd */
 static void dnorm(const uint8_t *u, int64_t n, double p[4])
 {
-    double s = 0, q = 0, sa = 0, qa = 0;
-    int64_t k = 0;
-    for (int64_t i = 0; i < n; i++) {
-        const double v = u[i];
-        sa += v, qa += v * v;
-        if (u[i]) s += v, q += v * v, k++;
+    /* (from a histogram: the same sums - integers, exact in a double below 2^53 - at a third of the time; zeros add nothing, so the
+       sums over all voxels are the foreground's) */
+    int64_t c[4][256] = {{0}};
+    int64_t i = 0;
+    for (; i + 4 <= n; i += 4) c[0][u[i]]++, c[1][u[i + 1]]++, c[2][u[i + 2]]++, c[3][u[i + 3]]++;
+    for (; i < n; i++) c[0][u[i]]++;
+    double s = 0, q = 0;
+    for (int v = 1; v < 256; v++) {
+        const double m = (double)(c[0][v] + c[1][v] + c[2][v] + c[3][v]);
+        s += v * m, q += (double)v * v * m;
     }
+    const int64_t k = n - (c[0][0] + c[1][0] + c[2][0] + c[3][0]);
+    const double sa = s, qa = q;
     const int fg = k > 1000;
     const double nn = fg ? (double)k : (double)n, mu = (fg ? s : sa) / nn, sd = fmax(sqrt(fmax((fg ? q : qa) / nn - mu * mu, 0)), 1e-6);
     p[0] = 0, p[1] = 255, p[2] = mu, p[3] = 1 / sd;
@@ -773,7 +779,8 @@ int cmd_distill(int argc, char **argv)
         dsamp s = dtake(0);
         const double tp0 = now();
         tw += tp0 - tq;
-        unet2_norm(s.a, P3, xa), unet2_norm(s.b, T3, xb), wsm_norm(s.b, T3, xt);
+        if (!aon) unet2_norm(s.a, P3, xa), unet2_norm(s.b, T3, xb);   /* (with aug2 the student reads the u8 views, not these: P^3 floats a step) */
+        wsm_norm(s.b, T3, xt);
         if (DDV) mad_norm(s.b, T3, xd);
         for (int64_t i = 0; i < T3; i++) fg[i] = s.b[i] != 0;
         const double w = it < 1000 ? (it + 1) / 1000.0 : 1, f = (double)(it > 1000 ? it - 1000 : 0) / fmax(steps - 1000, 1);
