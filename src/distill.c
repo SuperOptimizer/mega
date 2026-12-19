@@ -572,6 +572,7 @@ static void dprep(float *xt, float *fg, float *xd, int viewc, const aug2_cfg *ac
         dkeep(viewc ? &DS_XC : &DS_XA, viewc ? "dst.xc" : "dst.xa", xx);
     }
 }
+static double DTR[8];   /* (MEGA_DTRACE=1: the student trace's parts, seconds summed: dnorm, u8 input, aug2, forward, losses, grad, opt, outs) */
 static nt dgraph(float *xa, float *xb, float *xt, float *fg, int viewc, nt proj, double wh, nt *Ltok, nt *Lhead, const aug2_cfg *ac,
                  uint64_t aseed, const uint8_t *ua, const uint8_t *ub, float *xd, nt proj2, double wdv, nt *Ldv)
 {
@@ -583,15 +584,22 @@ static nt dgraph(float *xa, float *xb, float *xt, float *fg, int viewc, nt proj,
         const int64_t S = viewc ? T : P;
         const uint8_t *u = viewc ? ub : ua;
         aug2_in in = {.irt = 0};
+        const double q0 = now();
         dnorm(u, S * S * S, in.norm);
+        const double q1 = now();
         in.ct = in.tg = nt_input(NT_U8, 3, (int64_t[]){S, S, S}, u);
+        const double q2 = now();
         nt xx, t_, m_;
         aug2_apply(&ac[viewc], aseed, nullptr, S, &in, &xx, &t_, &m_);
+        DTR[0] += q1 - q0, DTR[1] += q2 - q1, DTR[2] += now() - q2;
         x = viewc ? dup4(xx) : xx;
     } else
         x = viewc ? dup4(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, xb)) : nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, P, P, P}, xa);
     nt_mega2_out o;
+    const double q3 = now();
     nt h = unet2_forward(x, &o);
+    const double q4 = now();
+    DTR[3] += q4 - q3;
     nt bd = DS_BD, Q = DS_Q, phic = DS_PHIC, cs = DS_CS;
     /* tokens: student [1][G^3][384] x proj -> [1][G^3][480]; teacher WSM_TOK [1][480][G][G][G] (kept: DS_TOK) */
     const int64_t G = T / 8, G3 = G * G * G;
@@ -617,6 +625,7 @@ static nt dgraph(float *xa, float *xb, float *xt, float *fg, int viewc, nt proj,
         *Lhead = *Lhead ? nt_add(*Lhead, l) : l;
     }
     nt L = nt_add(*Ltok, nt_muls(*Lhead, wh));
+    DTR[4] += now() - q4;
     return DDV ? nt_add(L, nt_muls(*Ldv, wdv)) : L;
 }
 /* DinoVol's dv.* parameters from tools/dvprefix.py's file (null: none); 0, -1 */
@@ -780,10 +789,14 @@ int cmd_distill(int argc, char **argv)
         tdp += tp2 - tp1;
         nt_step_begin();
         nt L = dgraph(xa, xb, xt, fg, it & 1, proj, wh, &lt, &lh, aon ? ac : nullptr, aseed, s.a, s.b, xd, proj2, wdv, &ld);
+        const double q5 = now();
         nt_grad(L, np, p, g);
+        const double q6 = now();
         nt_opt_step(&opt, g);
+        const double q7 = now();
         nt_out(lt, lv), nt_out(lh, lv + 1);
         if (DDV) nt_out(ld, lv + 2);
+        DTR[5] += q6 - q5, DTR[6] += q7 - q6, DTR[7] += now() - q7;
         const double tp3 = now();
         if (dasync) nt_step_end_async();
         else nt_step_end();
@@ -795,6 +808,9 @@ int cmd_distill(int argc, char **argv)
                    sl[2] / fmax(ns, 1), opt.lr, (now() - t0) * 20, tw * 20, (long long)dblocks, (double)dbytes / 1e9);
             printf("  step parts (ms/step): host prep %.0f, teachers (dprep, begin..end) %.0f, student trace %.0f, student step end %.0f\n", th_ * 20, tdp * 20,
                    tst * 20, tse * 20);
+            printf("  student trace parts (ms/step): dnorm %.0f, u8 input %.0f, aug2 %.0f, forward %.0f, losses %.0f, grad %.0f, opt %.0f, outs %.0f\n", DTR[0] * 20,
+                   DTR[1] * 20, DTR[2] * 20, DTR[3] * 20, DTR[4] * 20, DTR[5] * 20, DTR[6] * 20, DTR[7] * 20);
+            memset(DTR, 0, sizeof DTR);
             th_ = tdp = tst = tse = 0;
             {   /* (the loader by stage, per sample made, worker time: worker time / workers is the rate it can feed) */
                 const double ns_ = (double)(dsamples > 0 ? dsamples : 1);
