@@ -11,7 +11,6 @@
 # over the cores holding labelled surface points (tools/i2cubes.py, I2CORE = the core, default 224), the rest 0; INFER_ARGS go to infer2.
 # Precision: mega infer's default (fp8 activations, data/prec-infer.set, from 2026-12-14; MEGA_INFER_PREC=bf16 for the old harness numbers).
 set -u
-export MCUDA_DRIVER=${MCUDA_DRIVER:-libcuda}   # (mega pinned to libcuda while nvrm's canary runs beside gnome-shell: a238, 2026-12-14)
 export MCUDA_SASS_FALLBACKS=${MCUDA_SASS_FALLBACKS:-/data/mega/val/sass-fallbacks.log}   # (a950's audit: kernels that fell back to NVIDIA's compiler)
 C=$1 N=$2 ITEMS=${3:-frag5 frag6 p4h} D=/data/mega PY=${PY:-/data/inksdk-venv-villa/bin/python}
 G=${VAL_G:-sh third_party/nwc/scripts/gpurun.sh -g mega -e 2400}   # (VAL_G: another gpurun call, e.g. "env GPURUN_OWNER=mega sh third_party/nwc/scripts/gpurun.sh -g 1 -e 2400" to leave gpu0 to recon)

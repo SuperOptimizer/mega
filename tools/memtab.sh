@@ -8,7 +8,7 @@
 # ~30 GB/step (74 GB RSS, 6.5), 384 does not fit (18.6 GB: the stem norm backward's 5 full-res buffers); infer 256 4.4 GB,
 # 384 14.7 GB, 512 does not fit.
 cd "$(dirname "$0")/.." || exit 1   # (a mega checkout on forlindesk2 with build/mega)
-export MCUDA_DRIVER=libcuda NWC_TUNE=cached NWC_SEARCH=cached NWC_MCC=${MCCP:-$HOME/.local/mcc-e65fb69/mcc} NWC_CACHE=/data/nwc-warm NWC_VRAM=15000M NWC_MEM_REPORT=2
+export NWC_TUNE=cached NWC_SEARCH=cached NWC_MCC=${MCCP:-$HOME/.local/mcc-e65fb69/mcc} NWC_CACHE=/data/nwc-warm NWC_VRAM=15000M NWC_MEM_REPORT=2
 C=/data/mega/hf/ink_3d_dino_guided/ckpt_78k_fullsup.pth L=/data/mega/dl/memtab${L2:+-cf8}
 mkdir -p $L
 for s in ${SIDES:-192 256 320 384}; do for sb in ${SBS:-0 100}; do

@@ -15,7 +15,7 @@
 # training items' distribution, /data/mega/ft/qref-armA5.txt from tools/qref.py): NAME-sSEED and NAME-sSEED-qm.
 # ARMS (default "ctl rc deg"), SEEDS (default "7 8"); NOQM=1: no quantile-matched scoring; M4_G: the gpurun call (val.sh: VAL_G); MEGA: the binary.
 cd "$(dirname "$0")/.." || exit 1
-export MCUDA_DRIVER=libcuda NWC_TUNE=cached NWC_SEARCH=cached NWC_MCC=${MCCP:-$HOME/.local/mcc-e65fb69/mcc} NWC_CACHE=/data/nwc-warm NWC_STORE_BF16=100
+export NWC_TUNE=cached NWC_SEARCH=cached NWC_MCC=${MCCP:-$HOME/.local/mcc-e65fb69/mcc} NWC_CACHE=/data/nwc-warm NWC_STORE_BF16=100
 CDG=/data/mega/hf/ink_3d_dino_guided/ckpt_78k_fullsup.pth CW=/data/mega/wsm2/wsm2-enc.pt.zst CDV=/data/mega/hf/g256_compassrope_qknorm_step_781000/dv781-enc.pt.zst I=/data/mega/ft/items-armA5.tsv Q=/data/mega/ft/qref-armA5.txt
 for sd in ${SEEDS:-7 8}; do for a in ${ARMS:-ctl rc deg}; do
   export MEGA_CTPRIOR=0

@@ -35,7 +35,7 @@ trap 'exit 143' INT TERM
 MD=third_party/nwc/build/examples/megadv
 XA="--lr 7.0711e-6 --min-lr 7.0711e-7 --mom0 0.996995 --mom1 0.996995 --warmup 30"
 U=${STEPS_TO:-3}
-export NWC_VRAM=${NWC_VRAM:-15000M} MEGADV_VERBOSE=1 MCUDA_DRIVER=${MCUDA_DRIVER:-libcuda}
+export NWC_VRAM=${NWC_VRAM:-15000M} MEGADV_VERBOSE=1
 # arm NAME ENV... -- ARGS...: a fresh run to step U
 arm() {
     n=$1; shift

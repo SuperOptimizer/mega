@@ -11,7 +11,7 @@
 set -u
 I=$1 TAG=$2; shift 2; FOLDS=${*:-F1667 FP4 F0139 H1667}
 cd /data/mega/dl/mega-wsm || exit 1
-export MCUDA_DRIVER=libcuda NWC_TUNE=cached NWC_SEARCH=cached NWC_CACHE=/data/nwc-warm NWC_STORE_BF16=100 MEGA_CTPRIOR=0
+export NWC_TUNE=cached NWC_SEARCH=cached NWC_CACHE=/data/nwc-warm NWC_STORE_BF16=100 MEGA_CTPRIOR=0
 G="sh third_party/nwc/scripts/gpurun.sh -g mega" P=/data/inksdk-venv-villa/bin/python D=/data/mega R=/data/mega/loso
 mkdir -p $R
 inf() {   # inf CKPT NAME BOX

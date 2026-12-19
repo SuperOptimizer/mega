@@ -12,7 +12,7 @@
 set -u
 K=$1 T=$2 ST=$3 SD=${4:-7}
 cd "$(dirname "$0")/.." || exit 1
-export MCUDA_DRIVER=libcuda NWC_TUNE=cached NWC_SEARCH=cached NWC_MCC=${MCCP:-$HOME/.local/mcc-e65fb69/mcc} NWC_CACHE=/data/nwc-warm NWC_STORE_BF16=100
+export NWC_TUNE=cached NWC_SEARCH=cached NWC_MCC=${MCCP:-$HOME/.local/mcc-e65fb69/mcc} NWC_CACHE=/data/nwc-warm NWC_STORE_BF16=100
 G="${M5_G:-sh third_party/nwc/scripts/gpurun.sh -g mega} -e 3600"
 RG=/data/mega/m5/regions PD=/data/mega/m5/r$K O=/data/mega/ft/m5r$K-s$SD N=m5r$K-s$SD PY=/data/inksdk-venv-villa/bin/python
 t0=$(date +%s)
