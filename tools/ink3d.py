@@ -20,7 +20,6 @@ One row per (item group, prediction) to --out (appended) and stdout."""
 import json, os, subprocess, sys
 import numpy as np
 import zarr
-from scipy.ndimage import map_coordinates
 
 args = sys.argv[1:]
 def opt(k, d):
@@ -36,16 +35,28 @@ def auc(s, y):
     return float((r[y].sum() - n1 * (n1 + 1) / 2) / max(n1 * n0, 1))
 
 def load_pred(d, name):
+    """NAME: pred-NAME/ (or pred-NAME/fine/ when NAME ends /fine: infer2\'s MEGA_I2_FINE 4x output)"""
     pd = f"{d}/pred-{name}"; j = json.load(open(pd + "/infer.json"))
     a = np.frombuffer(subprocess.run(["zstd", "-dqc", pd + "/ink.u8.zst"], capture_output=True, check=True).stdout, np.uint8).reshape(j["shape"])
     return a, np.array(j["origin"], float), float(j.get("scale", 1.0))
 
-def profiles(a, o, sc, pos, nrm):
-    """[N][len(T)] samples of a (origin o in item voxels, sc voxels per item voxel) along the normals"""
+def tri(a, q):
+    """trilinear samples of a (any dtype, read in place: a 2.4 um box is GBs of u8) at q [M][3], edges clamped"""
+    sh = np.array(a.shape) - 1; f = np.floor(q); w = q - f; i0 = np.clip(f.astype(np.int64), 0, sh); i1 = np.clip(i0 + 1, 0, sh)
+    r = np.zeros(len(q), np.float32)
+    for dz in (0, 1):
+        for dy in (0, 1):
+            for dx in (0, 1):
+                wz = w[:, 0] if dz else 1 - w[:, 0]; wy = w[:, 1] if dy else 1 - w[:, 1]; wx = w[:, 2] if dx else 1 - w[:, 2]
+                r += (wz * wy * wx).astype(np.float32) * a[(i1 if dz else i0)[:, 0], (i1 if dy else i0)[:, 1], (i1 if dx else i0)[:, 2]]
+    return r
+
+def profiles(a, o, sc, pos, nrm, div=1.0):
+    """[N][len(T)] samples of a (origin o in item voxels, sc voxels per item voxel) along the normals, / div"""
     P = np.empty((len(pos), len(T)), np.float32)
     for j, t in enumerate(T):
         q = (pos + t * nrm - o) * sc + (sc - 1) / 2   # (item voxel centre -> fine voxel coordinates)
-        P[:, j] = map_coordinates(a, q.T, order=1, mode="nearest")
+        for k in range(0, len(q), 200000): P[k:k + 200000, j] = tri(a, q[k:k + 200000]) / div
     return P
 
 def runs(C, mid):
@@ -98,7 +109,7 @@ for spec in args:
         lo = np.maximum(np.floor((pos - 26).min(0)).astype(int), 0); hi = np.minimum(np.ceil((pos + 26).max(0)).astype(int), v.shape)
         C.append(profiles(np.asarray(v[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]], np.float32), lo.astype(float), 1.0, pos, nrm))
         for name in preds:
-            a, o, sc = load_pred(d, name); P[name].append(profiles(a.astype(np.float32) / 255, o, sc, pos, nrm))
+            a, o, sc = load_pred(d, name); P[name].append(profiles(a, o, sc, pos, nrm, 255.0))
         Y.append(ink)
     y = np.concatenate(Y); C = np.concatenate(C)
     z = int(np.argmin(np.abs(T)))

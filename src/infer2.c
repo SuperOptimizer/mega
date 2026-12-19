@@ -288,6 +288,27 @@ static void wacc_range(int64_t lo, int64_t hi, void *p)
             }
         }
 }
+/* (MEGA_I2_FINE: the ink at the 4x grid, the core's fine voxels f (from off, cube 4x coordinates) accumulated as wacc does) */
+typedef struct { float *num, *den; const float *y, *g; int64_t P, k[3], off[3], o[3]; } facc_j;
+static void facc_range(int64_t lo, int64_t hi, void *p)
+{
+    const facc_j *j = p;
+    for (int64_t zf = lo; zf < hi; zf++) {
+        const int64_t z = j->off[0] + zf - j->o[0];
+        if (z < 0 || z >= j->P) continue;
+        for (int64_t yf = 0; yf < j->k[1]; yf++) {
+            const int64_t y = j->off[1] + yf - j->o[1];
+            if (y < 0 || y >= j->P) continue;
+            const float *py = j->y + (z * j->P + y) * j->P, *gy = j->g + (z * j->P + y) * j->P;
+            float *nr = j->num + (zf * j->k[1] + yf) * j->k[2], *dr = j->den + (zf * j->k[1] + yf) * j->k[2];
+            for (int64_t xf = 0; xf < j->k[2]; xf++) {
+                const int64_t x = j->off[2] + xf - j->o[2];
+                if (x < 0 || x >= j->P) continue;
+                nr[xf] += gy[x] * py[x], dr[xf] += gy[x];
+            }
+        }
+    }
+}
 
 int cmd_infer2(int argc, char **argv)
 {
@@ -369,7 +390,13 @@ int cmd_infer2(int argc, char **argv)
     float *rd = nullptr;
     /* parts: the resume store (see the header) */
     const char *pe = getenv("MEGA_I2_PARTS");
-    const int PARTS = !pe || strcmp(pe, "0");
+    /* MEGA_I2_FINE=1 (12-19: mega2's 3D ink judged at its own resolution, tools/ink3d.py): also OUTDIR/fine/ink.u8.zst, the ink at the
+       4x grid (2.4 um; fine voxel k centred at item voxel (k + 0.5) / 4 - 0.5) and fine/infer.json ("scale": 4); the box's 64 N bytes
+       on the host (<= 4 GB: small boxes such as p4h's), parts off (a resumed core has no fine ink) */
+    const int FINE = getenv("MEGA_I2_FINE") && atoi(getenv("MEGA_I2_FINE"));
+    if (FINE && 64 * N > ((int64_t)4 << 30)) return fprintf(stderr, "mega infer2: MEGA_I2_FINE: the box is %lld fine voxels (> 4 G): use --box\n", (long long)(64 * N)), 2;
+    uint8_t *fout = FINE ? calloc((size_t)(64 * N), 1) : nullptr;
+    const int PARTS = !FINE && (!pe || strcmp(pe, "0"));
     char pd[1024];
     snprintf(pd, sizeof pd, "%s/parts", od);
     int64_t nres = 0;
@@ -618,6 +645,10 @@ int cmd_infer2(int argc, char **argv)
                     for (int64_t i = 0; i < wn[k]; i++) wp[k][i] = wn[k] > 1 ? (int64_t)llround((double)i * (double)(os[k] - P) / (double)(wn[k] - 1)) : 0;
                 }
                 double tw = 0;
+                const int64_t fk[3] = {4 * kn[0], 4 * kn[1], 4 * kn[2]},
+                              foff[3] = {4 * (box[0] + k0[0] - c0[0]), 4 * (box[1] + k0[1] - c0[1]), 4 * (box[2] + k0[2] - c0[2])};
+                float *fnum = FINE ? calloc((size_t)(fk[0] * fk[1] * fk[2]), sizeof(float)) : nullptr, *fden = FINE ? calloc((size_t)(fk[0] * fk[1] * fk[2]), sizeof(float)) : nullptr;
+                if (FINE && (!fnum || !fden)) return fprintf(stderr, "mega infer2: MEGA_I2_FINE: out of host memory\n"), 1;
                 for (int64_t iz = 0; iz < wn[0]; iz++)
                     for (int64_t iy = 0; iy < wn[1]; iy++)
                         for (int64_t ix = 0; ix < wn[2]; ix++) {
@@ -642,7 +673,19 @@ int cmd_infer2(int argc, char **argv)
                             nt_step_end();
                             tw += now() - ts, nwin++;
                             par_for_z(cn[0], wacc_range, &(wacc_j){num, den, yw, gw, P, {os[0], os[1], os[2]}, {cn[0], cn[1], cn[2]}, {o[0], o[1], o[2]}});
+                            if (FINE) par_for_z(fk[0], facc_range, &(facc_j){fnum, fden, yw, gw, P, {fk[0], fk[1], fk[2]}, {foff[0], foff[1], foff[2]}, {o[0], o[1], o[2]}});
                         }
+                if (FINE) {
+                    const int64_t F1 = 4 * n[1], F2 = 4 * n[2];
+                    for (int64_t zf = 0; zf < fk[0]; zf++)
+                        for (int64_t yf = 0; yf < fk[1]; yf++)
+                            for (int64_t xf = 0; xf < fk[2]; xf++) {
+                                const int64_t i = (zf * fk[1] + yf) * fk[2] + xf;
+                                const double v = fden[i] > 0 ? fnum[i] / fden[i] : 0;
+                                fout[((4 * k0[0] + zf) * F1 + 4 * k0[1] + yf) * F2 + 4 * k0[2] + xf] = (uint8_t)lround(fmin(fmax(v, 0), 1) * 255);
+                            }
+                    free(fnum), free(fden);
+                }
                 tm2 += tw;
                 /* the core into the output */
                 for (int64_t z = 0; z < kn[0]; z++)
@@ -690,6 +733,16 @@ int cmd_infer2(int argc, char **argv)
                            (long long)M, (long long)cmax[0], (long long)cmax[1], (long long)cmax[2], (long long)CMAX, (long long)P, step, (long long)T,
                            (long long)OV, unet2_cfg()->slab, (long long)ncube, (long long)nskip, (long long)nwin, now() - t0);
     if (wfile(od, "infer.json", b, (size_t)m)) return 1;
+    if (FINE) {
+        char fd[1100], fb[512];
+        snprintf(fd, sizeof fd, "%s/fine", od);
+        if (wfile(fd, "ink.u8.zst", fout, (size_t)(64 * N))) return 1;
+        const int fm = snprintf(fb, sizeof fb, "{\"origin\": [%lld, %lld, %lld], \"shape\": [%lld, %lld, %lld], \"scale\": 4, \"ckpt\": \"%s\"}\n", (long long)box[0],
+                                (long long)box[1], (long long)box[2], (long long)(4 * n[0]), (long long)(4 * n[1]), (long long)(4 * n[2]), ck);
+        if (wfile(fd, "infer.json", fb, (size_t)fm)) return 1;
+        free(fout);
+        printf("mega infer2: the 4x ink in %s (%lld x %lld x %lld)\n", fd, (long long)(4 * n[0]), (long long)(4 * n[1]), (long long)(4 * n[2]));
+    }
     printf("mega infer2: %lld cubes (%lld skipped: no data), %lld sr4 tiles %.1f s, %lld mega2 windows %.1f s, cpu %.1f s; %.1f s in all; largest cube "
            "%lld x %lld x %lld <= %lld: window rule held\n", (long long)ncube, (long long)nskip, (long long)ntile, tsr, (long long)nwin, tm2, tcpu, now() - t0,
            (long long)cmax[0], (long long)cmax[1], (long long)cmax[2], (long long)CMAX);
