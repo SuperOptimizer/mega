@@ -62,7 +62,8 @@ int cmd_unet2(int argc, char **argv)
    PHerc0814 / PHerc1667 (the ink harness's) are never trained on: every E steps the held-out loss and token cosine over a FIXED
    held set (--held N, 64; 12-19): N views of those scrolls made once at the start from a constant seed (16 blocks, N/16 views each:
    the same set in every eval, run and resume with the same bank and P), so evals compare across steps and checkpoints (Phase A's
-   random 20 a time swung .59-.79 in token cosine). --held 0: the old E/50 fresh samples a time. --evalonly: OUTDIR/last.nwc's held
+   random 20 a time swung .59-.79 in token cosine); the set lives in OUTDIR/held (zstd), read one view at a time. --ring N (2): the
+   loader's ring slots per split. --held 0: the old E/50 fresh samples a time. --evalonly: OUTDIR/last.nwc's held
    eval, then exit (no training, no checkpoint): score saved checkpoints on the same set. --aug I,R,L,V,B (0.5,0.3,0.3,0,0; "0" all off): aug2's intensity / RandConv / illumination / inversion /
    blank-box probabilities on the student's input only (the teacher sees view b clean; no flips, no deform yet: the deform comes with
    nwc's nt_sample3), view a at 2.4 um (RandConv dilation 4..8, gain nodes every 256) and view c before its x4 at 9.362 um (1..2, 64);
@@ -77,6 +78,7 @@ int cmd_unet2(int argc, char **argv)
 #include "aug2.h"
 #include "nt_data.h"
 #include "volcomp.h"
+#include <zstd.h>
 #include <sys/stat.h>
 
 typedef struct {
@@ -127,19 +129,16 @@ static int dscan_load(const char *path)
     printf("mega distill: whole-scan normalisation (--scanstat %s): %d sources\n", path, n);
     return 0;
 }
-/* the view's float input: whole-scan (DSCN) or its own foreground z-score */
-static void dfloat(const uint8_t *u, int64_t n, float *dst, int viewc)
-{
-    if (!DSCN) { unet2_norm(u, n, dst); return; }
-    const double mu = DNM[2 * viewc], is = 1 / DNM[2 * viewc + 1];
-    for (int64_t i = 0; i < n; i++) dst[i] = (float)((u[i] - mu) * is);
-}
 static void *dcand_w(void *arg);
 static void dthin(dsrc *s, const char *cp);
 static pthread_mutex_t dmu = PTHREAD_MUTEX_INITIALIZER, dlogmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t dcv = PTHREAD_COND_INITIALIZER, dcv2 = PTHREAD_COND_INITIALIZER;
 enum { DQ = 6 };
 static dsamp DQB[2][DQ];   /* (ring per split: 0 train, 1 held) */
+/* --ring N (2, at most DQ): the ring's slots per split. Each slot is a view a (P^3 u8: 1.07 GB at P1024); 6 slots of both splits
+   were 13 GB of host at P1024 while a worker makes a sample in ~3 s and a step takes ~10 s (12-19). DHELDW 0: a fixed held set
+   (--held) is evaluated from disk, so worker 0 serves training too (it filled a held ring nobody read: 6.5 GB at P1024, and idle) */
+static int DQN = 2, DHELDW = 1;
 static int dqn[2], dqh[2];
 static atomic_int dstop;
 static atomic_llong dbytes, dblocks;
@@ -611,7 +610,7 @@ static void *dbank_make_w(void *arg)
 }
 static void *dworker(void *arg)
 {
-    const int id = (int)(intptr_t)arg, held = id == 0;   /* (worker 0 serves the held-out split) */
+    const int id = (int)(intptr_t)arg, held = id == 0 && DHELDW;   /* (worker 0 serves the held-out split, unless the held set is fixed) */
     uint64_t r = 0x9e3779b97f4a7c15ull * (uint64_t)(id + 1) + 12345;
     uint8_t *v = malloc((size_t)(DBH * DBH * DBH));
     double *af = malloc(sizeof *af * (size_t)(DT * DT * DT));
@@ -631,9 +630,9 @@ static void *dworker(void *arg)
         if (ok) { free(a), free(b), uses = DR; continue; }
         const double tq = now();
         pthread_mutex_lock(&dmu);
-        while (dqn[held] == DQ && !atomic_load(&dstop)) pthread_cond_wait(&dcv2, &dmu);
+        while (dqn[held] == DQN && !atomic_load(&dstop)) pthread_cond_wait(&dcv2, &dmu);
         dt_full += (long long)((now() - tq) * 1e6), dsamples++;
-        DQB[held][(dqh[held] + dqn[held]++) % DQ] = (dsamp){a, b, held, DS[si].smu, DS[si].ssd, DS[si].smud, DS[si].ssdd};
+        DQB[held][(dqh[held] + dqn[held]++) % DQN] = (dsamp){a, b, held, DS[si].smu, DS[si].ssd, DS[si].smud, DS[si].ssdd};
         pthread_cond_broadcast(&dcv);
         pthread_mutex_unlock(&dmu);
     }
@@ -645,21 +644,64 @@ static dsamp dtake(int held)
     pthread_mutex_lock(&dmu);
     while (!dqn[held]) pthread_cond_wait(&dcv, &dmu);
     dsamp s = DQB[held][dqh[held]];
-    dqh[held] = (dqh[held] + 1) % DQ, dqn[held]--;
+    dqh[held] = (dqh[held] + 1) % DQN, dqn[held]--;
     pthread_cond_broadcast(&dcv2);
     pthread_mutex_unlock(&dmu);
     return s;
 }
-/* the fixed held set (--held): N views of the held split from a constant seed, made once in this thread */
-static dsamp *dheld_make(int n)
+/* the fixed held set (--held): N views of the held split from a constant seed, made once in this thread and written to DIR/hK.zst
+   (views a and b, zstd 1: lossless), one writer thread behind the maker; the evaluation reads one view at a time, the next one
+   read ahead (dheld_get). In memory they were 1.07 GB a view at P1024: the default 64, 70 GB of host (12-19) */
+static char DHDIR[1300];
+static float (*DHM)[4];   /* (each held view's scan stats, mu / sd / mu_d / sd_d: the views are on disk, these are not) */
+typedef struct { uint8_t *a, *b; int k, rc; } dhjob;
+static void *dheld_put(void *arg)   /* (streamed: views a then b through one compressor, no staging copy) */
 {
-    dsamp *hs = calloc((size_t)n, sizeof *hs);
+    dhjob *j = arg;
+    char p[1400];
+    snprintf(p, sizeof p, "%s/h%03d.zst", DHDIR, j->k);
+    FILE *f = fopen(p, "wb");
+    ZSTD_CStream *z = ZSTD_createCStream();
+    const size_t no = ZSTD_CStreamOutSize();
+    uint8_t *o = malloc(no);
+    j->rc = -1;
+    if (f && z && o && !ZSTD_isError(ZSTD_initCStream(z, 1))) {
+        int bad = 0;
+        const struct { const uint8_t *p; size_t n; } part[2] = {{j->a, (size_t)(DP * DP * DP)}, {j->b, (size_t)(DT * DT * DT)}};
+        for (int s = 0; s < 2 && !bad; s++) {
+            ZSTD_inBuffer in = {part[s].p, part[s].n, 0};
+            while (in.pos < in.size && !bad) {
+                ZSTD_outBuffer ob = {o, no, 0};
+                bad |= ZSTD_isError(ZSTD_compressStream(z, &ob, &in)) || fwrite(o, 1, ob.pos, f) != ob.pos;
+            }
+        }
+        for (size_t left = 1; left && !bad;) {
+            ZSTD_outBuffer ob = {o, no, 0};
+            left = ZSTD_endStream(z, &ob);
+            bad |= ZSTD_isError(left) || fwrite(o, 1, ob.pos, f) != ob.pos;
+        }
+        j->rc = bad ? -1 : 0;
+    }
+    if (f && fclose(f)) j->rc = -1;
+    ZSTD_freeCStream(z), free(o), free(j->a), free(j->b);
+    return nullptr;
+}
+static int dheld_make(int n, const char *out)
+{
+    snprintf(DHDIR, sizeof DHDIR, "%s/held", out);
+    DHM = calloc((size_t)n, sizeof *DHM);
+    char d[1400];
+    snprintf(d, sizeof d, "mkdir -p '%s'", DHDIR);
+    if (system(d)) return -1;
     uint64_t r = 0x48454c4430313231ull;   /* (constant: the same set for every --seed) */
     uint8_t *v = malloc((size_t)(DBH * DBH * DBH));
     double *af = malloc(sizeof *af * (size_t)(DT * DT * DT));
     float *bf = malloc(sizeof *bf * (size_t)(DT * DT * DT)), *tmp = malloc(sizeof *tmp * (size_t)DBH);
     const int per = n >= 16 ? n / 16 : 1;
-    int si = -1, k = 0;
+    int si = -1, k = 0, bad = 0;
+    pthread_t wt;
+    dhjob job;
+    int pend = 0;
     for (int tries = 0; k < n && tries < 64 * n; tries++) {
         if (k % per == 0 || si < 0)
             if (dblock(1, &r, &si, (int64_t[3]){0}, v)) { si = -1; continue; }
@@ -667,11 +709,60 @@ static dsamp *dheld_make(int n)
         int ok = -1;
         for (int t = 0; t < 8 && ok; t++) ok = dviews(v, DS[si].hum, &r, a, b, af, bf, tmp);
         if (ok) { free(a), free(b), si = -1; continue; }
-        hs[k++] = (dsamp){a, b, 1, DS[si].smu, DS[si].ssd, DS[si].smud, DS[si].ssdd};
+        if (pend) pthread_join(wt, nullptr), bad |= job.rc;
+        DHM[k][0] = DS[si].smu, DHM[k][1] = DS[si].ssd, DHM[k][2] = DS[si].smud, DHM[k][3] = DS[si].ssdd;   /* (its scan's stats: --scanstat) */
+        job = (dhjob){a, b, k++, 0};
+        if (pthread_create(&wt, nullptr, dheld_put, &job)) dheld_put(&job), bad |= job.rc, pend = 0;
+        else pend = 1;
     }
+    if (pend) pthread_join(wt, nullptr), bad |= job.rc;
     free(v), free(af), free(bf), free(tmp);
-    if (k < n) return fprintf(stderr, "mega distill: held set: %d of %d views\n", k, n), free(hs), nullptr;
-    return hs;
+    if (bad) return fprintf(stderr, "mega distill: held set: cannot write %s\n", DHDIR), -1;
+    if (k < n) return fprintf(stderr, "mega distill: held set: %d of %d views\n", k, n), -1;
+    return 0;
+}
+/* view k of the fixed held set into a (P^3) and b (T^3), streamed (no staging copy); 0, -1 */
+static int dheld_read(int k, uint8_t *a, uint8_t *b)
+{
+    char p[1400];
+    snprintf(p, sizeof p, "%s/h%03d.zst", DHDIR, k);
+    FILE *f = fopen(p, "rb");
+    ZSTD_DStream *z = ZSTD_createDStream();
+    const size_t ni = ZSTD_DStreamInSize();
+    uint8_t *ib = malloc(ni);
+    int rc = -1;
+    if (f && z && ib && !ZSTD_isError(ZSTD_initDStream(z))) {
+        ZSTD_outBuffer ob[2] = {{a, (size_t)(DP * DP * DP), 0}, {b, (size_t)(DT * DT * DT), 0}};
+        int s = 0, bad = 0;
+        size_t got, ret = 1;
+        while (!bad && (got = fread(ib, 1, ni, f)) > 0) {
+            ZSTD_inBuffer in = {ib, got, 0};
+            while (in.pos < in.size && !bad) {
+                if (s < 2 && ob[s].pos == ob[s].size) s++;
+                if (s == 2) { bad = 1; break; }   /* (more than a view holds) */
+                ret = ZSTD_decompressStream(z, &ob[s], &in);
+                bad |= ZSTD_isError(ret);
+            }
+        }
+        for (int g = 0; !bad && ret != 0 && g < 64; g++) {   /* (output the decoder still holds once the input is read) */
+            if (s < 2 && ob[s].pos == ob[s].size) s++;
+            if (s == 2) { bad = 1; break; }
+            ZSTD_inBuffer in = {ib, 0, 0};
+            ret = ZSTD_decompressStream(z, &ob[s], &in);
+            bad |= ZSTD_isError(ret);
+        }
+        rc = !bad && ret == 0 && ob[0].pos == ob[0].size && ob[1].pos == ob[1].size ? 0 : -1;
+    }
+    if (f) fclose(f);
+    ZSTD_freeDStream(z), free(ib);
+    return rc;
+}
+typedef struct { uint8_t *a, *b; int k, rc; } dhread;
+static void *dheld_read_w(void *arg)
+{
+    dhread *q = arg;
+    q->rc = dheld_read(q->k, q->a, q->b);
+    return nullptr;
 }
 static nt dch(nt x, int64_t lo, int64_t hi)   /* channels lo..hi of [N][C][...] */
 {
@@ -711,6 +802,26 @@ static void dnorm(const uint8_t *u, int64_t n, double p[4])
     const double nn = fg ? (double)k : (double)n, mu = (fg ? s : sa) / nn, sd = fmax(sqrt(fmax((fg ? q : qa) / nn - mu * mu, 0)), 1e-6);
     p[0] = 0, p[1] = 255, p[2] = mu, p[3] = 1 / sd;
 }
+/* the student's input [1][1][S][S][S] from a u8 view: x = (u - mu) / sd in the graph, mu and 1 / sd per sample as scalar inputs (one
+   graph for every sample), not P^3 floats from the host (8.6 GB pinned at P1024, 12-19). dnorm's crop statistics today; a whole-scan
+   (mu, sd) table plugs in here. ref: the view is unchanged until the step ends (a synchronous step) */
+/* a u8 view's norm as aug2_in.norm (clamp lo, hi, mu, 1 / sd): the scan's whole-scan stats (--scanstat: DNM, set by dset) or the
+   view's own foreground z-score (dnorm) */
+static void dnormp(const uint8_t *u, int64_t n, int viewc, double p[4])
+{
+    if (DSCN) p[0] = 0, p[1] = 255, p[2] = DNM[2 * viewc], p[3] = DNM[2 * viewc + 1] > 0 ? 1 / DNM[2 * viewc + 1] : 1;   /* (no sample yet: the first build's zeros) */
+    else dnorm(u, n, p);
+}
+static nt dnorm_in(const uint8_t *u, int64_t S, int ref, int viewc)
+{
+    double p[4];
+    dnormp(u, S * S * S, viewc, p);
+    const float mu = (float)p[2], is = (float)p[3];
+    const int64_t sh[5] = {1, 1, S, S, S};
+    nt x = ref ? nt_input_ref(NT_U8, 5, sh, u) : nt_input(NT_U8, 5, sh, u);
+    return nt_mul(nt_sub(x, nt_input(NT_F32, 0, nullptr, &mu)), nt_input(NT_F32, 0, nullptr, &is));
+}
+static int DINREF;   /* (dgraph's u8 views by reference: the held evaluation's synchronous steps) */
 /* 1 - the mean cosine of the student's tokens (o.tok [1][G^3][384] x proj -> 480) to a teacher's [1][480][G][G][G] */
 static nt dtokloss(nt stok, nt proj, nt ttok, int64_t G3)
 {
@@ -749,8 +860,7 @@ static void dprep(float *xt, float *fg, float *xd, int viewc, const aug2_cfg *ac
         const int64_t S = viewc ? T : P;
         const uint8_t *u = viewc ? ub : ua;
         aug2_in in = {.irt = 0};
-        dnorm(u, S * S * S, in.norm);
-        if (DSCN) in.norm[2] = DNM[2 * viewc], in.norm[3] = 1 / DNM[2 * viewc + 1];
+        dnormp(u, S * S * S, viewc, in.norm);
         in.ct = in.tg = nt_input(NT_U8, 3, (int64_t[]){S, S, S}, u);
         nt xx, t_, m_;
         aug2_apply(&ac[viewc], aseed, nullptr, S, &in, &xx, &t_, &m_);
@@ -761,7 +871,7 @@ static double DTR[8];   /* (MEGA_DTRACE=1: the student trace's parts, seconds su
 static nt dgraph(float *xa, float *xb, float *xt, float *fg, int viewc, nt proj, double wh, nt *Ltok, nt *Lhead, const aug2_cfg *ac,
                  uint64_t aseed, const uint8_t *ua, const uint8_t *ub, float *xd, nt proj2, double wdv, nt *Ldv)
 {
-    (void)xt, (void)fg, (void)xd;
+    (void)xa, (void)xb, (void)xt, (void)fg, (void)xd;
     const int64_t P = DP, T = DT;
     nt x;
     if (ac && DAUGSPLIT) x = viewc ? dup4(DS_XC) : DS_XA;
@@ -770,8 +880,7 @@ static nt dgraph(float *xa, float *xb, float *xt, float *fg, int viewc, nt proj,
         const uint8_t *u = viewc ? ub : ua;
         aug2_in in = {.irt = 0};
         const double q0 = now();
-        if (DSCN) in.norm[0] = 0, in.norm[1] = 255, in.norm[2] = DNM[2 * viewc], in.norm[3] = 1 / DNM[2 * viewc + 1];
-        else dnorm(u, S * S * S, in.norm);
+        dnormp(u, S * S * S, viewc, in.norm);
         const double q1 = now();
         in.ct = in.tg = nt_input(NT_U8, 3, (int64_t[]){S, S, S}, u);
         const double q2 = now();
@@ -780,7 +889,7 @@ static nt dgraph(float *xa, float *xb, float *xt, float *fg, int viewc, nt proj,
         DTR[0] += q1 - q0, DTR[1] += q2 - q1, DTR[2] += now() - q2;
         x = viewc ? dup4(xx) : xx;
     } else
-        x = viewc ? dup4(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, xb)) : nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, P, P, P}, xa);
+        x = viewc ? dup4(dnorm_in(ub, T, DINREF, 1)) : dnorm_in(ua, P, DINREF, 0);
     nt_mega2_out o;
     const double q3 = now();
     nt h = unet2_forward(x, &o);
@@ -831,7 +940,7 @@ static int dload(const char *f)
 int cmd_distill(int argc, char **argv)
 {
     unet2_prec_defaults();
-    if (argc < 4) return fprintf(stderr, "usage: mega distill WSM.pt.zst OUTDIR [--p P] [--steps N] [--lr LR] [--workers W] [--block BH] [--reuse R] [--sources TSV] [--log LOG] [--wh WH] [--eval E] [--aug I,R,L,V,B] [--dv DV.pt.zst] [--wdv W] [--save S (2000)]\n"), 2;
+    if (argc < 4) return fprintf(stderr, "usage: mega distill WSM.pt.zst OUTDIR [--p P] [--steps N] [--lr LR] [--workers W] [--block BH] [--reuse R] [--sources TSV] [--log LOG] [--wh WH] [--eval E] [--aug I,R,L,V,B] [--dv DV.pt.zst] [--wdv W] [--save S (2000)] [--held N (64)] [--ring N (2)]\n"), 2;
     const char *wsm = argv[2], *out = argv[3], *srcs = "data/sslsources.tsv", *dvf = nullptr, *sst = nullptr;
     int steps = 20000, nw = 4, ev = 500, prep = 0, nviews = 0, sv = 2000, nhf = 64, evonly = 0;
     snprintf(DCACHE, sizeof DCACHE, "%s/cache", argv[3]);
@@ -854,6 +963,7 @@ int cmd_distill(int argc, char **argv)
         else if (!strcmp(a, "--wh")) wh = atof(v);
         else if (!strcmp(a, "--eval")) ev = atoi(v);
         else if (!strcmp(a, "--held")) nhf = atoi(v) > 0 ? atoi(v) : 0;
+        else if (!strcmp(a, "--ring")) DQN = atoi(v) < 1 ? 1 : atoi(v) > DQ ? DQ : atoi(v);
         else if (!strcmp(a, "--evalonly")) evonly = atoi(v) != 0;
         else if (!strcmp(a, "--save")) sv = atoi(v) > 0 ? atoi(v) : 2000;
         else if (!strcmp(a, "--seed")) seed = strtoull(v, nullptr, 10);
@@ -939,9 +1049,9 @@ int cmd_distill(int argc, char **argv)
     setenv("MEGA_BASE", "wsm2", 1);
     mega_set_base(wsm);
     const int64_t P = DP, T = DT, P3 = P * P * P, T3 = T * T * T;
-    float *xa = nt_host_alloc(sizeof(float) * (size_t)P3), *xb = nt_host_alloc(sizeof(float) * (size_t)T3), *xt = nt_host_alloc(sizeof(float) * (size_t)T3),
+    float *xa = nullptr, *xb = nullptr, *xt = nt_host_alloc(sizeof(float) * (size_t)T3),
           *fg = nt_host_alloc(sizeof(float) * (size_t)T3), *lv = nt_host_alloc(sizeof(float) * 3), *xd = nt_host_alloc(sizeof(float) * (size_t)T3);
-    memset(xa, 0, sizeof(float) * (size_t)P3), memset(xb, 0, sizeof(float) * (size_t)T3), memset(xt, 0, sizeof(float) * (size_t)T3);
+    memset(xt, 0, sizeof(float) * (size_t)T3);
     memset(xd, 0, sizeof(float) * (size_t)T3);
     for (int64_t i = 0; i < T3; i++) fg[i] = 1;
     /* MEGA_DASYNC (default 1): the teachers' and the student's steps end with nt_step_end_async, so the next sample's host prep and the
@@ -950,8 +1060,8 @@ int cmd_distill(int argc, char **argv)
        The logged losses lag one step (an nt_out lands at the next step's end) */
     const int dasync = !getenv("MEGA_DASYNC") || strcmp(getenv("MEGA_DASYNC"), "0");
     float *xs[2][5] = {{xa, xb, xt, fg, xd}};
-    for (int k = 0; k < 5; k++) {
-        const size_t n = (size_t)(k ? T3 : P3);
+    for (int k = 2; k < 5; k++) {   /* (views a and b go up as u8: dnorm_in) */
+        const size_t n = (size_t)T3;
         xs[1][k] = dasync ? nt_host_alloc(sizeof(float) * n) : xs[0][k];
         if (dasync) memcpy(xs[1][k], xs[0][k], sizeof(float) * n);
     }
@@ -968,8 +1078,14 @@ int cmd_distill(int argc, char **argv)
     dprep(xt, fg, xd, 0, nullptr, 0, nullptr, nullptr);
     nt_step_end();
     nt_step_begin();
-    (void)dgraph(xa, xb, xt, fg, 0, proj, wh, &lt, &lh, nullptr, 0, nullptr, nullptr, xd, proj2, wdv, &ld);
-    nt_step_end();
+    {   /* (zero views for this first build: calloc's pages, no host memory until written) */
+        uint8_t *za = calloc((size_t)P3, 1), *zb = calloc((size_t)T3, 1);
+        DINREF = 1;
+        (void)dgraph(xa, xb, xt, fg, 0, proj, wh, &lt, &lh, nullptr, 0, za, zb, xd, proj2, wdv, &ld);
+        nt_step_end();
+        DINREF = 0;
+        free(za), free(zb);
+    }
     if (wsm_load_torch(wsm) || dload(dvf)) return 1;
     const int np0 = unet2_params(nullptr, nullptr), np = np0 + 1 + DDV;
     nt *p = malloc(sizeof *p * (size_t)np), *g = malloc(sizeof *g * (size_t)np);
@@ -991,11 +1107,12 @@ int cmd_distill(int argc, char **argv)
            "aug %.2f,%.2f,%.2f,%.2f,%.2f\n", (long long)P, (long long)T, (long long)(T / 8), (double)unet2_count() / 1e6, NDS, lr, wh, steps, (long long)opt.t,
            ac[0].int_p, ac[0].rc_p, ac[0].il_p, ac[0].inv_p, ac[0].blank_p);
     fflush(stdout);
-    dsamp *HS = nullptr;
+    const int HS = nhf > 0;
     if (nhf) {
         const double th0 = now();
-        if (!(HS = dheld_make(nhf))) return 1;
-        printf("mega distill: fixed held set: %d views of the held split (%.1f s)\n", nhf, now() - th0);
+        if (dheld_make(nhf, out)) return 1;
+        DHELDW = 0;
+        printf("mega distill: fixed held set: %d views of the held split, on disk in %s (%.1f s)\n", nhf, DHDIR, now() - th0);
         fflush(stdout);
     }
     if (evonly && access(d, R_OK)) return fprintf(stderr, "mega distill: --evalonly needs %s\n", d), 2;
@@ -1013,7 +1130,6 @@ int cmd_distill(int argc, char **argv)
         const double tp0 = now();
         tw += tp0 - tq;
         dset(&s);
-        if (!aon) dfloat(s.a, P3, xa, 0), dfloat(s.b, T3, xb, 1);   /* (with aug2 the student reads the u8 views, not these: P^3 floats a step) */
         wsm_norm(s.b, T3, xt);
         if (DDV) mad_norm(s.b, T3, xd);
         for (int64_t i = 0; i < T3; i++) fg[i] = s.b[i] != 0;
@@ -1068,10 +1184,33 @@ int cmd_distill(int argc, char **argv)
             xa = xs[0][0], xb = xs[0][1], xt = xs[0][2], fg = xs[0][3], xd = xs[0][4];
             double ht[2] = {0}, hh[2] = {0}, hd[2] = {0};
             const int nh = HS ? nhf : ev / 50 > 2 ? ev / 50 : 2;
+            uint8_t *hb[2][2] = {{nullptr}};   /* (the fixed set's views: this one and the next, read ahead) */
+            pthread_t hrt;
+            dhread hr;
+            int hpend = 0;
+            if (HS) {
+                for (int z = 0; z < 2; z++) hb[z][0] = malloc((size_t)P3), hb[z][1] = malloc((size_t)T3);
+                hr = (dhread){hb[0][0], hb[0][1], 0, 0};
+                dheld_read_w(&hr);
+                if (hr.rc) return fprintf(stderr, "mega distill: held view 0: cannot read %s\n", DHDIR), 1;
+            }
+            DINREF = 1;
             for (int k = 0; k < nh; k++) {
-                dsamp q = HS ? HS[k] : dtake(1);
+                dsamp q;
+                if (HS) {
+                    if (hpend) {
+                        pthread_join(hrt, nullptr), hpend = 0;
+                        if (hr.rc) return fprintf(stderr, "mega distill: held view %d: cannot read %s\n", k, DHDIR), 1;
+                    }
+                    q = (dsamp){hb[k & 1][0], hb[k & 1][1], 1, DHM[k][0], DHM[k][1], DHM[k][2], DHM[k][3]};
+                    if (k + 1 < nh) {
+                        hr = (dhread){hb[(k + 1) & 1][0], hb[(k + 1) & 1][1], k + 1, 0};
+                        if (pthread_create(&hrt, nullptr, dheld_read_w, &hr)) dheld_read_w(&hr);
+                        else hpend = 1;
+                    }
+                } else q = dtake(1);
                 dset(&q);
-                dfloat(q.a, P3, xa, 0), dfloat(q.b, T3, xb, 1), wsm_norm(q.b, T3, xt);
+                wsm_norm(q.b, T3, xt);
                 if (DDV) mad_norm(q.b, T3, xd);
                 for (int64_t i = 0; i < T3; i++) fg[i] = q.b[i] != 0;
                 nt_step_begin();
@@ -1079,7 +1218,7 @@ int cmd_distill(int argc, char **argv)
                 nt_step_end();
                 for (int vc = 0; vc < 2; vc++) {
                     nt_step_begin();
-                    (void)dgraph(xa, xb, xt, fg, vc, proj, wh, &lt, &lh, nullptr, 0, nullptr, nullptr, xd, proj2, wdv, &ld);
+                    (void)dgraph(xa, xb, xt, fg, vc, proj, wh, &lt, &lh, nullptr, 0, q.a, q.b, xd, proj2, wdv, &ld);
                     nt_out(lt, lv), nt_out(lh, lv + 1);
                     if (DDV) nt_out(ld, lv + 2);
                     nt_step_end();
@@ -1087,6 +1226,9 @@ int cmd_distill(int argc, char **argv)
                 }
                 if (!HS) free(q.a), free(q.b);
             }
+            DINREF = 0;
+            if (hpend) pthread_join(hrt, nullptr);
+            for (int z = 0; z < 2; z++) free(hb[z][0]), free(hb[z][1]);
             printf("held at step %d (%d samples%s): view a: token cosine %.4f head %.4f dv cosine %.4f | view c: token cosine %.4f head %.4f dv cosine %.4f\n",
                    evonly ? it : it + 1, nh, HS ? ", fixed" : "", 1 - ht[0] / nh, hh[0] / nh, 1 - hd[0] / nh, 1 - ht[1] / nh, hh[1] / nh, 1 - hd[1] / nh);
             fflush(stdout);
