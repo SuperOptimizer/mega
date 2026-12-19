@@ -19,7 +19,7 @@ while read i z0 z1; do
   echo "band $i: $(wc -l < "$B/wins.txt") windows, box $(cut -d" " -f3- "$B/box.txt")"
   [ "$RUN" = --run ] || continue
   (cd "$WSM" && build/reserved -r -l "$D/reserved.log" "$B/box.txt")
-  (cd "$WSM" && env MCUDA_DRIVER=libcuda NWC_TUNE=cached NWC_SEARCH=cached ${NWC_CACHE:+NWC_CACHE=$NWC_CACHE} sh third_party/nwc/scripts/gpurun.sh -g mega -e 3600 \
+  (cd "$WSM" && env NWC_TUNE=cached NWC_SEARCH=cached ${NWC_CACHE:+NWC_CACHE=$NWC_CACHE} sh third_party/nwc/scripts/gpurun.sh -g mega -e 3600 \
      systemd-run --user --scope -q -p MemoryMax=60G "$MEGA" infer "$CK" "$CT" "$B/out" --wins "$B/wins.txt" --keep "$B/keep.txt") > "$B/infer.log" 2>&1
   grep -E "mega infer:" "$B/infer.log"
 done < "$D/bands.lst"
