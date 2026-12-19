@@ -11,14 +11,18 @@ Split: every pair of a held-out scroll (HELD: PHerc0814 and PHerc1667, the ink h
 harness both stay clean) is 'held', the rest 'train'. Every box read is checked by build/reserved -r (the prize's rule) and logged to
 OUT/boxes.log before it is fetched; the Paris 4 harness band (sslsources zex) and each scan's zmax are excluded when sampling.
 
-  sr4pairs.py deg OUT [--per-scan N (40)] [--seed S (1)] [--scans S1,S2,...] [--workers W (6)]
+  sr4pairs.py deg OUT [--per-scan N (40)] [--seed S (1)] [--scans S1,S2,...] [--workers W (6)] [--nas [--hr-src s3|nas] [--hr-q Q (1)]]
+                (--nas: crops from the NAS volcomp copies (NAS_VOLCOMP, ~/nas/volcomp; read only), z-stratified over each scan's
+                 papyrus, the held scrolls skipped, p4h kept out of every Paris 4 scan, hr written as volcomp at Q; sr4 r2.
+                 --hr-src s3 (default): the HR box raw from S3, SR4_FETCH_THREADS (8) curls at once over all W workers; nas: the
+                 NAS's lossy copy)
   sr4pairs.py real OUT BULKDIR        (BULKDIR: tools/bulkpairs.sh's output, run with C=none GPURUN='nice -n 19')
   sr4pairs.py index OUT               (OUT/index.tsv: name split kind scroll scan lr_um hr_um, one line a pair)
   sr4pairs.py vc Q BULKDIR            (BULKDIR's ct9 / subNN_ct2 .u8.zst -> volcomp .zarr: ct9 lossless, ct2 at Q; real reads either)
 
 A pair: OUT/<kind>/<name>/lr.u8.zst (64^3), hr.u8.zst (256^3) (zstd frames of u8, C order z y x) and meta.json (its boxes, um, seed).
 Run on forlindesk2 under nice 19, from the mega checkout (build/reserved). Never reads a reserved box: the check runs before the fetch."""
-import json, math, os, shutil, subprocess, sys
+import json, math, os, shutil, subprocess, sys, time
 import numpy as np
 from concurrent.futures import ThreadPoolExecutor
 
@@ -89,6 +93,16 @@ def reserved_ok(lines, log):
     if r.returncode == 2: raise RuntimeError("reserved: " + r.stderr.strip())
     return r.returncode == 0
 
+FETCH_THREADS = int(os.environ.get("SR4_FETCH_THREADS", "8"))   # (curls per box; deg --nas --hr-src s3: curls in all, one pool shared)
+FETCH_POOL = None
+FETCHED = [0]                                                     # (bytes fetch_box read: the S3 rate --nas prints)
+
+class _nullpool:
+    """the shared pool in a with statement, not shut down at its end"""
+    def __init__(self, p): self.p = p
+    def __enter__(self): return self.p
+    def __exit__(self, *e): return False
+
 def fetch_box(url, z0, y0, x0, n, c=128):
     """the u8 box [z0, z0 + n)^3 (n per axis: a tuple) of the raw-chunked (compressor null) zarr v2 array at url; absent chunks 0"""
     out = np.zeros(n, np.uint8)
@@ -100,15 +114,89 @@ def fetch_box(url, z0, y0, x0, n, c=128):
             r = subprocess.run(["curl", "-s", "--retry", "3", "-w", "%{http_code}", "-o", "-", f"{url}/{k[0]}/{k[1]}/{k[2]}"], capture_output=True)
             code, body = r.stdout[-3:], r.stdout[:-3]
             if code in (b"404", b"403"): return k, None
-            if code == b"200" and len(body) == c ** 3: return k, np.frombuffer(body, np.uint8).reshape(c, c, c)
+            if code == b"200" and len(body) == c ** 3: FETCHED[0] += len(body); return k, np.frombuffer(body, np.uint8).reshape(c, c, c)
         raise RuntimeError(f"fetch {url}/{k}: http {code} {len(body)} bytes")
-    with ThreadPoolExecutor(8) as ex:
+    with (ThreadPoolExecutor(FETCH_THREADS) if FETCH_POOL is None else _nullpool(FETCH_POOL)) as ex:
         for k, a in ex.map(one, ks):
             if a is None: continue
             lo = [max(k[i] * c, o[i]) for i in range(3)]; hi = [min(k[i] * c + c, o[i] + n[i]) for i in range(3)]
             out[lo[0] - o[0]:hi[0] - o[0], lo[1] - o[1]:hi[1] - o[1], lo[2] - o[2]:hi[2] - o[2]] = \
                 a[lo[0] - k[0] * c:hi[0] - k[0] * c, lo[1] - k[1] * c:hi[1] - k[1] * c, lo[2] - k[2] * c:hi[2] - k[2] * c]
     return out
+
+# --nas: the NAS mirror (NAS_ROOT/<scroll>/volumes/<scan>-<um>um-*.zarr, OME-Zarr v3, read only: never written), its levels sharded
+# (sharding_indexed, index at the end: u64 offset + u64 size per inner chunk, then a crc32c) with volcomp inner chunks of 128^3
+NAS_ROOT = os.path.expanduser(os.environ.get("NAS_VOLCOMP", "~/nas/volcomp"))
+
+class NasArr:
+    """one level of a NAS volcomp array: shape, and box() like fetch_box (absent chunks 0)"""
+    def __init__(self, path):
+        import vccodec
+        d = json.load(open(os.path.join(path, "zarr.json")))
+        self.path, self.shape = path, d["shape"]
+        c = d["codecs"][0]
+        assert c["name"] == "sharding_indexed" and c["configuration"].get("index_location", "end") == "end", path
+        self.ish = c["configuration"]["chunk_shape"]; self.ssh = d["chunk_grid"]["configuration"]["chunk_shape"]
+        assert self.ish == [128] * 3 and all(s % 128 == 0 for s in self.ssh), (path, self.ish, self.ssh)
+        self.per = [s // 128 for s in self.ssh]
+        self.vc = vccodec.Volcomp()
+    def chunk(self, k):
+        s = [k[i] // self.per[i] for i in range(3)]; j = [k[i] % self.per[i] for i in range(3)]
+        p = os.path.join(self.path, "c", str(s[0]), str(s[1]), str(s[2]))
+        try: f = open(p, "rb")
+        except FileNotFoundError: return None
+        with f:
+            ni = self.per[0] * self.per[1] * self.per[2]
+            f.seek(-(16 * ni + 4), 2)
+            ix = np.frombuffer(f.read(16 * ni), "<u8").reshape(ni, 2)
+            off, nb = ix[(j[0] * self.per[1] + j[1]) * self.per[2] + j[2]]
+            if off == 0xFFFFFFFFFFFFFFFF: return None
+            f.seek(int(off)); b = f.read(int(nb))
+        return self.vc.decode(b).reshape(128, 128, 128)
+    def box(self, z0, y0, x0, n, c=128):
+        out = np.zeros(n, np.uint8); o = (z0, y0, x0)
+        ks = [(a, b, d) for a in range(z0 // c, (z0 + n[0] - 1) // c + 1) for b in range(y0 // c, (y0 + n[1] - 1) // c + 1)
+              for d in range(x0 // c, (x0 + n[2] - 1) // c + 1)]
+        for k in ks:
+            a = self.chunk(k)
+            if a is None: continue
+            lo = [max(k[i] * c, o[i]) for i in range(3)]; hi = [min(k[i] * c + c, o[i] + n[i]) for i in range(3)]
+            out[lo[0] - o[0]:hi[0] - o[0], lo[1] - o[1]:hi[1] - o[1], lo[2] - o[2]:hi[2] - o[2]] = \
+                a[lo[0] - k[0] * c:hi[0] - k[0] * c, lo[1] - k[1] * c:hi[1] - k[1] * c, lo[2] - k[2] * c:hi[2] - k[2] * c]
+        return out
+
+def nas_path(S):
+    """the NAS zarr of S (scroll, scan, um): the one volume named <scan>-<um formatted 3 places>um-...; None if absent"""
+    d = os.path.join(NAS_ROOT, S["scroll"], "volumes")
+    if not os.path.isdir(d): return None
+    m = [v for v in sorted(os.listdir(d)) if v.startswith(f"{S['scan']}-{S['um']:.3f}um")]
+    return os.path.join(d, m[0]) if len(m) == 1 else None
+
+# p4h (Paris 4's ink-eval box) stays out of sr4's training in every Paris 4 scan (user 12-19, sr4 r2): the slab P4H_Z +-512 of
+# 20260411134726, and of the other scans every box whose registered (NAS transforms, affine) z range meets that slab +-768
+P4H_REF = "20260411134726"
+def p4h_hits(S, b0, b1):
+    if S["scroll"] != "PHercParis4": return False
+    if S["scan"] == P4H_REF: zl, zh = b0[0], b1[0]; g = 512
+    else:
+        t = json.load(open(os.path.join(NAS_ROOT, "PHercParis4", "transforms", f"{S['scan']}_to_{P4H_REF}", "transform.json")))
+        M = np.array(t["transformation_matrix"])
+        zs = [M[2, 0] * x + M[2, 1] * y + M[2, 2] * z + M[2, 3] for z in (b0[0], b1[0]) for y in (b0[1], b1[1]) for x in (b0[2], b1[2])]
+        zl, zh = min(zs), max(zs); g = 768
+    return zh > P4H_Z[0] - g and zl < P4H_Z[1] + g
+
+def fine_grid_sep(hr, s):
+    """fine_grid, separably (trilinear = three 1-D linear passes on the product grid; mode nearest = clamped indices): ~25x faster,
+    equal up to f32 rounding (a rare +-1 after rint)"""
+    g = (np.arange(N_LR * F) + 0.5) * s / F - 0.5
+    a = hr.astype(np.float32)
+    for ax in range(3):
+        n = a.shape[ax]; gc = np.clip(g, 0, n - 1)
+        i0 = np.minimum(np.floor(gc).astype(np.int64), n - 2) if n > 1 else np.zeros(len(g), np.int64)
+        w = (gc - i0).astype(np.float32)
+        sh = [1, 1, 1]; sh[ax] = len(g); w = w.reshape(sh)
+        a = np.take(a, i0, axis=ax) * (1 - w) + np.take(a, np.minimum(i0 + 1, n - 1), axis=ax) * w
+    return np.clip(np.rint(a), 0, 255).astype(np.uint8)
 
 def fine_grid(hr, s):
     """hr (an HR crop) resampled at the 4x grid of its degraded input: fine point k at HR coordinate (k + 1/2) s / 4 - 1/2"""
@@ -142,14 +230,15 @@ def level5_candidates(S, rng, want=16, c=128):
     """papyrus-ish level-5 voxels (over the median of the foreground) of `want` random non-empty level-5 chunks of the scan (S3,
     raw chunks; ~2 MB each), z below zmax: the crop centres' pool"""
     u = f"{S['url']}/5"
-    sh = json.loads(subprocess.run(["curl", "-sf", u + "/.zarray"], capture_output=True, check=True).stdout)["shape"]
+    if NAS: A5 = NasArr(os.path.join(S["nas"], "5")); sh = A5.shape
+    else: sh = json.loads(subprocess.run(["curl", "-sf", u + "/.zarray"], capture_output=True, check=True).stdout)["shape"]
     zl = min(sh[0], S["zmax"] // 32)
     ks = [(a, b, d) for a in range(0, (zl + c - 1) // c) for b in range(0, (sh[1] + c - 1) // c) for d in range(0, (sh[2] + c - 1) // c)]
     rng.shuffle(ks)
     got = []
     for k in ks:
         n = [min(c, sh[i] - k[i] * c) for i in range(3)]
-        a = fetch_box(u, k[0] * c, k[1] * c, k[2] * c, tuple(n))
+        a = A5.box(k[0] * c, k[1] * c, k[2] * c, tuple(n)) if NAS else fetch_box(u, k[0] * c, k[1] * c, k[2] * c, tuple(n))
         if (a > 0).mean() > 0.2: got.append((k, a))
         if len(got) >= want: break
     if not got: return None
@@ -157,6 +246,11 @@ def level5_candidates(S, rng, want=16, c=128):
     pts = [np.argwhere(a > thr) + np.array(k) * c for k, a in got]
     p = np.concatenate(pts)
     return p[p[:, 0] < zl]
+
+NAS = False      # --nas: read NAS_ROOT's volcomp copies, not S3; skip the held scrolls; p4h out; hr at volcomp HRQ; z-stratified
+HRQ = 1.0
+HRSRC = "s3"     # --nas --hr-src s3: crop positions from the NAS (level 5), the HR box raw from S3 (the NAS is q8 at level 0, q4 at
+                 # level 1: ~37 dB to the raw scan, main 12-19); nas: the NAS box (fast; meta hr_src says which, to weight or drop later)
 
 def cmd_deg(out, per, seed, only, workers):
     model = json.load(open(os.path.join(ROOT, "data/degmodel-v1.json")))
@@ -166,9 +260,14 @@ def cmd_deg(out, per, seed, only, workers):
         hr_um = S["um"] * 2 ** S["hl"]; s = degrade.VS / hr_um
         H = int(math.ceil(N_LR * s)) + 1                   # (the HR side whose plain() resample gives >= 64 and covers the 4x grid)
         url = f"{S['url']}/{S['hl']}"
-        shp = json.loads(subprocess.run(["curl", "-sf", url + "/.zarray"], capture_output=True, check=True).stdout)["shape"]
+        if NAS:
+            if S["scroll"] in HELD: continue               # (sr4's held split stays r1's: these scrolls add nothing)
+            S["nas"] = nas_path(S)
+            if not S["nas"]: print(f"sr4pairs deg: {S['name']}: not on the NAS, skipped", flush=True); continue
+            A = NasArr(os.path.join(S["nas"], str(S["hl"]))); shp = A.shape
+        else: shp = json.loads(subprocess.run(["curl", "-sf", url + "/.zarray"], capture_output=True, check=True).stdout)["shape"]
         f5 = 2 ** (5 - S["hl"])                            # level-5 voxel -> HR-level voxels
-        cand = level5_candidates(S, np.random.default_rng([seed, si, 5]))
+        cand = level5_candidates(S, np.random.default_rng([seed, si, 5]), want=64 if NAS else 16)
         if cand is None: print(f"sr4pairs deg: {S['name']}: no foreground at level 5", flush=True); continue
         L0 = 2 ** S["hl"]
         cz = (cand[:, 0] * f5 + f5 // 2) * L0
@@ -177,6 +276,7 @@ def cmd_deg(out, per, seed, only, workers):
         # -0005 and -0020, were cut from that z before this, 12-18)
         if P4HOLD and S["name"] == "PHercParis4-20260411134726": ok &= ~((cz >= P4H_Z[0] - 512 - H * L0) & (cz < P4H_Z[1] + 512 + H * L0))
         cand = cand[ok]
+        if NAS: cand = cand[np.argsort(cand[:, 0], kind="stable")]   # (crop i from the i-th of `per` equal slices: z-stratified)
         rng = np.random.default_rng([seed, si])
         split = "held" if S["scroll"] in HELD else "train"
         jobs = []
@@ -185,32 +285,38 @@ def cmd_deg(out, per, seed, only, workers):
             d = os.path.join(out, "deg", nm)
             if os.path.exists(os.path.join(d, "meta.json")): continue
             for _ in range(20):
-                p = cand[rng.integers(len(cand))] * f5 + rng.integers(0, f5, 3)
+                ci = int((i + rng.random()) / per * len(cand)) if NAS else int(rng.integers(len(cand)))
+                p = cand[min(ci, len(cand) - 1)] * f5 + rng.integers(0, f5, 3)
                 o = [int(min(max(p[k] - H // 2, 0), shp[k] - H)) for k in range(3)]
                 if H <= 256: o = [min((o[k] // 128) * 128 + int(rng.integers(0, 257 - H)), shp[k] - H) for k in range(3)]   # (2^3 chunks)
                 b0 = [v * L0 for v in o]; b1 = [(v + H) * L0 for v in o]
                 if b1[0] > S["zmax"] or (S["zex"][1] > 0 and b1[0] > S["zex"][0] and b0[0] < S["zex"][1]): continue
+                if NAS and p4h_hits(S, b0, b1): continue
                 if reserved_ok([f"{S['scroll']} {S['scan']} {b0[0]} {b0[1]} {b0[2]} {b1[0]} {b1[1]} {b1[2]}"], log): break
             else:
                 print(f"sr4pairs: {nm}: no box", flush=True); continue
             jobs.append((nm, d, o, b0, b1, int(rng.integers(1 << 31))))
         def build(j):
             nm, d, o, b0, b1, sd = j
-            hr = fetch_box(url, *o, (H, H, H))
+            hr = A.box(*o, (H, H, H)) if NAS and HRSRC == "nas" else fetch_box(url, *o, (H, H, H))
             if (hr > 0).mean() < 0.6: return nm, "mostly masked"
             lr = degrade.downscale(hr, hr_um, model, np.random.default_rng(sd))[:N_LR, :N_LR, :N_LR]
             if lr.shape != (N_LR,) * 3: return nm, f"lr {lr.shape}"
             os.makedirs(d, exist_ok=True)
             zst_write(os.path.join(d, "lr.u8.zst"), lr)
-            zst_write(os.path.join(d, "hr.u8.zst"), fine_grid(hr, s))
+            if NAS: zarr_write(os.path.join(d, "hr.zarr"), fine_grid_sep(hr, s), HRQ)
+            else: zst_write(os.path.join(d, "hr.u8.zst"), fine_grid(hr, s))
             json.dump(dict(kind="deg", split=split, scroll=S["scroll"], scan=S["scan"], lr_um=degrade.VS, hr_um=degrade.VS / F, src_um=hr_um,
-                           level=S["hl"], hr_box_l0=[*b0, *b1], seed=sd, model="degmodel-v1"), open(os.path.join(d, "meta.json"), "w"))
+                           level=S["hl"], hr_box_l0=[*b0, *b1], seed=sd, model="degmodel-v1",
+                           **(dict(src="nas", hr_src=HRSRC, hr_q=HRQ) if NAS else {})), open(os.path.join(d, "meta.json"), "w"))
             return nm, "ok"
-        n = {}
+        n = {}; t0 = time.time(); f0 = FETCHED[0]
         with ThreadPoolExecutor(workers) as ex:
             for nm, r in ex.map(build, jobs):
                 n[r] = n.get(r, 0) + 1
-        print(f"sr4pairs deg: {S['name']} ({split}, {hr_um:.3f} um, H {H}): {n}", flush=True)
+        dt = max(time.time() - t0, 1e-3)
+        print(f"sr4pairs deg: {S['name']} ({split}, {hr_um:.3f} um, H {H}): {n} in {dt:.0f} s"
+              + (f", S3 {(FETCHED[0] - f0) / dt / 1e6:.1f} MB/s" if FETCHED[0] > f0 else "") + f" {time.strftime('%H:%M')}", flush=True)
 
 def cmd_real(out, bulk):
     os.makedirs(os.path.join(out, "real"), exist_ok=True)
@@ -263,6 +369,9 @@ if __name__ == "__main__":
         return a[a.index(k) + 1] if k in a else d
     if a[:1] == ["deg"]:
         only = set(opt("--scans", "").split(",")) - {""}
+        NAS = "--nas" in a; HRQ = float(opt("--hr-q", 1)); HRSRC = opt("--hr-src", "s3")
+        assert HRSRC in ("s3", "nas"), HRSRC
+        if NAS and HRSRC == "s3": FETCH_POOL = ThreadPoolExecutor(FETCH_THREADS)   # (at most FETCH_THREADS curls at once, all workers)
         cmd_deg(a[1], int(opt("--per-scan", 40)), int(opt("--seed", 1)), only, int(opt("--workers", 6)))
     elif a[:1] == ["real"]: cmd_real(a[1], a[2])
     elif a[:1] == ["index"]: cmd_index(a[1])
