@@ -30,6 +30,11 @@ scroll:PHerc0846A	allowed	non-GP
 scroll:PHerc0846B	allowed	non-GP
 scroll:PHerc1451	allowed	non-GP
 scroll:PHerc1667	allowed	non-GP
+scroll:PHerc1299	allowed	non-GP (user 2026-12-19: unlisted until now; already in bank1 and sr4 pairs)
+scroll:PHercMAN5	allowed	non-GP (user 2026-12-19: unlisted until now; already in bank1 and sr4 pairs)
+scroll:PHercMANB	allowed	non-GP (user 2026-12-19: unlisted until now; already in bank1 and sr4 pairs)
+scroll:PHercMANBp	allowed	non-GP (user 2026-12-19: unlisted until now; already in bank1 and sr4 pairs)
+scroll:PHercParis3	allowed	non-GP (user 2026-12-19: unlisted until now; already in bank1 and sr4 pairs)
 # --- the 13 Grand-Prize scrolls: lower two-thirds only (data/reserved.tsv) ---
 scroll:PHerc0125	lower	GP
 scroll:PHerc0191	lower	GP
