@@ -464,16 +464,26 @@ static void *dbank_make_w(void *arg)
         const int held = DPN ? DPR[i].held : k % 16 == 0;
         if (DPN) {
             si = DPR[i].si;
-            if (dbox(DS[si].url, DPR[i].o, DBH, v)) { fprintf(stderr, "mega distill: block %d: fetch failed\n", k); continue; }
-            dblocks++;
+            /* (S3 answers some chunks with errors under ~128 curls (8% of blocks on the first pod): 5 tries, backing off; a block that
+               still fails goes to drop.txt as "fetch", so its shard completes and a later pass can take it) */
+            int fb = 1;
+            for (int t = 0; t < 5 && (fb = dbox(DS[si].url, DPR[i].o, DBH, v)); t++) sleep((unsigned)(10 * (t + 1)));
             int64_t nz = 0;
-            for (int64_t j = 0; j < DBH * DBH * DBH; j++) nz += v[j] != 0;
-            if (2 * nz < DBH * DBH * DBH) {
+            if (!fb) {
+                dblocks++;
+                for (int64_t j = 0; j < DBH * DBH * DBH; j++) nz += v[j] != 0;
+            }
+            if (fb || 2 * nz < DBH * DBH * DBH) {
                 pthread_mutex_lock(&dmk_mu);
                 snprintf(q, sizeof q, "%s/drop.txt", DBANK);
                 FILE *df = fopen(q, "a");
-                if (df) fprintf(df, "%d\t%s\tmasked %.2f\n", k, DS[si].name, (double)nz / (double)(DBH * DBH * DBH)), fclose(df);
+                if (df) {
+                    if (fb) fprintf(df, "%d\t%s\tfetch\n", k, DS[si].name);
+                    else fprintf(df, "%d\t%s\tmasked %.2f\n", k, DS[si].name, (double)nz / (double)(DBH * DBH * DBH));
+                    fclose(df);
+                }
                 pthread_mutex_unlock(&dmk_mu);
+                if (fb) fprintf(stderr, "mega distill: block %d: fetch failed 5 times (drop.txt)\n", k);
                 continue;
             }
         } else if (dblock(held, &r, &si, (int64_t[3]){0}, v)) { fprintf(stderr, "mega distill: block %d: none\n", k); continue; }
