@@ -1120,6 +1120,7 @@ int cmd_distill(int argc, char **argv)
     pthread_t *th = malloc(sizeof *th * (size_t)nw);
     for (int i = 0; i < nw; i++) pthread_create(&th[i], nullptr, dworker, (void *)(intptr_t)i);
     double t0 = now(), sl[3] = {0}, tw = 0, th_ = 0, tdp = 0, tst = 0, tse = 0;   /* (per 50 steps: host prep, dprep, student trace, student step end) */
+    int nsw = 0;   /* (steps in the window: 50, or fewer at the run's last step - a short timing run reports its step too) */
     int ns = 0;
     const int dry = getenv("MCUDA_DRY") && *getenv("MCUDA_DRY") && strcmp(getenv("MCUDA_DRY"), "0");
     for (int it = (int)opt.t; it < steps; it++) {
@@ -1160,13 +1161,15 @@ int cmd_distill(int argc, char **argv)
         tst += tp3 - tp2, tse += now() - tp3;
         free(s.a), free(s.b);
         if (isfinite(lv[0]) && isfinite(lv[1]) && (!DDV || isfinite(lv[2]))) sl[0] += lv[0], sl[1] += lv[1], sl[2] += DDV ? lv[2] : 0, ns++;
-        if ((it + 1) % 50 == 0) {
+        nsw++;
+        if ((it + 1) % 50 == 0 || it + 1 == steps) {
+            const double K = 1000.0 / nsw;   /* (seconds summed over the window -> ms a step) */
             printf("step %d: tok %.4f head %.4f dv %.4f lr %.3g | %.0f ms/step (wait %.0f) | %lld blocks %.1f GB\n", it + 1, sl[0] / fmax(ns, 1), sl[1] / fmax(ns, 1),
-                   sl[2] / fmax(ns, 1), opt.lr, (now() - t0) * 20, tw * 20, (long long)dblocks, (double)dbytes / 1e9);
-            printf("  step parts (ms/step): host prep %.0f, teachers (dprep, begin..end) %.0f, student trace %.0f, student step end %.0f\n", th_ * 20, tdp * 20,
-                   tst * 20, tse * 20);
-            printf("  student trace parts (ms/step): dnorm %.0f, u8 input %.0f, aug2 %.0f, forward %.0f, losses %.0f, grad %.0f, opt %.0f, outs %.0f\n", DTR[0] * 20,
-                   DTR[1] * 20, DTR[2] * 20, DTR[3] * 20, DTR[4] * 20, DTR[5] * 20, DTR[6] * 20, DTR[7] * 20);
+                   sl[2] / fmax(ns, 1), opt.lr, (now() - t0) * K, tw * K, (long long)dblocks, (double)dbytes / 1e9);
+            printf("  step parts (ms/step): host prep %.0f, teachers (dprep, begin..end) %.0f, student trace %.0f, student step end %.0f\n", th_ * K, tdp * K,
+                   tst * K, tse * K);
+            printf("  student trace parts (ms/step): dnorm %.0f, u8 input %.0f, aug2 %.0f, forward %.0f, losses %.0f, grad %.0f, opt %.0f, outs %.0f\n", DTR[0] * K,
+                   DTR[1] * K, DTR[2] * K, DTR[3] * K, DTR[4] * K, DTR[5] * K, DTR[6] * K, DTR[7] * K);
             memset(DTR, 0, sizeof DTR);
             th_ = tdp = tst = tse = 0;
             {   /* (the loader by stage, per sample made, worker time: worker time / workers is the rate it can feed) */
@@ -1176,7 +1179,7 @@ int cmd_distill(int argc, char **argv)
                 dsamples = 0, dt_fetch = 0, dt_res = 0, dt_deg = 0, dt_full = 0;
             }
             fflush(stdout);
-            sl[0] = sl[1] = sl[2] = 0, ns = 0, t0 = now(), tw = 0;
+            sl[0] = sl[1] = sl[2] = 0, ns = 0, nsw = 0, t0 = now(), tw = 0;
         }
     held:
         if (evonly || (it + 1) % ev == 0 || it + 1 == steps) {   /* the held-out scrolls: forward only (the step's graph without its update) */
