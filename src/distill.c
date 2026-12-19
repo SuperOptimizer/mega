@@ -196,6 +196,7 @@ static int dreserved_ok(const dsrc *s, const int64_t b0[3], const int64_t b1[3])
     pthread_mutex_unlock(&dlogmu);
     return r == 0;
 }
+static char DPLAN[1024];   /* (--make-plan FILE: below) */
 static int dsources(const char *path)
 {
     FILE *f = fopen(path, "r");
@@ -225,8 +226,12 @@ static int dsources(const char *path)
     fclose(f);
     pthread_t th[16];
     const int nt_ = NDS < 16 ? NDS : 16;
-    for (int i = 0; i < nt_; i++) pthread_create(&th[i], nullptr, dcand_w, nullptr);
-    for (int i = 0; i < nt_; i++) pthread_join(th[i], nullptr);
+    if (*DPLAN)   /* (a plan's blocks need no candidates: the plan has the positions) */
+        for (int i = 0; i < NDS; i++) DS[i].ncand = 100;
+    else {
+        for (int i = 0; i < nt_; i++) pthread_create(&th[i], nullptr, dcand_w, nullptr);
+        for (int i = 0; i < nt_; i++) pthread_join(th[i], nullptr);
+    }
     int k = 0;
     for (int i = 0; i < NDS; i++) {
         dsrc *s = &DS[i];
@@ -415,6 +420,32 @@ static int dbank_load(void)
 }
 static atomic_int dmk_next;
 static int DMK_N;
+/* --make-plan FILE (tools/bank2.py plan's plan.tsv: k name held level z y x, HR-level voxels) --plan-k0 K0 --plan-k1 K1: the bank's
+   blocks k in [K0, K1) of that plan instead of dblock's draws (bank2's builders on pods: no python there, 12-19). A block under half
+   foreground is listed in DIR/drop.txt; index.tsv lines carry the plan row (distill reads its first three fields). */
+static int DPK0, DPK1 = -1, DPN;
+static struct { int k, held, level, si; int64_t o[3]; } *DPR;
+static int dplan_load(void)
+{
+    FILE *f = fopen(DPLAN, "r");
+    if (!f) return fprintf(stderr, "mega distill: --make-plan %s: cannot read\n", DPLAN), -1;
+    char ln[512], nm[128];
+    int k, h, l, miss = 0;
+    long long z, y, x;
+    while (fgets(ln, sizeof ln, f)) {
+        if (sscanf(ln, "%d\t%127s\t%d\t%d\t%lld\t%lld\t%lld", &k, nm, &h, &l, &z, &y, &x) != 7 || k < DPK0 || (DPK1 >= 0 && k >= DPK1)) continue;
+        int si = -1;
+        for (int i = 0; i < NDS; i++)
+            if (!strcmp(DS[i].name, nm)) { si = i; break; }
+        if (si < 0 || DS[si].hl != l) { miss++; continue; }
+        DPR = realloc(DPR, sizeof *DPR * (size_t)(DPN + 1));
+        DPR[DPN].k = k, DPR[DPN].held = h, DPR[DPN].level = l, DPR[DPN].si = si, DPR[DPN].o[0] = z, DPR[DPN].o[1] = y, DPR[DPN].o[2] = x, DPN++;
+    }
+    fclose(f);
+    printf("mega distill: plan %s: %d blocks in [%d, %d)%s\n", DPLAN, DPN, DPK0, DPK1, miss ? " (some rows' sources missing: skipped)" : "");
+    if (miss) fprintf(stderr, "mega distill: plan: %d rows with no source of that name and level\n", miss);
+    return DPN > 0 ? 0 : -1;
+}
 static uint64_t DMK_SEED;
 static pthread_mutex_t dmk_mu = PTHREAD_MUTEX_INITIALIZER;
 static void *dbank_make_w(void *arg)
@@ -422,15 +453,30 @@ static void *dbank_make_w(void *arg)
     (void)arg;
     uint8_t *v = malloc((size_t)(DBH * DBH * DBH)), *c = malloc(128 * 128 * 128), *e = malloc(VOLCOMP_ENCODE_BOUND);
     const int64_t nc = DBH / 128;
-    for (int k; (k = atomic_fetch_add(&dmk_next, 1)) < DMK_N;) {
+    for (int k, i; (i = atomic_fetch_add(&dmk_next, 1)) < (DPN ? DPN : DMK_N);) {
+        k = DPN ? DPR[i].k : i;
         char p[1300], q[1400];
         snprintf(p, sizeof p, "%s/b%05d.zarr", DBANK, k);
         snprintf(q, sizeof q, "%s/.zarray", p);
         if (!access(q, R_OK)) continue;   /* (done before: resumed) */
         uint64_t r = DMK_SEED * 0x9e3779b97f4a7c15ull + (uint64_t)k * 0xbf58476d1ce4e5b9ull + 1;
         int si = -1;
-        const int held = k % 16 == 0;
-        if (dblock(held, &r, &si, (int64_t[3]){0}, v)) { fprintf(stderr, "mega distill: block %d: none\n", k); continue; }
+        const int held = DPN ? DPR[i].held : k % 16 == 0;
+        if (DPN) {
+            si = DPR[i].si;
+            if (dbox(DS[si].url, DPR[i].o, DBH, v)) { fprintf(stderr, "mega distill: block %d: fetch failed\n", k); continue; }
+            dblocks++;
+            int64_t nz = 0;
+            for (int64_t j = 0; j < DBH * DBH * DBH; j++) nz += v[j] != 0;
+            if (2 * nz < DBH * DBH * DBH) {
+                pthread_mutex_lock(&dmk_mu);
+                snprintf(q, sizeof q, "%s/drop.txt", DBANK);
+                FILE *df = fopen(q, "a");
+                if (df) fprintf(df, "%d\t%s\tmasked %.2f\n", k, DS[si].name, (double)nz / (double)(DBH * DBH * DBH)), fclose(df);
+                pthread_mutex_unlock(&dmk_mu);
+                continue;
+            }
+        } else if (dblock(held, &r, &si, (int64_t[3]){0}, v)) { fprintf(stderr, "mega distill: block %d: none\n", k); continue; }
         mkdir(p, 0755);
         int bad = 0;
         for (int64_t a = 0; a < nc && !bad; a++)
@@ -452,7 +498,12 @@ static void *dbank_make_w(void *arg)
         fclose(f);
         pthread_mutex_lock(&dmk_mu);
         snprintf(q, sizeof q, "%s/index.tsv", DBANK);
-        if ((f = fopen(q, "a"))) fprintf(f, "%d\t%s\t%d\n", k, DS[si].name, held), fclose(f);
+        if ((f = fopen(q, "a"))) {
+            if (DPN) fprintf(f, "%d\t%s\t%d\t%d\t%lld\t%lld\t%lld\n", k, DS[si].name, held, DPR[i].level, (long long)DPR[i].o[0], (long long)DPR[i].o[1],
+                             (long long)DPR[i].o[2]);
+            else fprintf(f, "%d\t%s\t%d\n", k, DS[si].name, held);
+            fclose(f);
+        }
         pthread_mutex_unlock(&dmk_mu);
     }
     free(v), free(c), free(e);
@@ -706,6 +757,9 @@ int cmd_distill(int argc, char **argv)
         else if (!strcmp(a, "--prep")) prep = atoi(v);
         else if (!strcmp(a, "--blocks")) snprintf(DBANK, sizeof DBANK, "%s", v);
         else if (!strcmp(a, "--make-blocks")) DMK_N = atoi(v);
+        else if (!strcmp(a, "--make-plan")) snprintf(DPLAN, sizeof DPLAN, "%s", v);
+        else if (!strcmp(a, "--plan-k0")) DPK0 = atoi(v);
+        else if (!strcmp(a, "--plan-k1")) DPK1 = atoi(v);
         else if (!strcmp(a, "--dv")) dvf = v, DDV = 1;
         else if (!strcmp(a, "--wdv")) wdv = atof(v);
         else if (!strcmp(a, "--aug")) {
@@ -729,6 +783,10 @@ int cmd_distill(int argc, char **argv)
     if (feed_deg_init("data/degmodel-v1.json", seed)) return 1;
     if (dsources(srcs) <= 0) return fprintf(stderr, "mega distill: no sources\n"), 1;
     if (prep) return 0;   /* (--prep 1: the sources' candidates into the cache, no GPU) */
+    if (*DPLAN) {   /* (--make-plan: the bank's blocks from a plan; DMK_N only has to be > 0) */
+        if (dplan_load()) return 1;
+        DMK_N = DPN;
+    }
     if (DMK_N > 0) {   /* (--make-blocks N --blocks DIR: the bank, no GPU) */
         if (!*DBANK) return fprintf(stderr, "mega distill: --make-blocks needs --blocks DIR\n"), 2;
         snprintf(d, sizeof d, "mkdir -p '%s'", DBANK);
