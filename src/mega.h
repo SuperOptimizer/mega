@@ -30,6 +30,8 @@ int cmd_unet2(int argc, char **argv);   /* src/distill.c */
 int cmd_feed(int argc, char **argv);
 int feed_deg_init(const char *model, uint64_t seed);   /* M1's degradation (feed.c), for distill */
 void feed_resample(const uint8_t *v, int64_t m, double vum, const double v_um[3], const double c_um[3], double sp, int64_t n, float *out);
+void feed_resample_u8box(const uint8_t *v, int64_t m, double vum, const double v_um[3], const double c_um[3], double sp, int64_t n, uint8_t *out,
+                         double *box);
 void feed_degrade(float *v, int64_t n, uint64_t *rng, uint8_t *out, float *tmp);
 int cmd_distill(int argc, char **argv);   /* src/distill.c */
 int cmd_ft2(int argc, char **argv);       /* src/ft2.c */

@@ -885,3 +885,44 @@ void feed_resample(const uint8_t *v, int64_t m, double vum, const double v_um[3]
     resample(v, m, vum, v_um, c_um, sp, n, out);
 }
 void feed_degrade(float *v, int64_t n, uint64_t *rng, uint8_t *out, float *tmp) { to_u8(v, n, 1, rng, out, tmp); }
+/* feed_resample's values written as u8 (rounded, clamped) into out (n^3) and summed by 4^3 boxes into box (t^3 doubles, t = n / 4,
+   zeroed here): distill's view a and the sum behind its view b without an n^3 float cube (4.3 GB at P1024: 8 workers' worth was
+   most of the P1024 host OOMs, jobs 1312-1314, 12-19) */
+void feed_resample_u8box(const uint8_t *v, int64_t m, double vum, const double v_um[3], const double c_um[3], double sp, int64_t n, uint8_t *out,
+                         double *box)
+{
+    const int64_t t = n / 4;
+    int64_t *i0[3];
+    float *w[3];
+    for (int a = 0; a < 3; a++) {
+        i0[a] = malloc(sizeof **i0 * (size_t)n), w[a] = malloc(sizeof **w * (size_t)n);
+        for (int64_t i = 0; i < n; i++) {
+            double p = (c_um[a] + ((double)i + 0.5) * sp - v_um[a]) / vum - 0.5;
+            p = p < 0 ? 0 : p > (double)(m - 1) ? (double)(m - 1) : p;
+            int64_t k = (int64_t)p;
+            if (k > m - 2) k = m - 2;
+            i0[a][i] = k, w[a][i] = (float)(p - (double)k);
+        }
+    }
+    memset(box, 0, sizeof *box * (size_t)(t * t * t));
+    float *row = malloc(sizeof *row * (size_t)n);
+    for (int64_t z = 0; z < n; z++)
+        for (int64_t y = 0; y < n; y++) {
+            const uint8_t *r00 = v + (i0[0][z] * m + i0[1][y]) * m, *r01 = r00 + m, *r10 = r00 + m * m, *r11 = r10 + m;
+            const float wz = w[0][z], wy = w[1][y];
+            uint8_t *o = out + (z * n + y) * n;
+            for (int64_t x = 0; x < n; x++) {
+                const int64_t k = i0[2][x];
+                const float wx = w[2][x];
+                const float a = r00[k] + wx * (float)(r00[k + 1] - r00[k]), b = r01[k] + wx * (float)(r01[k + 1] - r01[k]);
+                const float c = r10[k] + wx * (float)(r10[k + 1] - r10[k]), d = r11[k] + wx * (float)(r11[k + 1] - r11[k]);
+                const float e = a + wy * (b - a), f = c + wy * (d - c);
+                const float q = e + wz * (f - e);
+                row[x] = q, o[x] = (uint8_t)(q < 0 ? 0 : q > 255 ? 255 : lrintf(q));
+            }
+            double *bx = box + ((z / 4) * t + y / 4) * t;
+            for (int64_t x = 0; x < t; x++) bx[x] += row[4 * x] + row[4 * x + 1] + row[4 * x + 2] + row[4 * x + 3];   /* (float sum of 4, then double: the old order, bit-equal) */
+        }
+    free(row);
+    for (int a = 0; a < 3; a++) free(i0[a]), free(w[a]);
+}
