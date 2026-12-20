@@ -58,3 +58,15 @@ Library use: `ink, valid = binarize(load(p)); lay = measure(detect(ink, valid, u
 - `photoink.py META.jsonl OUTDIR`: px/mm from the photo's mm ruler, papyrus mask and ink map (100 um/px).
 - `photolayout.py INKDIR`: layout.py statistics (line spacing, letter height, column width, ...) per photo with date and genre.
 - `reader.py train --glyphs BANK.npz`: half the synthetic lines spelled with real glyph-bank crops (training columns only).
+- `ddbtext.py IDP_DIR OUT.json`: DDbDP published texts of Michigan APIS papyri by processing number (line lists per part).
+- `photoalign.py INKDIR TEXT.json OUT.json`: pairs detected photo lines with published lines (length DP).
+- `photoreader.py PAIRS.json INKDIR OUTDIR`: photo-domain CTC reader on those pairs, held out by papyrus.
+- `photofibre.py INKDIR`: fibre directions (structure tensor) vs writing direction per photo.
+
+## Idealized pages (display)
+- `tiera.py RENDER SEGDIR SURFACE OUT`: Tier A geometry clean - masks off-surface, sheet switches (mesh normal turns,
+  depth jumps), cracks (air-dark surface CT) and ink outside the detected line layout; no content prior.
+- `tierb.py train BLOCKS NULL OUT.pt` / `apply OUT.pt RENDER OUT.png`: Tier B denoiser trained on synthetic pairs (other
+  scrolls' letter blocks through a forward model on real blank-papyrus render texture).
+- `tierc.py RENDER COL OUT.png`: Tier C diplomatic render - the reader's own letters re-typeset from the glyph bank; a
+  labelled reconstruction for display only, never training data.

@@ -17,12 +17,14 @@ def get(url, tries=3):
     return None
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("out"); ap.add_argument("--want", type=int, default=3000); ap.add_argument("--max_pn", type=int, default=18000)
-    ap.add_argument("--delay", type=float, default=1.5); ap.add_argument("--maxside", type=int, default=5000); A = ap.parse_args()
+    ap.add_argument("--delay", type=float, default=1.5); ap.add_argument("--maxside", type=int, default=5000); ap.add_argument("--first", default=""); A = ap.parse_args()
     os.makedirs(A.out + "/img", exist_ok=True); mp = A.out + "/meta.jsonl"; seen = set(); n = 0
     if os.path.exists(mp):
         for l in open(mp): r = json.loads(l); seen.add(r["service"]); n += r.get("file") is not None
     done_pn = A.out + "/visited.txt"; vis = set(open(done_pn).read().split()) if os.path.exists(done_pn) else set()
     order = list(range(1, A.max_pn + 1)); random.Random(0).shuffle(order)
+    if A.first:                                   # e.g. the records with a published text (ddbtext.py keys): visited first
+        pri = [int(x) for x in open(A.first).read().split()]; ps = set(pri); order = pri + [p for p in order if p not in ps]
     with open(mp, "a") as M, open(done_pn, "a") as V:
         for pn in order:
             if n >= A.want: break
