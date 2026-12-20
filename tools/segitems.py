@@ -18,11 +18,12 @@ CASE, OUT = sys.argv[1], sys.argv[2]
 a = sys.argv
 E = int(a[a.index("--box") + 1]) if "--box" in a else 320
 KMAX = int(a[a.index("--max-boxes") + 1]) if "--max-boxes" in a else 6
-# --from OLD --offset auto|inner|S (inner: the inner-face rule even where a contrast peak qualifies): rebuild the targets of OLD's boxes (their vol9.zarr reused, no fetch) with the splat centred S voxels
+# --from OLD --offset auto|inner|snap|S (snap: each point moved to its own inner face, the splat --snap-range A B voxels into the papyrus from it, default -1 1; inner: the inner-face rule even where a contrast peak qualifies): rebuild the targets of OLD's boxes (their vol9.zarr reused, no fetch) with the splat centred S voxels
 # along the normal (-1.5..+1.5 about S). auto: S = the peak of the case's CT ink contrast k(o) = (mean on ink - mean on no ink) / sd on
 # no ink over o in -3..+6 (the labels' surface sits off the ink on 0139 / Paris 4: mega 2026-12-17), 0 if that peak is under 0.05
 FROM = a[a.index("--from") + 1] if "--from" in a else None
 OFFS = a[a.index("--offset") + 1] if "--offset" in a else "0"
+SNR = (float(a[a.index("--snap-range") + 1]), float(a[a.index("--snap-range") + 2])) if "--snap-range" in a else (-1.0, 1.0)   # (snap's splat, voxels into the papyrus from the face)
 if CASE == "pherc0814-46527": sys.exit("segitems: pherc0814-46527 is mega's ink9 validation item: refused")
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 S3 = "https://vesuvius-challenge-open-data.s3.amazonaws.com"
@@ -180,7 +181,25 @@ if FROM:
     # from the middle toward the umbilicus, where the CT falls under half way to its minimum within 6 voxels, one voxel in
     cand = {o: kk[o] for o in os_ if np.isfinite(kk[o]) and (sgn == 0 and -3 <= o <= 6 or sgn != 0 and (o - c0) * sgn >= -1)}
     rule = "given"
-    if OFFS not in ("auto", "inner"): S = float(OFFS)
+    def snap(sm, pos, nr, sg):
+        """per point: the CT profile (sigma-1 smoothed) along the normal at -6..+6 (step 0.5); the sheet's middle = its maximum within
+        -3..+3; the inner face = the first offset from the middle toward the umbilicus (sg) under half way from the middle to the
+        profile's minimum on that side. ok: a face found and the middle at least 8 CT levels above that minimum."""
+        oo = np.arange(-6, 6.01, 0.5); pr = np.stack([mc(sm, (pos + o * nr).T, order=1, mode="nearest") for o in oo], 1)
+        c = np.arange(len(oo)); win = np.abs(oo) <= 3
+        mi = np.argmax(np.where(win[None], pr, -1e9), 1)
+        j = np.arange(len(oo)); idx = np.clip(mi[:, None] + sg * j[None], 0, len(oo) - 1)
+        inside = (mi[:, None] + sg * j[None] >= 0) & (mi[:, None] + sg * j[None] < len(oo))
+        side = np.take_along_axis(pr, idx, 1); side = np.where(inside, side, np.inf)
+        mid = pr[np.arange(len(pr)), mi]; lo_ = side.min(1); half = (mid + lo_) / 2
+        below = (side < half[:, None]) & inside
+        fj = np.argmax(below, 1); ok = below.any(1) & (mid - lo_ >= 8)
+        return oo[mi] + sg * 0.5 * fj, ok
+    nsnap = []
+    if OFFS == "snap":
+        assert sgn, f"{CASE}: snap needs the umbilicus side"
+        S, rule = float("nan"), "per-point inner face"
+    elif OFFS not in ("auto", "inner"): S = float(OFFS)
     elif OFFS == "auto" and cand and max(cand.values()) >= 0.05: S, rule = max(cand, key=cand.get), "contrast peak"
     elif sgn:
         side_ = [o for o in os_ if (o - c0) * sgn >= 0]; gm = min(ct[o] for o in side_); half = (ct[c0] + gm) / 2
@@ -195,14 +214,25 @@ if FROM:
         pap = sm > otsu(nzv) if nzv.size > 1000 else np.ones(v.shape, bool)
         sheet = pap | (distance_transform_edt(~pap) <= 1)
         t = np.zeros(v.shape, np.uint8)
+        if OFFS == "snap":   # (each point to its own inner face: S per point; the splat SNR voxels into the papyrus from it)
+            fo, okp = snap(sm, pos, nr, sgn)
+            nsnap.append((int(okp.sum()), len(okp), float(np.median(fo[okp])) if okp.any() else float("nan")))
         for inkv in (False, True):
+            if OFFS == "snap":
+                sel = (ik == inkv) & okp; q = pos[sel] + fo[sel, None] * nr[sel]; n_ = nr[sel]
+                for o in np.arange(SNR[0], SNR[1] + 0.01, 0.5):   # (o voxels from the face toward the papyrus: -sgn)
+                    g = np.rint(q - sgn * o * n_).astype(int); g = g[np.all((g >= 0) & (g < sh), 1)]
+                    g = g[sheet[g[:, 0], g[:, 1], g[:, 2]]]
+                    t[g[:, 0], g[:, 1], g[:, 2]] = 255 if inkv else 1
+                continue
             q = pos[ik == inkv]; n_ = nr[ik == inkv]
             for o in np.arange(S - 1.5, S + 1.51, 0.5):
                 g = np.rint(q + o * n_).astype(int); g = g[np.all((g >= 0) & (g < sh), 1)]
                 g = g[sheet[g[:, 0], g[:, 1], g[:, 2]]]
                 t[g[:, 0], g[:, 1], g[:, 2]] = 255 if inkv else 1
         zo = zarr.open(f"{od}/irtarget.zarr", mode="w", shape=tuple(int(x) for x in sh), chunks=(128, 128, 128), dtype="u1", compressor=comp, zarr_format=2); zo[:] = t
-        pj = json.load(open(f"{FROM}-b{k}/prep.json")); pj.update({"vol9_from": f"{FROM}-b{k}/vol9.zarr", "splat_centre": S, "splat_rule": rule, "k_of_o": kk, "ct_of_o": ct, "normal_toward_umbilicus": tow,
+        if OFFS == "snap": print(f"  b{k}: snapped {nsnap[-1][0]} of {nsnap[-1][1]} points, median face {nsnap[-1][2]:+.1f}", flush=True)
+        pj = json.load(open(f"{FROM}-b{k}/prep.json")); pj.update({"snap": nsnap[-1] if nsnap else None, "vol9_from": f"{FROM}-b{k}/vol9.zarr", "splat_centre": S, "splat_rule": rule, "k_of_o": kk, "ct_of_o": ct, "normal_toward_umbilicus": tow,
                                                                    "target_ink_vox": int((t == 255).sum()), "target_noink_vox": int((t == 1).sum())})
         json.dump(pj, open(od + "/prep.json", "w"), indent=1)
         print(f"{os.path.basename(od)}	{FROM}-b{k}/vol9.zarr	{od}/irtarget.zarr	-	1	irt	scroll:{SCROLL},labels:vc-ink-human,reserved-checked", flush=True)
