@@ -55,7 +55,8 @@ def main():
         for l in L:
             pts = [[x - off[1], y - off[0]] for x, y in l["pts"]]
             s = ptext.strip(img, pts, l["x0"] - off[1], l["x1"] - off[1], l["sp"], scale, out_h=reader.H)
-            if (s > 0).mean() < 0.3: continue                               # line outside the render
+            xa, xb = max(l["x0"] - off[1], 0), min(l["x1"] - off[1], img.shape[1] / scale); ym = np.mean([p[1] for p in pts])
+            if (xb - xa) < 0.7 * (l["x1"] - l["x0"]) or not (0 <= ym * scale < img.shape[0]): continue   # line mostly outside the render
             m = ms[reader.fold_of(l["col"])]; hyp, conf = reader.read(m, [s])[0]
             e, nv, nc = ptext.cer_line(hyp, l["tok"])
             # certain-only: drop dotted letters from the reference (treated as wildcards)

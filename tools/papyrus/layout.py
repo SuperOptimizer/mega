@@ -121,6 +121,37 @@ def measure(lay, ink, um):
         c["stroke_um"] = float(np.median([L["stroke_um"] for L in c["lines"]])) if c["lines"] else 0.0
     return lay
 
+def flags(lay, cv_max=0.12, conv_max=6.0, bend_frac=0.08, jump_frac=0.3, slope_sd_max=1.5):
+    """content-agnostic warnings per text column (a render that reads as text but whose layout is implausible):
+      spacing_cv  uneven line spacing (> cv_max)          converge  lines converge/diverge across the column (> conv_max um/mm)
+      bend        a line's rms bend > bend_frac x spacing  jump      a line steps by > jump_frac x spacing between strips
+                                                                     (sheet switch / fold)
+      gap         one line gap > 1.6x the median (a skipped or doubled wrap)     slope  line slopes disagree (> slope_sd_max deg)
+    Returns [(col index, kind, detail)]. On the open-data Paris 4 maps good columns raise none."""
+    out = []
+    for i, c in enumerate(lay["columns"]):
+        if not c.get("text"): continue
+        sp = c["spacing_px"]; um = lay["um"]
+        if c.get("spacing_cv", 0) > cv_max: out.append((i, "spacing_cv", round(c["spacing_cv"], 3)))
+        if abs(c.get("converge_um_per_mm", 0)) > conv_max: out.append((i, "converge", round(c["converge_um_per_mm"], 1)))
+        if c.get("max_gap_ratio", 1) > 1.6: out.append((i, "gap", round(c["max_gap_ratio"], 2)))
+        if c.get("slope_sd_deg", 0) > slope_sd_max: out.append((i, "slope", round(c["slope_sd_deg"], 2)))
+        for j, L in enumerate(c["lines"]):
+            if L.get("straight_um", 0) > bend_frac * sp * um: out.append((i, "bend", (j, round(L["straight_um"]))))
+            y = [p[1] for p in L["pts"]]
+            if len(y) > 2:
+                d = np.abs(np.diff(y)) - np.median(np.abs(np.diff(y)))
+                if d.max() > jump_frac * sp: out.append((i, "jump", (j, int(np.argmax(d)))))
+    return out
+
+def quality(lay):
+    """one content-agnostic number per render for comparing surface offsets / charts on the same region (higher = more
+    text-like layout): mean over text columns of line_contrast x (1 - min(1, spacing_cv / 0.25)), times the text-column share"""
+    cs = lay["columns"]; tc = [c for c in cs if c.get("text")]
+    if not tc: return 0.0
+    q = [c["line_contrast"] * (1 - min(1.0, c.get("spacing_cv", 1) / 0.25)) for c in tc]
+    return float(np.mean(q) * len(tc) / max(len(cs), 1))
+
 def overlay(a, lay, path):
     from PIL import Image, ImageDraw
     im = Image.fromarray((np.clip(a, 0, 1) * 255).astype(np.uint8)).convert("RGB"); d = ImageDraw.Draw(im)
@@ -138,6 +169,7 @@ def main():
         print(f"col {i}: x {c['x0']}-{c['x1']} lines {c['n_lines']} spacing {c.get('spacing_um', 0):.0f}um cv {c.get('spacing_cv', 0):.3f} "
               f"conv {c.get('converge_um_per_mm', 0):+.1f}um/mm slope_sd {c['slope_sd_deg']:.2f} straight {c['straight_um']:.0f}um "
               f"height {c['height_um']:.0f}um stroke {c['stroke_um']:.0f}um contrast {c['line_contrast']:.2f} text {c['text']}")
+    print("quality", round(quality(lay), 3), "flags", flags(lay))
     if A.json: json.dump(lay, open(A.json, "w"))
     if A.overlay: overlay(a, lay, A.overlay)
 
