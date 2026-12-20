@@ -116,6 +116,7 @@ if APPLY:
     miss = [s["name"] for s in src if s["name"] not in byname]
     if miss: print(f"teach3d2: --apply: no fit for {miss} (left out)")
     fits["x"] = [byname.get(s["name"], (np.zeros(256, np.float32), 0.0)) for s in src]
+    if "--write-apply" in a: fits["all"] = fits["x"]   # (the written teacher by the --apply fit: a box with no labels of its own, e.g. a zero TARGET)
 
 def coarse_acc(fl):
     """the coarse sources' per-cell sums (o c, o, o c^2) for fit fl"""

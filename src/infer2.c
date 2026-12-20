@@ -344,7 +344,8 @@ int cmd_infer2(int argc, char **argv)
         return fprintf(stderr, "usage: mega infer2 CKPT SR4.nwc ZARR OUTDIR [--box Z Y X DZ DY DX] [--cube 256] [--margin 16] [--p 256] [--step 0.75] "
                                "[--sr-tile 64] [--sr-ov 16] [--cubes FILE] [--um 9.362]\n"), 2;
     const char *ck = argv[2], *srck = argv[3], *zp = argv[4], *od = argv[5], *cf = nullptr;
-    const int TRI = !strcmp(srck, "-");
+    const int SDIR = !strncmp(srck, "dir:", 4);   /* (SR4 "dir:D": each cube's 4x from D/c<kz>_<ky>_<kx>.zarr, made elsewhere - SR 2.0's gate) */
+    const int TRI = !strcmp(srck, "-") || SDIR;   /* (SR4 "-": trilinear 4x instead of sr4; SDIR: no sr4 net either) */
     const int IDENT = getenv("MEGA_I2_IDENT") && atoi(getenv("MEGA_I2_IDENT"));   /* (SR4 "-": trilinear 4x instead of sr4) */
     int64_t box[6] = {0}, C = 256, M = 16, P = 256, T = 64, OV = 16;
     int hasbox = 0;
@@ -623,7 +624,17 @@ int cmd_infer2(int argc, char **argv)
                 if (TRI) {
                     U = malloc((size_t)oN);
                     if (!U) return fprintf(stderr, "mega infer2: out of host memory (4x cube)\n"), 1;
-                    par_for_z(os[0], tri_range, &(tri_j){rd, U, {cn[0], cn[1], cn[2]}});
+                    if (SDIR) {
+                        char cp[1400];
+                        snprintf(cp, sizeof cp, "%s/c%lld_%lld_%lld.zarr", srck + 4, (long long)kz, (long long)ky, (long long)kx);
+                        nt_arr *ca = nt_arr_open(cp);
+                        int64_t csh[3] = {0, 0, 0};
+                        if (ca) nt_arr_shape(ca, csh);
+                        if (!ca || csh[0] != os[0] || csh[1] != os[1] || csh[2] != os[2])
+                            return fprintf(stderr, "mega infer2: %s: missing or not %lld x %lld x %lld\n", cp, (long long)os[0], (long long)os[1], (long long)os[2]), 1;
+                        if (nt_arr_read(ca, (int64_t[]){0, 0, 0, os[0], os[1], os[2]}, NT_D_U8, U)) return fprintf(stderr, "mega infer2: read %s: %s\n", cp, nt_data_error()), 1;
+                        nt_arr_close(ca);
+                    } else par_for_z(os[0], tri_range, &(tri_j){rd, U, {cn[0], cn[1], cn[2]}});
                     if (!ncube && getenv("MEGA_I2_DUMP")) wfile(getenv("MEGA_I2_DUMP"), "sr0.u8", U, (size_t)oN);
                 } else {
                 /* sr4 over the cube: scrollsr upscale's tiles, Hann blend, then its u8 pass */
