@@ -83,6 +83,7 @@ static void f2up_add(nt_arr *A, int m);
 static pthread_mutex_t f2smu = PTHREAD_MUTEX_INITIALIZER;
 static int32_t **F2SB;
 static int64_t *F2SNB;
+static char **F2SK;
 static int F2SN;
 static int f2scan(f2row *r)
 {
@@ -147,21 +148,24 @@ static int f2rows(const char *tsv, f2row **out)
         nt_arr_shape(r->ct, r->sh);
         if (up4) {
             if (!strcmp(cop, "-")) strcpy(cop, ctp);   /* (the coarse input: the 9 um CT itself, read as it is) */
-            f2up_add(r->ct, 1), f2up_add(r->tg, 2), f2up_add(r->cf, 2), f2up_add(r->fv, 2), f2up_add(r->fh, 2);
+            f2up_add(r->ct, 1), f2up_add(r->co, 0), f2up_add(r->tg, 2), f2up_add(r->cf, 2), f2up_add(r->fv, 2), f2up_add(r->fh, 2);
             for (int a = 0; a < 3; a++) r->sh[a] *= 4;
-            r->up4 = 1;
+            r->up4 = 1;   /* (and native rows' handles below as mode 0: a registry miss aborts) */
             if (r->irt) {   /* (scanned once per row index, shared by every worker's f2rows) */
-                pthread_mutex_lock(&f2smu);
-                if (n >= F2SN) { F2SB = realloc(F2SB, sizeof *F2SB * (size_t)(n + 1)), F2SNB = realloc(F2SNB, sizeof *F2SNB * (size_t)(n + 1));
-                                 for (int i = F2SN; i <= n; i++) F2SB[i] = nullptr, F2SNB[i] = -1;
-                                 F2SN = n + 1; }
-                int bad = 0;
-                if (F2SNB[n] < 0) { bad = f2scan(r); if (!bad) F2SB[n] = r->blk, F2SNB[n] = r->nb; }
-                else r->blk = F2SB[n], r->nb = F2SNB[n];
+                pthread_mutex_lock(&f2smu);   /* (keyed by the target's path: --items and --val TSVs share the cache) */
+                int si = -1, bad = 0;
+                for (int i = 0; i < F2SN; i++)
+                    if (!strcmp(F2SK[i], tgp)) { si = i; break; }
+                if (si >= 0) r->blk = F2SB[si], r->nb = F2SNB[si];
+                else if (!(bad = f2scan(r))) {
+                    F2SB = realloc(F2SB, sizeof *F2SB * (size_t)(F2SN + 1)), F2SNB = realloc(F2SNB, sizeof *F2SNB * (size_t)(F2SN + 1)), F2SK = realloc(F2SK, sizeof *F2SK * (size_t)(F2SN + 1));
+                    F2SB[F2SN] = r->blk, F2SNB[F2SN] = r->nb, F2SK[F2SN] = strdup(tgp), F2SN++;
+                }
                 pthread_mutex_unlock(&f2smu);
                 if (bad) return fclose(f), -1;
             }
         }
+        if (!up4) f2up_add(r->ct, 0), f2up_add(r->co, 0), f2up_add(r->tg, 0), f2up_add(r->cf, 0), f2up_add(r->fv, 0), f2up_add(r->fh, 0);
         if (unet2_umb()) umb_load(ctp, &r->umb);
         double wmu, wsd;
         if (wscan_on()) {   /* (mode 1, bankstat: the S1 bank's mapping, x = (u8 - mu) / sd of the source scan) */
@@ -184,11 +188,30 @@ static int f2rows(const char *tsv, f2row **out)
 }
 /* "up4:" rows (a 9.362 um item at 2.4 um, its arrays read 4x): the CT by trilinear (sample centres, (j + 0.5) / 4 - 0.5, edges
    clamped: infer2's SR4 "-"), targets and confidences nearest; the coarse input is the 9 um CT itself */
-#define F2UPN 1024
-static nt_arr *F2UPA[F2UPN];
-static int F2UPM[F2UPN], F2UPC;
-static void f2up_add(nt_arr *A, int m) { if (A && F2UPC < F2UPN) F2UPA[F2UPC] = A, F2UPM[F2UPC++] = m; }
-static int f2up_mode(const nt_arr *A) { for (int i = 0; i < F2UPC; i++) if (F2UPA[i] == A) return F2UPM[i]; return 0; }
+/* (the up4 handles' registry: growable and locked - 12-20: it was a fixed 1024 entries, unlocked; every worker's f2rows opens its own
+   handles, so with 231 up4 rows x 3 handles x (main + 8 workers) the workers' handles were never registered and read natively -
+   the up4 crops of every S2 run read 9 um arrays at 2.4 um coordinates: 0.003 labelled) */
+static nt_arr **F2UPA;
+static int *F2UPM, F2UPC, F2UPCAP;
+static pthread_mutex_t f2upmu = PTHREAD_MUTEX_INITIALIZER;
+static void f2up_add(nt_arr *A, int m)
+{
+    if (!A) return;
+    pthread_mutex_lock(&f2upmu);
+    if (F2UPC == F2UPCAP) F2UPCAP = F2UPCAP ? 2 * F2UPCAP : 4096, F2UPA = realloc(F2UPA, sizeof *F2UPA * (size_t)F2UPCAP), F2UPM = realloc(F2UPM, sizeof *F2UPM * (size_t)F2UPCAP);
+    F2UPA[F2UPC] = A, F2UPM[F2UPC++] = m;
+    pthread_mutex_unlock(&f2upmu);
+}
+static int f2up_mode(const nt_arr *A)
+{
+    pthread_mutex_lock(&f2upmu);
+    int m = -1;
+    for (int i = 0; i < F2UPC; i++)
+        if (F2UPA[i] == A) { m = F2UPM[i]; break; }
+    pthread_mutex_unlock(&f2upmu);
+    if (m < 0) fprintf(stderr, "mega ft2: an array handle missing from the up4 registry (every row's handles are registered, native ones as 0): aborting\n"), abort();
+    return m;
+}
 static int f2read(nt_arr *A, const int64_t lo[3], const int64_t hi[3], uint8_t *out);
 static int f2read_up(nt_arr *A, int m, const int64_t lo[3], const int64_t hi[3], uint8_t *out)
 {
@@ -357,6 +380,8 @@ static int f2make(f2row *R, int nr, double wsum, uint64_t idx, f2crop *o)
         }
         for (size_t i = 0; i < nb; i += 8) nl += (w->irt ? o->tg[i] != 0 : 1) && (!o->cf || o->cf[i]);
         o->lab = (double)nl * 8 / (double)nb, o->irt = w->irt, o->seed = sd, o->row = ri, o->g = g, o->pth = w->pth;
+        if (getenv("MEGA_FT2_LABDBG")) printf("crop %s (nb %lld): geo box %lld..%lld %lld..%lld %lld..%lld, q %lld %lld %lld, labelled %.4f\n", w->name, (long long)w->nb,
+                                              (long long)g.lo[0], (long long)g.hi[0], (long long)g.lo[1], (long long)g.hi[1], (long long)g.lo[2], (long long)g.hi[2], (long long)q[0], (long long)q[1], (long long)q[2], o->lab);
         o->flipped = !aug2_flip_geo(&o->g, aug2_flip_code(&FC, sd));   /* (the output's flip as the lattice's: one program, not 32) */
         return 0;
     }
@@ -389,6 +414,7 @@ static int f2make(f2row *R, int nr, double wsum, uint64_t idx, f2crop *o)
     int64_t nl = 0;
     for (int64_t i = 0; i < n; i += 8) nl += (w->irt ? o->tg[i] != 0 : 1) && o->va[i] && (!o->cf || o->cf[i]);
     o->lab = (double)nl * 8 / (double)n;
+    if (getenv("MEGA_FT2_LABDBG")) printf("crop %s (nb %lld): q %lld %lld %lld, labelled %.4f\n", w->name, (long long)w->nb, (long long)q[0], (long long)q[1], (long long)q[2], o->lab);
     return 0;
 }
 static void *f2worker(void *arg)
@@ -750,7 +776,8 @@ int cmd_ft2(int argc, char **argv)
     double kl[3] = {0, 0, 0}, kl0[3] = {0, 0, 0};
     int kn[3] = {0, 0, 0}, kn0[3] = {0, 0, 0};
     const int itfirst = (int)opt.t;
-    const double lfl = getenv("MEGA_FT2_LABFLOOR") ? atof(getenv("MEGA_FT2_LABFLOOR")) : 0.02;
+    const double lfl = getenv("MEGA_FT2_LABFLOOR") ? atof(getenv("MEGA_FT2_LABFLOOR")) : 0.006;   /* (about half the up4 mix's expected .012-.064 at P512) */
+    const char *lexp = getenv("MEGA_FT2_LABEXP");   /* (the expected fraction, logged beside the measured: from the TSV's maker) */
     for (int it = (int)opt.t; it < steps; it++) {
         const double tq = f2now();
         f2crop k = f2take();
@@ -774,7 +801,7 @@ int cmd_ft2(int argc, char **argv)
             printf("step %d: loss %.4f lr %.3g labelled %.3f | %.0f ms/step (wait %.0f) | rss %.0f MB, %d programs%s\n", it + 1, sl / fmax(ns, 1), opt.lr,
                    slab / fmax(ns, 1), (f2now() - t0) * 20, tw * 20, f2rss(), nwc_jit_get_stats().programs, FFW > 0 ? (snprintf(FFMSG, sizeof FFMSG, " | fibre crops %d", nfib), FFMSG) : "");
             fflush(stdout);
-            printf("  labelled by kind: up4 %.3f (%d crops), native %.3f (%d), prob %.3f (%d)\n", kn[0] ? kl[0] / kn[0] : 0.0, kn[0], kn[1] ? kl[1] / kn[1] : 0.0, kn[1],
+            printf("  labelled by kind%s%s%s: up4 %.3f (%d crops), native %.3f (%d), prob %.3f (%d)\n", lexp ? " (expected " : "", lexp ? lexp : "", lexp ? ")" : "", kn[0] ? kl[0] / kn[0] : 0.0, kn[0], kn[1] ? kl[1] / kn[1] : 0.0, kn[1],
                    kn[2] ? kl[2] / kn[2] : 0.0, kn[2]);
             for (int d = 0; d < 3; d++) kl[d] = 0, kn[d] = 0;
             sl = slab = 0, ns = 0, nfib = 0, tw = 0, t0 = f2now();
