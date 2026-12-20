@@ -687,6 +687,8 @@ int cmd_ft2(int argc, char **argv)
             if (nt_save_opt(pth, &opt)) return fprintf(stderr, "mega ft2: cannot write %s\n", pth), 1;
             snprintf(d, sizeof d, "ln -sf 'f-%08d.nwc' '%s/last.nwc'", it + 1, out);
             if (system(d)) {}
+            /* (MEGA_FT2_STOP=1: stop after this checkpoint - the schedule stays --steps' - so a harness eval can have the GPU, then resume) */
+            if (getenv("MEGA_FT2_STOP") && atoi(getenv("MEGA_FT2_STOP")) && it + 1 < steps) { printf("mega ft2: stopped after the step %d checkpoint (MEGA_FT2_STOP)\n", it + 1); break; }
         }
     }
     atomic_store(&fstop, 1);
