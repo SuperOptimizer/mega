@@ -824,7 +824,7 @@ static nt dnorm_in(const uint8_t *u, int64_t S, int ref, int viewc)
 /* MEGA_GNORM=N: every N steps (and the first), the gradient and weight L2 norms per level of the student (parameters named
    m2.enc.L.* / m2.dec.L.*; the rest "other") and their ratio |g| / |w|: whether a level is learning (12-19: levels 0-1's 3^3
    weight gradients were corrupt at P >= 512 before nwc d727ed4) */
-static int GNN, LRR;
+static int GNN, LRR, EV0;
 static float *GNV;
 static const char **GNM;
 static void dgnorm_print(int step, int n)
@@ -1157,11 +1157,13 @@ int cmd_distill(int argc, char **argv)
         const char *e = getenv("MEGA_GNORM");
         GNN = e ? atoi(e) : 0;
         LRR = getenv("MEGA_LR_RESTART") && strcmp(getenv("MEGA_LR_RESTART"), "0");
+        EV0 = getenv("MEGA_EVAL0") && strcmp(getenv("MEGA_EVAL0"), "0");
         if (LRR && it0 > 0) printf("mega distill: MEGA_LR_RESTART: cosine from lr %.3g over steps %d..%d (no warmup)\n", lr, it0, steps), fflush(stdout);
         if (GNN > 0) GNV = calloc(2 * (size_t)np0, sizeof *GNV), GNM = calloc((size_t)np0, sizeof *GNM), unet2_params(nullptr, GNM);
     }
     for (int it = it0; it < steps; it++) {
-        if (evonly) goto held;
+        const int e0 = EV0 && it == it0 && it0 > 0;   /* (MEGA_EVAL0=1: a resumed run's held eval before its first step, as "held at step it0 + 1") */
+        if (evonly || e0) goto held;
         const double tq = now();
         xa = xs[it & 1][0], xb = xs[it & 1][1], xt = xs[it & 1][2], fg = xs[it & 1][3], xd = xs[it & 1][4];
         dsamp s = dtake(0);
@@ -1231,7 +1233,7 @@ int cmd_distill(int argc, char **argv)
             sl[0] = sl[1] = sl[2] = 0, ns = 0, nsw = 0, t0 = now(), tw = 0;
         }
     held:
-        if (evonly || (it + 1) % ev == 0 || it + 1 == steps) {   /* the held-out scrolls: forward only (the step's graph without its update) */
+        if (evonly || e0 || (it + 1) % ev == 0 || it + 1 == steps) {   /* the held-out scrolls: forward only (the step's graph without its update) */
             nt_sync();   /* (the step in flight may read xs[0]) */
             xa = xs[0][0], xb = xs[0][1], xt = xs[0][2], fg = xs[0][3], xd = xs[0][4];
             double ht[2] = {0}, hh[2] = {0}, hd[2] = {0};
