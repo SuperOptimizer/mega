@@ -379,7 +379,10 @@ int cmd_sync(int argc, char **argv)
                 for (int i = n - 1; i >= 0; i--) kk[i] -= kk[0];
         }
     }
+    double cs[2] = {0, 0};
+    int twocut = 0;
     if (umb && !onecut && me) {
+        twocut = 1;
         double *ang = malloc(sizeof *ang * (size_t)n), *dv[2], *wv[2];
         int nd[2] = {0, 0};
         for (int q = 0; q < 2; q++) dv[q] = malloc(sizeof *dv[q] * (size_t)n), wv[q] = malloc(sizeof *wv[q] * (size_t)n);
@@ -389,7 +392,6 @@ int cmd_sync(int argc, char **argv)
             const double aa = fabs(ang[i]);
             if (aa > M_PI / 4 && aa < 3 * M_PI / 4) { const int q = ang[i] > 0; dv[q][nd[q]] = k[i] - kb[i], wv[q][nd[q]++] = T[i].sw + 1e-3; }
         }
-        double cs[2] = {0, 0};
         int bad[2] = {0, 0};
         for (int q = 0; q < 2; q++) {
             cs[q] = round(huber_offset(dv[q], wv[q], nd[q]));
@@ -460,13 +462,18 @@ int cmd_sync(int argc, char **argv)
                     for (int64_t c = 0; c < H; c++) {
                         const int64_t y = po[1] + b, x = po[2] + c;
                         if (y >= on[1] || x >= on[2]) continue;
-                        if (bm) {
+                        double offv = off;
+                        if (bm) {   /* across the cut from the tile's centre: two cuts, the turn across it added (the tile
+                                       still covers the cut: no gap there); one cut, no weight */
                             const double av = wrap_pi(atan2(y - uy2, x - ux2) - cut);
-                            if (((ac > 0 && av < 0) || (ac < 0 && av > 0)) && fabs(ac - av) < M_PI) continue;
+                            if (((ac > 0 && av < 0) || (ac < 0 && av > 0)) && fabs(ac - av) < M_PI) {
+                                if (!twocut) continue;
+                                offv = off + cs[av > 0] - cs[ac > 0];
+                            }
                         }
                         const int64_t v = (a * H + b) * H + c, o = (po[0] + a - z0) * PL + y * on[2] + x;
                         const float w = tp3[v] + 1e-4f;
-                        num[o] += w * (float)(sg[i] * T[i].phi[v] + off), den[o] += w, fgm[o] |= T[i].fg[v];
+                        num[o] += w * (float)(sg[i] * T[i].phi[v] + offv), den[o] += w, fgm[o] |= T[i].fg[v];
                     }
             tile_free(&T[i]);
         }
