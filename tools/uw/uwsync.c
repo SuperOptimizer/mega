@@ -1,8 +1,10 @@
 /* uw sync TILEDIR OUT [--umb none | Y,X | --umb-curve FILE] [--cut-angle RAD] [--iters 8] [--huber 0.25] [--zw 1] [--keep 1 --seed 1] [--tz Z0,Z1] [--i16]
+        [--one-cut]
    Stages 2 and 3 of villa atlas_surface infer_volume.py (78180bea4) on `mega wsm`'s tiles (every TILEDIR/tiles*.tsv): per-tile
    signs (Z2 sync from the overlaps' phase-gradient agreement), the umbilicus (villa's Helmholtz estimate from the sign-synced
    gradients; OUT.umb), per-tile offsets (robust Huber graph sync of the overlaps' phase differences, ridge-locked tiles snapped to
-   whole turns, edges across the radial branch cut at --cut-angle dropped), the global constant, then the taper-weighted blend of
+   whole turns, edges across the radial branch cut at --cut-angle dropped; solved
+   twice, with cuts half a turn apart, near the cut the other solve's offsets: --one-cut only the one), the global constant, then the taper-weighted blend of
    sigma phi_96 + offset (each tile only on its own side of the cut) into one half-resolution phase volume of the box (box / 2
    voxels, C order): f32 (NaN without CT), or --i16 int16 round(128 phase) (-32768 without CT; +-256 turns). OUT.tsv: idx sign
    offset per tile. Streams in tile rows: two z rows of tiles in memory for the edges, then one output z band at a time.
@@ -154,15 +156,16 @@ static void load_one(int64_t q, void *p)
 
 int cmd_sync(int argc, char **argv)
 {
-    if (argc < 4) return fprintf(stderr, "usage: uw sync TILEDIR OUT [--umb none | Y,X | --umb-curve FILE] [--cut-angle RAD] [--iters 8] [--huber 0.25] [--zw 1] [--keep 1 --seed 1] [--tz Z0,Z1] [--i16]\n"), 2;
+    if (argc < 4) return fprintf(stderr, "usage: uw sync TILEDIR OUT [--umb none | Y,X | --umb-curve FILE] [--cut-angle RAD] [--iters 8] [--huber 0.25] [--zw 1] [--keep 1 --seed 1] [--tz Z0,Z1] [--i16] [--one-cut]\n"), 2;
     const char *dir = g_dir = argv[2];
     double uy = NAN, ux = NAN, cut = 0, huber = 0.25, zew = 1;
-    int iters = 8, noauto = 0, i16 = 0;
+    int iters = 8, noauto = 0, i16 = 0, onecut = 0;
     double keep = 1;   /* --keep P --seed S: a hash-subsampled offset edge set (perturbation runs for uw judge --cmp) */
     unsigned long long seed = 1;
     long long tz0 = LLONG_MIN, tz1 = LLONG_MAX;   /* --tz Z0,Z1: only tiles whose origin z (box voxels) is in [Z0, Z1) */
     for (int i = 4; i < argc; i++) {
         if (!strcmp(argv[i], "--i16")) i16 = 1;
+        else if (!strcmp(argv[i], "--one-cut")) onecut = 1;
         else if (i + 1 >= argc) break;
         else if (!strcmp(argv[i], "--umb") && !strcmp(argv[i + 1], "none")) noauto = 1, i++;
         else if (!strcmp(argv[i], "--umb")) sscanf(argv[++i], "%lf,%lf", &uy, &ux);
@@ -328,43 +331,76 @@ int cmd_sync(int argc, char **argv)
     }
     int *eu = malloc(sizeof *eu * (size_t)(mr + 1)), *ev = malloc(sizeof *ev * (size_t)(mr + 1)), me = 0, nfr = 0, ncut = 0, nsnap = 0;
     double *ed = malloc(sizeof *ed * (size_t)(mr + 1)), *ew = malloc(sizeof *ew * (size_t)(mr + 1));
-    for (int e = 0; e < mr; e++) {
-        const int i = ru[e], j = rv[e];
-        if (sg[i] * sg[j] != rs[e]) { nfr++; continue; }
-        if (umb) umb_at(0.5 * (T[i].o[0] + T[j].o[0]) + 0.5 * S, &uy, &ux);
-        if (umb && crosses_cut(T[i].o[1] + 0.5 * S, T[i].o[2] + 0.5 * S, T[j].o[1] + 0.5 * S, T[j].o[2] + 0.5 * S, uy, ux, cut)) { ncut++; continue; }
-        const double c = sg[i] * rd[e] + (fa[i] - fa[j]);
-        double cu = c, wu = rw[e];
-        if (lk[i] && lk[j]) {
-            const double kn = round(c), fe = fabs(c - kn);
-            if (fe < 0.22) cu = kn, wu = rw[e] * fmax(0.25, 1 - 2 * fe), nsnap++;
-            else wu = 0.2 * rw[e];
-        }
-        if (zew != 1 && T[i].o[1] == T[j].o[1] && T[i].o[2] == T[j].o[2]) wu *= zew;   /* --zw: edges along z only */
-        if (keep < 1) {
-            uint64_t h = ((uint64_t)T[i].id * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)T[j].id * 0xC2B2AE3D27D4EB4Full) ^ (seed * 0x165667B19E3779F9ull);
-            h ^= h >> 29, h *= 0xBF58476D1CE4E5B9ull, h ^= h >> 32;
-            if ((double)(h >> 11) / 9007199254740992.0 >= keep) continue;
-        }
-        eu[me] = i, ev[me] = j, ed[me] = cu, ew[me++] = wu;
-    }
-    double *k = calloc((size_t)n, sizeof *k), *prior = calloc((size_t)n, sizeof *prior);
+    double *k = calloc((size_t)n, sizeof *k), *kb = calloc((size_t)n, sizeof *kb), *prior = calloc((size_t)n, sizeof *prior);
     int64_t *deg = malloc(sizeof *deg * (size_t)n);
     const uw_graph_cfg gc = {.iterations = iters, .huber = huber, .prior_weight = 1e-7, .prior_huber = 10, .max_correction = 1e4, .maxiter = 2000, .rtol = 1e-6,
                              .init_from_mst = 1};
-    if (me) {
-        uw_graph_offsets(n, me, eu, ev, ed, ew, prior, &gc, k, nullptr, deg);
-        if (nlk) {
-            double s = 0, c = 0;
-            for (int i = 0; i < n; i++)
-                if (lk[i]) s += T[i].sw * sin(2 * M_PI * k[i]), c += T[i].sw * cos(2 * M_PI * k[i]);
-            const double ci = -atan2(s, c) / (2 * M_PI);
-            for (int i = 0; i < n; i++) {
-                k[i] += ci;
-                if (lk[i] && fabs(k[i] - round(k[i])) < 0.25) k[i] = round(k[i]);
+    /* the offsets, solved with the edges across the radial cut dropped. A tile graph cut open along one ray closes the turn only the
+       long way round, so every error of the solve gathers at the cut: the two sides' offsets there disagree at random (PHerc0332:
+       fractional mismatch across the cut p50 0.29 turns, the turn index of a sheet across it anything in -3..2). Two cuts half a
+       turn apart (--one-cut: only the first, as before): near cut A the offsets of solve B (cut there is far away), each side moved
+       by the whole number of turns that fits A in the overlap quadrants; the seam stays at A, now a clean +-1 turn. */
+    for (int pass = umb && !onecut ? 0 : 1; pass < 2; pass++) {   /* pass 0: the cut half a turn on (B), pass 1: the cut (A; its edges kept) */
+        double *kk = pass ? k : kb;
+        const double cutp = pass ? cut : cut + M_PI;
+        me = 0;
+        for (int e = 0; e < mr; e++) {
+            const int i = ru[e], j = rv[e];
+            if (sg[i] * sg[j] != rs[e]) { nfr += pass; continue; }
+            if (umb) umb_at(0.5 * (T[i].o[0] + T[j].o[0]) + 0.5 * S, &uy, &ux);
+            if (umb && crosses_cut(T[i].o[1] + 0.5 * S, T[i].o[2] + 0.5 * S, T[j].o[1] + 0.5 * S, T[j].o[2] + 0.5 * S, uy, ux, cutp)) { ncut += pass; continue; }
+            const double c = sg[i] * rd[e] + (fa[i] - fa[j]);
+            double cu = c, wu = rw[e];
+            if (lk[i] && lk[j]) {
+                const double kn = round(c), fe = fabs(c - kn);
+                if (fe < 0.22) cu = kn, wu = rw[e] * fmax(0.25, 1 - 2 * fe), nsnap += pass;
+                else wu = 0.2 * rw[e];
             }
-        } else
-            for (int i = n - 1; i >= 0; i--) k[i] -= k[0];
+            if (zew != 1 && T[i].o[1] == T[j].o[1] && T[i].o[2] == T[j].o[2]) wu *= zew;   /* --zw: edges along z only */
+            if (keep < 1) {
+                uint64_t h = ((uint64_t)T[i].id * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)T[j].id * 0xC2B2AE3D27D4EB4Full) ^ (seed * 0x165667B19E3779F9ull);
+                h ^= h >> 29, h *= 0xBF58476D1CE4E5B9ull, h ^= h >> 32;
+                if ((double)(h >> 11) / 9007199254740992.0 >= keep) continue;
+            }
+            eu[me] = i, ev[me] = j, ed[me] = cu, ew[me++] = wu;
+        }
+        if (me) {
+            uw_graph_offsets(n, me, eu, ev, ed, ew, prior, &gc, kk, nullptr, deg);
+            if (nlk) {
+                double s = 0, c = 0;
+                for (int i = 0; i < n; i++)
+                    if (lk[i]) s += T[i].sw * sin(2 * M_PI * kk[i]), c += T[i].sw * cos(2 * M_PI * kk[i]);
+                const double ci = -atan2(s, c) / (2 * M_PI);
+                for (int i = 0; i < n; i++) {
+                    kk[i] += ci;
+                    if (lk[i] && fabs(kk[i] - round(kk[i])) < 0.25) kk[i] = round(kk[i]);
+                }
+            } else
+                for (int i = n - 1; i >= 0; i--) kk[i] -= kk[0];
+        }
+    }
+    if (umb && !onecut && me) {
+        double *ang = malloc(sizeof *ang * (size_t)n), *dv[2], *wv[2];
+        int nd[2] = {0, 0};
+        for (int q = 0; q < 2; q++) dv[q] = malloc(sizeof *dv[q] * (size_t)n), wv[q] = malloc(sizeof *wv[q] * (size_t)n);
+        for (int i = 0; i < n; i++) {
+            umb_at(T[i].o[0] + 0.5 * S, &uy, &ux);
+            ang[i] = wrap_pi(atan2(T[i].o[1] + 0.5 * S - uy, T[i].o[2] + 0.5 * S - ux) - cut);
+            const double aa = fabs(ang[i]);
+            if (aa > M_PI / 4 && aa < 3 * M_PI / 4) { const int q = ang[i] > 0; dv[q][nd[q]] = k[i] - kb[i], wv[q][nd[q]++] = T[i].sw + 1e-3; }
+        }
+        double cs[2] = {0, 0};
+        int bad[2] = {0, 0};
+        for (int q = 0; q < 2; q++) {
+            cs[q] = round(huber_offset(dv[q], wv[q], nd[q]));
+            for (int t = 0; t < nd[q]; t++) bad[q] += fabs(dv[q][t] - cs[q]) > 0.25;
+        }
+        int nsw = 0;
+        for (int i = 0; i < n; i++)
+            if (fabs(ang[i]) < M_PI / 2) k[i] = kb[i] + cs[ang[i] > 0], nsw++;
+        printf("uw sync: two cuts: %d tiles near the cut take the half-turn solve; whole-turn shifts %+.0f / %+.0f (the turn across the cut %+.0f), "
+               "overlap tiles off by > 0.25 turn %d of %d / %d of %d\n", nsw, cs[0], cs[1], cs[1] - cs[0], bad[0], nd[0], bad[1], nd[1]);
+        free(ang), free(dv[0]), free(dv[1]), free(wv[0]), free(wv[1]);
     }
     double sc = 0, ss = 0, sw = 0;
     for (int i = 0; i < n; i++) {
