@@ -392,16 +392,58 @@ int cmd_sync(int argc, char **argv)
             const double aa = fabs(ang[i]);
             if (aa > M_PI / 4 && aa < 3 * M_PI / 4) { const int q = ang[i] > 0; dv[q][nd[q]] = k[i] - kb[i], wv[q][nd[q]++] = T[i].sw + 1e-3; }
         }
+        /* the join, per z row of tiles: the two solves' errors differ along z, so one whole-scan shift (the median over every overlap
+           tile) can land on the wrong turn for most rows (PHerc0332 whole scan: 74% of overlap tiles off, the turn across the cut 0).
+           Per row r: d_q(r) = the Huber offset of k - kb over the row's overlap tiles in quadrant q; the turn across the cut is
+           h = +-1 for the whole scan (the rows' majority); c_0(r) = round((d_0 + d_1 - h) / 2), c_1 = c_0 + h. Rows with < 4
+           overlap tiles on a side take the nearest row's c_0. */
         int bad[2] = {0, 0};
-        for (int q = 0; q < 2; q++) {
-            cs[q] = round(huber_offset(dv[q], wv[q], nd[q]));
-            for (int t = 0; t < nd[q]; t++) bad[q] += fabs(dv[q][t] - cs[q]) > 0.25;
+        int64_t *zr = malloc(sizeof *zr * (size_t)n); int nz = 0;
+        for (int i = 0; i < n; i++) {
+            int f = 0;
+            for (int t = 0; t < nz; t++) if (zr[t] == T[i].o[0]) { f = 1; break; }
+            if (!f) zr[nz++] = T[i].o[0];
         }
-        int nsw = 0;
-        for (int i = 0; i < n; i++)
-            if (fabs(ang[i]) < M_PI / 2) k[i] = kb[i] + cs[ang[i] > 0], nsw++;
-        printf("uw sync: two cuts: %d tiles near the cut take the half-turn solve; whole-turn shifts %+.0f / %+.0f (the turn across the cut %+.0f), "
-               "overlap tiles off by > 0.25 turn %d of %d / %d of %d\n", nsw, cs[0], cs[1], cs[1] - cs[0], bad[0], nd[0], bad[1], nd[1]);
+        for (int x = 1; x < nz; x++) for (int y = x; y > 0 && zr[y - 1] > zr[y]; y--) { const int64_t t = zr[y]; zr[y] = zr[y - 1]; zr[y - 1] = t; }
+        double *d0 = malloc(sizeof *d0 * (size_t)nz), *d1 = malloc(sizeof *d1 * (size_t)nz), *rb = malloc(sizeof *rb * (size_t)n), *rwt = malloc(sizeof *rwt * (size_t)n);
+        int *ok = calloc((size_t)nz, sizeof *ok), *c0 = calloc((size_t)nz, sizeof *c0), hv = 0;
+        for (int r = 0; r < nz; r++) {
+            int m[2] = {0, 0};
+            for (int q = 0; q < 2; q++) {
+                for (int i = 0; i < n; i++) {
+                    const double aa = fabs(ang[i]);
+                    if (T[i].o[0] == zr[r] && aa > M_PI / 4 && aa < 3 * M_PI / 4 && (ang[i] > 0) == q) rb[m[q]] = k[i] - kb[i], rwt[m[q]++] = T[i].sw + 1e-3;
+                }
+                (q ? d1 : d0)[r] = m[q] ? huber_offset(rb, rwt, m[q]) : 0;
+            }
+            ok[r] = m[0] >= 4 && m[1] >= 4;
+            if (ok[r]) hv += (d1[r] - d0[r] >= 0) ? 1 : -1;
+        }
+        const double h = hv >= 0 ? 1 : -1;
+        int nok = 0;
+        for (int r = 0; r < nz; r++) if (ok[r]) c0[r] = (int)round((d0[r] + d1[r] - h) / 2), nok++;
+        for (int r = 0; r < nz; r++)
+            if (!ok[r]) {
+                int best = -1;
+                for (int t = 0; t < nz; t++) if (ok[t] && (best < 0 || llabs(zr[t] - zr[r]) < llabs(zr[best] - zr[r]))) best = t;
+                c0[r] = best >= 0 ? c0[best] : (int)round(huber_offset(dv[0], wv[0], nd[0]));
+            }
+        int nsw = 0, shmin = 1 << 30, shmax = -(1 << 30);
+        for (int i = 0; i < n; i++) {
+            int r = 0;
+            while (zr[r] != T[i].o[0]) r++;
+            const double cq[2] = {c0[r], c0[r] + h};
+            const double aa = fabs(ang[i]);
+            if (aa > M_PI / 4 && aa < 3 * M_PI / 4) bad[ang[i] > 0] += fabs(k[i] - kb[i] - cq[ang[i] > 0]) > 0.25;
+            if (fabs(ang[i]) < M_PI / 2) k[i] = kb[i] + cq[ang[i] > 0], nsw++;
+            if (c0[r] < shmin) shmin = c0[r];
+            if (c0[r] > shmax) shmax = c0[r];
+        }
+        cs[0] = 0, cs[1] = h;   /* (the straddling tiles add only the difference: the turn across the cut) */
+        printf("uw sync: two cuts, joined per z row (%d rows, %d with overlap on both sides): %d tiles near the cut take the half-turn solve; "
+               "the turn across the cut %+.0f (rows' vote %+d); row shifts %+d..%+d; overlap tiles off by > 0.25 turn %d of %d / %d of %d\n",
+               nz, nok, nsw, h, hv, shmin, shmax, bad[0], nd[0], bad[1], nd[1]);
+        free(zr), free(d0), free(d1), free(rb), free(rwt), free(ok), free(c0);
         free(ang), free(dv[0]), free(dv[1]), free(wv[0]), free(wv[1]);
     }
     double sc = 0, ss = 0, sw = 0;
