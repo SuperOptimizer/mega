@@ -72,6 +72,7 @@ static uint64_t f2mix(uint64_t z) { z += 0x9e3779b97f4a7c15ull, z = (z ^ z >> 30
 static double f2u(uint64_t *r) { *r = f2mix(*r); return (double)(*r >> 11) * 0x1p-53; }
 
 /* the rows of an items2 tsv, each array opened (per caller: the workers open their own). n, or -1 */
+static void f2up_add(nt_arr *A, int m);
 static int f2rows(const char *tsv, f2row **out)
 {
     FILE *f = fopen(tsv, "r");
@@ -88,7 +89,9 @@ static int f2rows(const char *tsv, f2row **out)
         memset(r, 0, sizeof *r);
         snprintf(r->name, sizeof r->name, "%s", nm);
         r->w = *ws ? atof(ws) : 1, r->irt = !strcmp(enc, "irt");
-        r->ct = nt_arr_open(ctp), r->co = strcmp(cop, "-") ? nt_arr_open(cop) : nullptr;
+        const int up4 = !strncmp(ctp, "up4:", 4);   /* (a 9.362 um item read 4x: f2read_up) */
+        if (up4) memmove(ctp, ctp + 4, strlen(ctp + 4) + 1);
+        r->ct = nt_arr_open(ctp), r->co = strcmp(cop, "-") ? nt_arr_open(cop) : up4 ? nt_arr_open(ctp) : nullptr;
         r->tg = strcmp(tgp, "-") ? nt_arr_open(tgp) : nullptr, r->cf = strcmp(cfp, "-") ? nt_arr_open(cfp) : nullptr;
         if (*fbp && strcmp(fbp, "-")) {   /* (MEGA_FIBRE: the fibre teacher's targets, classes 1-2 of fiber_ink_4class only: docs/prize-data.md) */
             char pv[2100], ph[2100];
@@ -104,6 +107,11 @@ static int f2rows(const char *tsv, f2row **out)
         for (int i = 0; i < 6; i++)
             if (hs[i]) nt_arr_cache(hs[i], cb);
         nt_arr_shape(r->ct, r->sh);
+        if (up4) {
+            if (!strcmp(cop, "-")) strcpy(cop, ctp);   /* (the coarse input: the 9 um CT itself, read as it is) */
+            f2up_add(r->ct, 1), f2up_add(r->tg, 2), f2up_add(r->cf, 2), f2up_add(r->fv, 2), f2up_add(r->fh, 2);
+            for (int a = 0; a < 3; a++) r->sh[a] *= 4;
+        }
         if (unet2_umb()) umb_load(ctp, &r->umb);
         double wmu, wsd;
         if (wscan_on()) {   /* (mode 1, bankstat: the S1 bank's mapping, x = (u8 - mu) / sd of the source scan) */
@@ -124,12 +132,69 @@ static int f2rows(const char *tsv, f2row **out)
     *out = R;
     return n;
 }
+/* "up4:" rows (a 9.362 um item at 2.4 um, its arrays read 4x): the CT by trilinear (sample centres, (j + 0.5) / 4 - 0.5, edges
+   clamped: infer2's SR4 "-"), targets and confidences nearest; the coarse input is the 9 um CT itself */
+#define F2UPN 1024
+static nt_arr *F2UPA[F2UPN];
+static int F2UPM[F2UPN], F2UPC;
+static void f2up_add(nt_arr *A, int m) { if (A && F2UPC < F2UPN) F2UPA[F2UPC] = A, F2UPM[F2UPC++] = m; }
+static int f2up_mode(const nt_arr *A) { for (int i = 0; i < F2UPC; i++) if (F2UPA[i] == A) return F2UPM[i]; return 0; }
+static int f2read(nt_arr *A, const int64_t lo[3], const int64_t hi[3], uint8_t *out);
+static int f2read_up(nt_arr *A, int m, const int64_t lo[3], const int64_t hi[3], uint8_t *out)
+{
+    int64_t sh[3], nl[3], nh[3];
+    nt_arr_shape(A, sh);
+    for (int k = 0; k < 3; k++) {
+        nl[k] = (int64_t)floor(((double)lo[k] + 0.5) / 4 - 0.5) - 1, nh[k] = (int64_t)ceil(((double)hi[k] + 0.5) / 4 - 0.5) + 2;
+        nl[k] = nl[k] < 0 ? 0 : nl[k], nh[k] = nh[k] > sh[k] ? sh[k] : nh[k];
+        if (nh[k] <= nl[k]) return 0;
+    }
+    const int64_t nd[3] = {nh[0] - nl[0], nh[1] - nl[1], nh[2] - nl[2]}, d[3] = {hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]};
+    uint8_t *v = malloc((size_t)(nd[0] * nd[1] * nd[2]));
+    const int64_t cr[6] = {nl[0], nl[1], nl[2], nd[0], nd[1], nd[2]};
+    if (!v || nt_arr_read(A, cr, NT_D_U8, v)) return free(v), -1;
+    int64_t *i0[3], *i1[3];
+    float *wt[3];
+    for (int k = 0; k < 3; k++) {
+        i0[k] = malloc(sizeof(int64_t) * (size_t)d[k]), i1[k] = malloc(sizeof(int64_t) * (size_t)d[k]), wt[k] = malloc(sizeof(float) * (size_t)d[k]);
+        for (int64_t j = 0; j < d[k]; j++) {
+            const int64_t g = lo[k] + j;
+            double f = fmin(fmax(((double)g + 0.5) / 4 - 0.5, 0), (double)(sh[k] - 1));
+            if (m == 2) f = fmin(fmax(floor((double)g / 4), 0), (double)(sh[k] - 1));   /* (nearest: the 9 um voxel holding it) */
+            int64_t a = (int64_t)f, b = a + 1 < sh[k] ? a + 1 : a;
+            a = a < nl[k] ? nl[k] : a >= nh[k] ? nh[k] - 1 : a, b = b < nl[k] ? nl[k] : b >= nh[k] ? nh[k] - 1 : b;
+            i0[k][j] = a - nl[k], i1[k][j] = b - nl[k], wt[k][j] = m == 2 ? 0.f : (float)(f - floor(f));
+            if (g < 0 || g >= 4 * sh[k]) i0[k][j] = -1;   /* (outside the item: zeros) */
+        }
+    }
+    for (int64_t z = 0; z < d[0]; z++)
+        for (int64_t y = 0; y < d[1]; y++) {
+            uint8_t *o = out + (z * d[1] + y) * d[2];
+            if (i0[0][z] < 0 || i0[1][y] < 0) { memset(o, 0, (size_t)d[2]); continue; }
+            const uint8_t *p00 = v + (i0[0][z] * nd[1] + i0[1][y]) * nd[2], *p01 = v + (i0[0][z] * nd[1] + i1[1][y]) * nd[2],
+                          *p10 = v + (i1[0][z] * nd[1] + i0[1][y]) * nd[2], *p11 = v + (i1[0][z] * nd[1] + i1[1][y]) * nd[2];
+            const float wz = wt[0][z], wy = wt[1][y];
+            for (int64_t x = 0; x < d[2]; x++) {
+                if (i0[2][x] < 0) { o[x] = 0; continue; }
+                const int64_t a = i0[2][x], b = i1[2][x];
+                const float wx = wt[2][x];
+                const float c0 = (p00[a] * (1 - wx) + p00[b] * wx) * (1 - wy) + (p01[a] * (1 - wx) + p01[b] * wx) * wy,
+                            c1 = (p10[a] * (1 - wx) + p10[b] * wx) * (1 - wy) + (p11[a] * (1 - wx) + p11[b] * wx) * wy;
+                o[x] = (uint8_t)nearbyintf(fminf(fmaxf(c0 * (1 - wz) + c1 * wz, 0), 255));
+            }
+        }
+    for (int k = 0; k < 3; k++) free(i0[k]), free(i1[k]), free(wt[k]);
+    free(v);
+    return 0;
+}
 /* [lo, hi) of an array (zeros outside it; null: zeros) */
 static int f2read(nt_arr *A, const int64_t lo[3], const int64_t hi[3], uint8_t *out)
 {
     const int64_t d[3] = {hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]};
     memset(out, 0, (size_t)(d[0] * d[1] * d[2]));
     if (!A) return 0;
+    const int um = f2up_mode(A);
+    if (um) return f2read_up(A, um, lo, hi, out);
     int64_t sh[3], a[3], b[3];
     nt_arr_shape(A, sh);
     for (int k = 0; k < 3; k++) { a[k] = lo[k] < 0 ? 0 : lo[k], b[k] = hi[k] > sh[k] ? sh[k] : hi[k]; if (b[k] <= a[k]) return 0; }
