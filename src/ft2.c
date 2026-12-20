@@ -3,7 +3,8 @@
                 [--workers W (4)] [--seed S] [--geo G (0.5)] [--aug I,R,L,V,B (.5,.3,.3,0,.1)] [--save N (2000)]
    INIT: a `mega distill` checkpoint (d-*.nwc: its m2.* weights; the teachers' and the optimiser's are skipped) or "-" (the init).
    items2 (tsv, a header row "name ..." and '#' lines skipped): name ct coarse tg cf src w enc ("-" for none; coarse "-": the x4 box
-   mean of ct; w the row's sampling weight; enc irt | prob, prob when missing; a 9th column box z0,y0,x0,z1,y1,x1 (or "-"): crops only inside it). A crop: a row by w, a place at random (16 tries for
+   mean of ct; w the row's sampling weight; enc irt | prob, prob when missing; a 9th column box z0,y0,x0,z1,y1,x1 (or "-"): crops only inside it; a 10th, DIR (or "-"), the fibre teacher's DIR/fibre-{v,h}.zarr for
+   MEGA_FIBRE=W's fibre head, tools/fibre4c.py). A crop: a row by w, a place at random (16 tries for
    >= 30 % foreground and, irt rows, >= 10 % labelled), aug2's deform (geo_p G) sampled in the step by nwc's nt_sample3 from the source box the workers read
    (--gpu-sample 0: on the CPU by the workers), then aug2_apply in the step (intensity, RandConv, illumination, inversion, blank boxes, the 32 flips); the input normalised
    as unet2_norm (the crop's foreground z-score; since 12-18 by default the item's whole-scan papyrus statistics instead, scanstat.c, as infer2's
@@ -28,6 +29,7 @@
 typedef struct {
     char name[128];
     nt_arr *ct, *co, *tg, *cf;
+    nt_arr *fv, *fh;   /* (MEGA_FIBRE: the 10th column's DIR/fibre-v.zarr, fibre-h.zarr: tools/fibre4c.py's targets) */
     int64_t sh[3], lo[3], hi[3];   /* (crops inside [lo, hi): the 9th column's box, else the whole array) */
     double w;
     int irt;
@@ -35,7 +37,7 @@ typedef struct {
     int hasn;          /* snorm: the item's whole-scan papyrus statistics as f2norm's affine (scanstat.c; MEGA_SCANNORM=0: per crop) */
     double snorm[4];
 } f2row;
-typedef struct { uint8_t *ct, *tg, *cf, *va; double norm[4], lab; int irt; uint64_t seed; int row; aug2_geo g; int64_t d[3], off[3]; int flipped; float umb[3]; } f2crop;   /* (flipped: aug2_flip_code's flip done here, on the host) */   /* (g.on with va null: the source box [d], sampled on the GPU) */
+typedef struct { uint8_t *ct, *tg, *cf, *va, *fb; double norm[4], lab; int irt; uint64_t seed; int row; aug2_geo g; int64_t d[3], off[3]; int flipped; float umb[3]; } f2crop;   /* (flipped: aug2_flip_code's flip done here, on the host) */   /* (g.on with va null: the source box [d], sampled on the GPU) */
 static f2row *FR;
 static int NFR;
 static char FTSV[1024];
@@ -43,7 +45,15 @@ static int64_t FP = 256;
 static aug2_cfg FC;
 static double FUD = 0.2;   /* (MEGA2_UMB: the umbilicus channels' dropout, MEGA2_UMB_DROP; 0 for the --val crops) */
 static uint64_t FSEED = 1;
-static int FGPU = 1;   /* (--gpu-sample: the deform sampled in the step by nt_sample3; 0: on the CPU by the workers) */
+static int FGPU = 1;
+/* MEGA_FIBRE=W (> 0): the fibre head (ft2's own 1^3 conv on level 0's features, m2.fib.w / m2.fib.b: vertical, horizontal logits) trained
+   at weight W against the rows' fibre targets (10th column), on crops without the deform (their targets are read as the CT's, flipped
+   alike on the host) and without a transpose that moves z (code 16: it would turn vertical fibres horizontal and some horizontal ones
+   vertical; those crops have no fibre loss) */
+static double FFW;
+static int FFON = 1;
+static nt FFWT, FFB;
+static char FFMSG[64];   /* (--gpu-sample: the deform sampled in the step by nt_sample3; 0: on the CPU by the workers) */
 /* the GPU-sample path's source box, one shape for the run: FD^3 (FD = max_box P + 2, to 16), the box at off[] in it, zeros around.
    A source box of its own size each step made each step a new program (new plan, kernels, device buffers kept): 77k live device
    allocations, OOM at ~step 200 at P256, 2.3 s/step (vast 956 / 960, 12-18). off[a] puts the box at the far end of an axis where it
@@ -71,8 +81,8 @@ static int f2rows(const char *tsv, f2row **out)
     f2row *R = nullptr;
     while (fgets(line, sizeof line, f)) {
         if (line[0] == '#' || !strncmp(line, "name\t", 5) || line[0] == '\n') continue;
-        char nm[128] = "", ctp[2048] = "", cop[2048] = "", tgp[2048] = "", cfp[2048] = "", srcs[1024] = "", ws[64] = "", enc[32] = "", bx[256] = "";
-        if (sscanf(line, "%127[^\t]\t%2047[^\t]\t%2047[^\t]\t%2047[^\t]\t%2047[^\t\n]\t%1023[^\t\n]\t%63[^\t\n]\t%31[^\t\n]\t%255[^\t\n]", nm, ctp, cop, tgp, cfp, srcs, ws, enc, bx) < 5) continue;
+        char nm[128] = "", ctp[2048] = "", cop[2048] = "", tgp[2048] = "", cfp[2048] = "", srcs[1024] = "", ws[64] = "", enc[32] = "", bx[256] = "", fbp[2048] = "";
+        if (sscanf(line, "%127[^\t]\t%2047[^\t]\t%2047[^\t]\t%2047[^\t]\t%2047[^\t\n]\t%1023[^\t\n]\t%63[^\t\n]\t%31[^\t\n]\t%255[^\t\n]\t%2047[^\t\n]", nm, ctp, cop, tgp, cfp, srcs, ws, enc, bx, fbp) < 5) continue;
         R = realloc(R, sizeof *R * (size_t)(n + 1));
         f2row *r = &R[n];
         memset(r, 0, sizeof *r);
@@ -80,13 +90,18 @@ static int f2rows(const char *tsv, f2row **out)
         r->w = *ws ? atof(ws) : 1, r->irt = !strcmp(enc, "irt");
         r->ct = nt_arr_open(ctp), r->co = strcmp(cop, "-") ? nt_arr_open(cop) : nullptr;
         r->tg = strcmp(tgp, "-") ? nt_arr_open(tgp) : nullptr, r->cf = strcmp(cfp, "-") ? nt_arr_open(cfp) : nullptr;
+        if (*fbp && strcmp(fbp, "-")) {   /* (MEGA_FIBRE: the fibre teacher's targets, classes 1-2 of fiber_ink_4class only: docs/prize-data.md) */
+            char pv[2100], ph[2100];
+            snprintf(pv, sizeof pv, "%s/fibre-v.zarr", fbp), snprintf(ph, sizeof ph, "%s/fibre-h.zarr", fbp);
+            if (!(r->fv = nt_arr_open(pv)) || !(r->fh = nt_arr_open(ph))) return fprintf(stderr, "mega ft2: %s: fibre %s: %s\n", nm, fbp, nt_data_error()), fclose(f), -1;
+        }
         if (!r->ct || !r->tg || (strcmp(cop, "-") && !r->co) || (strcmp(cfp, "-") && !r->cf))
             return fprintf(stderr, "mega ft2: %s: open (a target is needed): %s\n", nm, nt_data_error()), fclose(f), -1;
         /* (no decoded-chunk cache by default: nwc's is 1 GB per handle, and every worker opens every row's arrays - the host grew
            ~170 MB a step at P256 until killed, 12-18; MEGA_FT2_CACHE_MB sets a cap per handle) */
         const int64_t cb = getenv("MEGA_FT2_CACHE_MB") ? (int64_t)atoll(getenv("MEGA_FT2_CACHE_MB")) << 20 : 0;
-        nt_arr *hs[4] = {r->ct, r->co, r->tg, r->cf};
-        for (int i = 0; i < 4; i++)
+        nt_arr *hs[6] = {r->ct, r->co, r->tg, r->cf, r->fv, r->fh};
+        for (int i = 0; i < 6; i++)
             if (hs[i]) nt_arr_cache(hs[i], cb);
         nt_arr_shape(r->ct, r->sh);
         if (unet2_umb()) umb_load(ctp, &r->umb);
@@ -148,6 +163,7 @@ static int f2make(f2row *R, int nr, double wsum, uint64_t idx, f2crop *o)
     int ri = 0;
     while (ri < nr - 1 && (pick -= R[ri].w) >= 0) ri++;
     f2row *w = &R[ri];
+    o->fb = nullptr;
     int64_t q[3] = {0, 0, 0}, phi[3];
     uint8_t *pc = malloc((size_t)n);
     uint8_t *pt = malloc((size_t)n);
@@ -226,11 +242,16 @@ static int f2make(f2row *R, int nr, double wsum, uint64_t idx, f2crop *o)
     } else {
         memcpy(o->ct, pc, (size_t)n), memset(o->va, 255, (size_t)n);
         bad = f2read(w->tg, q, phi, o->tg) || (w->cf && f2read(w->cf, q, phi, o->cf));
+        if (!bad && FFW > 0 && FFON && w->fv && !(aug2_flip_code(&FC, sd) & 16)) {
+            o->fb = malloc(2 * (size_t)n);
+            bad = !o->fb || f2read(w->fv, q, phi, o->fb) || f2read(w->fh, q, phi, o->fb + n);
+        }
     }
     aug2_geo_free(&g), free(cb), free(pc);
-    if (bad) return free(o->ct), free(o->tg), free(o->va), free(o->cf), -1;
+    if (bad) return free(o->ct), free(o->tg), free(o->va), free(o->cf), free(o->fb), o->fb = nullptr, -1;
     const unsigned fc = aug2_flip_code(&FC, sd);   /* (the flip on the host: one program, not 32) */
     aug2_flip_u8(o->ct, P, fc), aug2_flip_u8(o->tg, P, fc), aug2_flip_u8(o->va, P, fc), aug2_flip_u8(o->cf, P, fc), o->flipped = 1;
+    if (o->fb) aug2_flip_u8(o->fb, P, fc), aug2_flip_u8(o->fb + n, P, fc);
     int64_t h[256];
     aug2_hist(o->ct, n, h);
     f2norm(h, o->norm);
@@ -327,6 +348,18 @@ static nt f2loss(const aug2_cfg *c, const f2crop *k, const aug2_in *in)
         nt l = nt_muls(nt_soft_bce_dice(ink, ts, ms, 1.0, 1.0), (double)(b - a) / (double)P);
         L = L ? nt_add(L, l) : l;
     }
+    if (k->fb && FFWT) {   /* (MEGA_FIBRE: the fibre head per slab, as the ink's) */
+        nt fl = nt_add(nt_conv(o.f0, FFWT, (int[]){1, 1, 1}, (int[]){0, 0, 0}, (int[]){1, 1, 1}, 1), FFB);
+        nt tf = nt_muls(nt_cast(nt_input(NT_U8, 5, (int64_t[]){1, 2, P, P, P}, k->fb), NT_F32), 1.0 / 255);
+        for (int64_t a = 0; a < P; a += S) {
+            const int64_t b = a + S < P ? a + S : P;
+            nt ms = nt_slice(m, (int64_t[]){0, a, 0, 0}, (int64_t[]){1, b, P, P});
+            for (int64_t ch = 0; ch < 2; ch++) {
+                nt lg = nt_slice(fl, (int64_t[]){0, ch, a, 0, 0}, (int64_t[]){1, ch + 1, b, P, P}), ts = nt_slice(tf, (int64_t[]){0, ch, a, 0, 0}, (int64_t[]){1, ch + 1, b, P, P});
+                L = nt_add(L, nt_muls(nt_soft_bce_dice(lg, ts, ms, 1.0, 1.0), FFW * (double)(b - a) / (double)P));
+            }
+        }
+    }
     return L;
 }
 /* ---- held-out validation (--val TSV: items2 rows kept out of --items; never p4h or the harness band): VN fixed crops (made once,
@@ -347,11 +380,11 @@ static int f2val_make(const char *tsv, int n)
     FC = aug2_cfg_default();
     FC.geo_p = FC.int_p = FC.rc_p = FC.il_p = FC.inv_p = FC.blank_p = 0, FC.flips = 0;
     const double fud = FUD;
-    FUD = 0;
+    FUD = 0, FFON = 0;
     VC = calloc((size_t)n, sizeof *VC);
     for (uint64_t idx = 0; VN < n && idx < (uint64_t)n * 8; idx++)
         if (!f2make(R, nr, ws, 0x7a1000000ull + idx, &VC[VN])) VN++;
-    FC = keep, FUD = fud;
+    FC = keep, FUD = fud, FFON = 1;
     const int64_t P3 = FP * FP * FP;
     for (int i = 0; i < 3; i++) VX[i] = nt_host_alloc(sizeof(float) * (size_t)P3);
     printf("mega ft2: --val %s: %d rows, %d fixed crops\n", tsv, nr, VN);
@@ -487,6 +520,13 @@ int cmd_ft2(int argc, char **argv)
     snprintf(d, sizeof d, "mkdir -p '%s'", out);
     if (system(d)) return 1;
     const int64_t P = FP;
+    FFW = getenv("MEGA_FIBRE") ? atof(getenv("MEGA_FIBRE")) : 0;
+    if (FFW > 0) {
+        int nf = 0;
+        for (int i = 0; i < nr; i++) nf += R[i].fv != nullptr;
+        FFWT = unet2_param("fib.w", 5, (int64_t[]){2, unet2_cfg()->w[0], 1, 1, 1}, NT_M2_ZERO, 0), FFB = unet2_param("fib.b", 5, (int64_t[]){1, 2, 1, 1, 1}, NT_M2_ZERO, 0);
+        printf("mega ft2: fibre head (MEGA_FIBRE=%g): %d of %d rows have fibre targets; crops without the deform or a z transpose\n", FFW, nf, nr);
+    }
     {   /* the parameters (a first build on a blank crop), then INIT's weights before the optimiser's state exists. Scoring only (--steps 0):
            the build at P 64 - the parameters do not depend on P, and a P384 training step's plan (16.5 GB, w32 rms01) aborted the
            val-only run before it scored (job 1003) */
@@ -535,7 +575,7 @@ int cmd_ft2(int argc, char **argv)
     for (int i = 0; i < nw; i++) pthread_create(&th[i], nullptr, f2worker, nullptr);
     float *lv = nt_host_alloc(sizeof(float));
     double t0 = f2now(), sl = 0, tw = 0, slab = 0, lkr = 0;
-    int ns = 0, lkp = 0;
+    int ns = 0, lkp = 0, nfib = 0;
     const int lk0 = (int)opt.t;
     const int dry = getenv("MCUDA_DRY") && *getenv("MCUDA_DRY") && strcmp(getenv("MCUDA_DRY"), "0");
     for (int it = (int)opt.t; it < steps; it++) {
@@ -549,13 +589,14 @@ int cmd_ft2(int argc, char **argv)
         nt_opt_step(&opt, g);
         nt_out(L, lv);
         nt_step_end();
-        free(k.ct), free(k.tg), free(k.va), free(k.cf), aug2_geo_free(&k.g);
+        nfib += k.fb != nullptr;
+        free(k.ct), free(k.tg), free(k.va), free(k.cf), free(k.fb), aug2_geo_free(&k.g);
         if (isfinite(lv[0])) sl += lv[0], slab += k.lab, ns++;
         if ((it + 1) % 50 == 0) {
-            printf("step %d: loss %.4f lr %.3g labelled %.3f | %.0f ms/step (wait %.0f) | rss %.0f MB, %d programs\n", it + 1, sl / fmax(ns, 1), opt.lr,
-                   slab / fmax(ns, 1), (f2now() - t0) * 20, tw * 20, f2rss(), nwc_jit_get_stats().programs);
+            printf("step %d: loss %.4f lr %.3g labelled %.3f | %.0f ms/step (wait %.0f) | rss %.0f MB, %d programs%s\n", it + 1, sl / fmax(ns, 1), opt.lr,
+                   slab / fmax(ns, 1), (f2now() - t0) * 20, tw * 20, f2rss(), nwc_jit_get_stats().programs, FFW > 0 ? (snprintf(FFMSG, sizeof FFMSG, " | fibre crops %d", nfib), FFMSG) : "");
             fflush(stdout);
-            sl = slab = 0, ns = 0, tw = 0, t0 = f2now();
+            sl = slab = 0, ns = 0, nfib = 0, tw = 0, t0 = f2now();
         }
         if (leak && it + 1 == lk0 + leak) lkr = f2rss(), lkp = nwc_jit_get_stats().programs;   /* (after the warm-up steps: every graph seen) */
         if (VN && ((it + 1) % vevery == 0 || it + 1 == steps)) f2val(it + 1);
@@ -619,7 +660,7 @@ int cmd_ft2test(int argc, char **argv)
     for (uint64_t idx = 0; done < n && idx < (uint64_t)n * 20; idx++) {
         f2crop k;
         if (f2make(R, nr, ws, idx, &k)) continue;
-        if (!k.g.on) { free(k.ct), free(k.tg), free(k.va), free(k.cf); continue; }
+        if (!k.g.on) { free(k.ct), free(k.tg), free(k.va), free(k.cf), free(k.fb); continue; }
         /* (a) the box as it is, the lattice back at the box's origin */
         aug2_geo g0 = k.g;
         const int64_t nn = g0.nk[0] * g0.nk[1] * g0.nk[2];

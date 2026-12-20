@@ -14,7 +14,9 @@ const nt_mega2_cfg *unet2_cfg(void);
 void unet2_prec_defaults(void);   /* distill / ft2: q3 + fp4 store-only unless MEGA2_PREC=off (env set before nwc reads it) */
 /* x [N][1][P^3] (unet2_norm's), P a multiple of 32; o: heads [N][U2_NOUT][P^3], tok [N][T][384], f0, lv[] */
 nt unet2_forward(nt x, nt_mega2_out *o);
-int unet2_params(nt *p, const char **names);   /* the parameters made so far (null: the count) */
+int unet2_params(nt *p, const char **names);
+/* an extra m2.<name> parameter beside the net's (ft2's fibre head, MEGA_FIBRE): registered as the net's are (optimiser, checkpoints) */
+nt unet2_param(const char *name, int rank, const int64_t *sh, int init, double a);   /* the parameters made so far (null: the count) */
 int64_t unet2_count(void);                     /* their elements */
 /* u8 CT -> the net's input: z-scored by the foreground's (voxels > 0) mean and std (all voxels' if 1000 or fewer) */
 void unet2_norm(const uint8_t *u, int64_t n, float *dst);

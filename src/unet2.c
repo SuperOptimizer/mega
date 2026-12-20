@@ -92,6 +92,7 @@ const nt_mega2_cfg *unet2_cfg(void)
     return &c;
 }
 nt unet2_forward(nt x, nt_mega2_out *o) { return nt_mega2_forward(unet2_cfg(), x, o, u2par, nullptr); }
+nt unet2_param(const char *name, int rank, const int64_t *sh, int init, double a) { return u2par1(name, rank, sh, init, a); }
 int unet2_params(nt *p, const char **names)
 {
     for (int i = 0; i < NREG; i++) {
