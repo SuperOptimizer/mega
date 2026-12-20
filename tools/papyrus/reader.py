@@ -75,7 +75,7 @@ def train(A):
              for y in np.arange(19800, 30000, 700) for x in np.arange(2000, 13000, 1500)]
     nsyn = len(data) // 6
     print(f"fold {A.fold}: {len(data)} training strips, {len(nulls)} blank strips, {nsyn} speckle strips / epoch", flush=True)
-    data_text = data
+    data_text = data; train_cols = [c for c in COLS if fold_of(c, A.nfold) != A.fold]
     m = CRNN()
     if A.init: m.load_state_dict(torch.load(f"{A.init}/fold{A.fold}.pt", map_location="cpu")); print("init", A.init, flush=True)
     opt = torch.optim.AdamW(m.parameters(), 1e-3, weight_decay=1e-4); ctc = nn.CTCLoss(zero_infinity=True)
@@ -92,7 +92,9 @@ def train(A):
             xs, ys = [], []
             for i in idx[b:b + A.batch]:
                 if isinstance(data[i], str):
-                    a, txt = synth.strip(rng, H); xs.append(a); ys.append([ptext.IDX[c] for c in txt]); continue
+                    if A.glyphs and rng.random() < 0.5: a, txt = synth.strip_glyphs(rng, synth.glyph_bank(A.glyphs, train_cols), H)
+                    else: a, txt = synth.strip(rng, H)
+                    xs.append(augment(a, rng, 0.5)); ys.append([ptext.IDX[c] for c in txt]); continue
                 if data[i] is None:                                    # speckle: random sparse blobs, empty target
                     w = int(rng.integers(250, 450)); z = (rng.random((H, w)) < rng.uniform(0.002, 0.03)).astype(np.float32)
                     z = ndi.gaussian_filter(ndi.grey_dilation(z, size=(int(rng.integers(1, 4)),) * 2), rng.uniform(0.5, 1.5)); z = z / max(z.max(), 1e-6)
@@ -153,7 +155,7 @@ def read(m, strips):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("cmd"); ap.add_argument("--fold", type=int, default=0); ap.add_argument("--nfold", type=int, default=4)
     ap.add_argument("--styles", default="ds8,l1"); ap.add_argument("--epochs", type=int, default=0); ap.add_argument("--steps", type=int, default=4000); ap.add_argument("--batch", type=int, default=8)
-    ap.add_argument("--threads", type=int, default=2); ap.add_argument("--init", default=""); ap.add_argument("--aug_from", type=float, default=0.0); ap.add_argument("--synth", type=float, default=0.5); ap.add_argument("--out", default=f"{R}/models/reader-v0")
+    ap.add_argument("--threads", type=int, default=2); ap.add_argument("--init", default=""); ap.add_argument("--aug_from", type=float, default=0.0); ap.add_argument("--synth", type=float, default=0.5); ap.add_argument("--glyphs", default=""); ap.add_argument("--out", default=f"{R}/models/reader-v0")
     A = ap.parse_args()
     if A.cmd == "train": train(A)
     elif A.cmd == "pretrain": pretrain(A)

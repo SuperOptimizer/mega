@@ -46,3 +46,15 @@ Library use: `ink, valid = binarize(load(p)); lay = measure(detect(ink, valid, u
 | `reader.py pretrain` | trains the CRNN+CTC on synthetic lines only |
 | `reader.py train --fold K --init PRE` | fine-tunes on real strips plus blank and speckle null strips |
 | `degrade.py` | makes sanity arms: blur, noise, stroke dropout |
+
+## Synthetic ink and photo corpus
+- `lettermasks.py OUT.npz [SCROLL..]`: single traced letters from open-data letter-shaped ink labels of scrolls other than
+  PHerc.Paris.4 (env PAPYRUS_LABELS_ROOT = the ink-segments directory).
+- `letterclf.py train BANK.npz OUT.pt` / `apply OUT.pt LETTERS.npz OUT.npz`: letter-class guesses for traced masks.
+- `compose.py LETTERS_CLS.npz OUTDIR [--n N] [--spell]`: true-scale multi-line letter-mask blocks at 2.4 and 9.362 um for the
+  synthetic-ink painter (Paris 4 and harness items excluded).
+- `apis.py OUTDIR [--want N]`: Greek papyrus photos from the University of Michigan Library APIS collection (public domain;
+  attribute University of Michigan Library, APIS) over its IIIF API, rate-limited and resumable.
+- `photoink.py META.jsonl OUTDIR`: px/mm from the photo's mm ruler, papyrus mask and ink map (100 um/px).
+- `photolayout.py INKDIR`: layout.py statistics (line spacing, letter height, column width, ...) per photo with date and genre.
+- `reader.py train --glyphs BANK.npz`: half the synthetic lines spelled with real glyph-bank crops (training columns only).

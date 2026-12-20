@@ -51,6 +51,39 @@ def strip(rng, H=48):
     if rng.random() < 0.4:                                  # partial lines (lacunae, edges): keep a random window, label = its letters?
         pass                                                # not done: label stays exact only for whole lines
     return a, txt
+_bank = {}
+def glyph_bank(path, cols=None):
+    """the glyph bank (glyphs.py) restricted to letters from COLS (a reader fold's training columns: no held-out glyph)"""
+    key = (path, tuple(sorted(cols)) if cols else None)
+    if key not in _bank:
+        b = np.load(path); keep = np.ones(len(b["cls"]), bool) if cols is None else np.isin(b["col"], list(cols))
+        keep &= b["conf"] > 0.3
+        ink, cls = b["ink"][keep].astype(np.float32) / 255, b["cls"][keep]
+        _bank[key] = (ink, {c: np.where(cls == c)[0] for c in range(24)})
+    return _bank[key]
+
+def strip_glyphs(rng, bank, H=48):
+    """a line of real Paris 4 ink-map glyphs spelling a DCLP line: glyph crops (1.2 spacings tall, 0.6 wide) resized to H,
+    flat-topped window across each letter, max-composited at Paris 4 letter advances (median 0.55 spacing)"""
+    ink, by = bank; L = corpus()
+    for _ in range(20):
+        txt = L[rng.integers(len(L))]
+        if all(len(by[ALPHA_IDX[c]]) for c in txt): break
+    else: return strip(rng, H)
+    gw = H // 2; adv = H / 1.2; xs = []; x = gw / 2
+    for c in txt: xs.append(x); x += float(np.clip(rng.normal(0.55, 0.1), 0.35, 0.85)) * adv
+    W = int(x + gw); can = np.zeros((H, W), np.float32)
+    u = np.abs(np.arange(gw) - gw / 2 + 0.5) / adv; win = np.where(u < 0.2, 1.0, np.exp(-((u - 0.2) / 0.06) ** 2)).astype(np.float32)
+    for c, xc in zip(txt, xs):
+        g = ink[by[ALPHA_IDX[c]][rng.integers(len(by[ALPHA_IDX[c]]))]]; m = np.median(g); g = np.clip((g - m) / max(1 - m, 1e-3), 0, 1)
+        g = ndi.zoom(g, (H / g.shape[0], gw / g.shape[1]), order=1)[:H, :gw] * win[None, :]
+        x0 = int(xc - gw / 2); can[:, x0:x0 + gw] = np.maximum(can[:, x0:x0 + gw], g[:, :can[:, x0:x0 + gw].shape[1]])
+    bg = ndi.gaussian_filter(rng.random((H, W)) < 0.01, 0.8) * rng.uniform(0.2, 0.8)       # fill the windows' gaps with speckle
+    base = rng.uniform(0.05, 0.25)
+    return np.clip(base + (1 - base) * np.maximum(can, bg.astype(np.float32)) + rng.normal(0, 0.03, can.shape), 0, 1).astype(np.float32), txt
+
+ALPHA_IDX = {c: i for i, c in enumerate("ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ")}
+
 if __name__ == "__main__":
     rng = np.random.default_rng(0); n = int(sys.argv[1]); S = [strip(rng) for _ in range(n)]
     W = max(s.shape[1] for s, _ in S); can = np.zeros((52 * n, W), np.float32)
