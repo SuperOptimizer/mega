@@ -24,7 +24,7 @@ for m in sorted(f[:-len("-prob.zarr")] for f in os.listdir(stage) if f.endswith(
     P = zarr.open(f"{stage}/{m}-prob.zarr", mode="r"); W = zarr.open(f"{stage}/{m}-weight.zarr", mode="r")
     put(m, V(lambda z0, P=P, W=W: np.where(np.asarray(W[z0:z0 + 128]) > 0, np.asarray(P[z0:z0 + 128]), 0).astype(np.uint8), P.shape))
 T = zarr.open(f"{teach}/teacher-prob.zarr", mode="r")
-put("teacher", V(lambda z0: np.asarray(T[z0:z0 + 128]), T.shape))
+put(os.environ.get("TNAME", "teacher"), V(lambda z0: np.asarray(T[z0:z0 + 128]), T.shape))
 links = {n: f"{out}/{n}" for n in names}
 for e in extra: k, v = e.split("=", 1); links[k] = v; names.append(k)
 for it in os.listdir(items):
