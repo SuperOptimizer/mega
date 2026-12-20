@@ -821,6 +821,35 @@ static nt dnorm_in(const uint8_t *u, int64_t S, int ref, int viewc)
     nt x = ref ? nt_input_ref(NT_U8, 5, sh, u) : nt_input(NT_U8, 5, sh, u);
     return nt_mul(nt_sub(x, nt_input(NT_F32, 0, nullptr, &mu)), nt_input(NT_F32, 0, nullptr, &is));
 }
+/* MEGA_GNORM=N: every N steps (and the first), the gradient and weight L2 norms per level of the student (parameters named
+   m2.enc.L.* / m2.dec.L.*; the rest "other") and their ratio |g| / |w|: whether a level is learning (12-19: levels 0-1's 3^3
+   weight gradients were corrupt at P >= 512 before nwc d727ed4) */
+static int GNN, LRR;
+static float *GNV;
+static const char **GNM;
+static void dgnorm_print(int step, int n)
+{
+    char key[64][16];
+    double gs[64] = {0}, ws[64] = {0};
+    int nk = 0;
+    for (int i = 0; i < n; i++) {
+        const char *nm = GNM[i], *q = !strncmp(nm, "m2.", 3) ? nm + 3 : nm;
+        char k[16] = "other";
+        if ((!strncmp(q, "enc.", 4) || !strncmp(q, "dec.", 4)) && q[4] >= '0' && q[4] <= '9') {
+            int j = 0;
+            while (j < 15 && q[j] && (j < 4 || q[j] != '.')) k[j] = q[j], j++;
+            k[j] = 0;
+        }
+        int t = 0;
+        while (t < nk && strcmp(key[t], k)) t++;
+        if (t == nk && nk < 64) memcpy(key[nk++], k, sizeof k);
+        if (t < 64) gs[t] += GNV[2 * i], ws[t] += GNV[2 * i + 1];
+    }
+    printf("gnorm step %d:", step);
+    for (int t = 0; t < nk; t++) printf(" %s |g| %.3g |w| %.3g r %.2e;", key[t], sqrt(gs[t]), sqrt(ws[t]), sqrt(gs[t]) / fmax(sqrt(ws[t]), 1e-30));
+    printf("\n");
+    fflush(stdout);
+}
 static int DINREF;   /* (dgraph's u8 views by reference: the held evaluation's synchronous steps) */
 /* 1 - the mean cosine of the student's tokens (o.tok [1][G^3][384] x proj -> 480) to a teacher's [1][480][G][G][G] */
 static nt dtokloss(nt stok, nt proj, nt ttok, int64_t G3)
@@ -1123,7 +1152,15 @@ int cmd_distill(int argc, char **argv)
     int nsw = 0;   /* (steps in the window: 50, or fewer at the run's last step - a short timing run reports its step too) */
     int ns = 0, dnf = 0;   /* (dnf: non-finite steps so far) */
     const int dry = getenv("MCUDA_DRY") && *getenv("MCUDA_DRY") && strcmp(getenv("MCUDA_DRY"), "0");
-    for (int it = (int)opt.t; it < steps; it++) {
+    const int it0 = (int)opt.t;
+    {
+        const char *e = getenv("MEGA_GNORM");
+        GNN = e ? atoi(e) : 0;
+        LRR = getenv("MEGA_LR_RESTART") && strcmp(getenv("MEGA_LR_RESTART"), "0");
+        if (LRR && it0 > 0) printf("mega distill: MEGA_LR_RESTART: cosine from lr %.3g over steps %d..%d (no warmup)\n", lr, it0, steps), fflush(stdout);
+        if (GNN > 0) GNV = calloc(2 * (size_t)np0, sizeof *GNV), GNM = calloc((size_t)np0, sizeof *GNM), unet2_params(nullptr, GNM);
+    }
+    for (int it = it0; it < steps; it++) {
         if (evonly) goto held;
         const double tq = now();
         xa = xs[it & 1][0], xb = xs[it & 1][1], xt = xs[it & 1][2], fg = xs[it & 1][3], xd = xs[it & 1][4];
@@ -1134,7 +1171,11 @@ int cmd_distill(int argc, char **argv)
         wsm_norm(s.b, T3, xt);
         if (DDV) mad_norm(s.b, T3, xd);
         for (int64_t i = 0; i < T3; i++) fg[i] = s.b[i] != 0;
-        const double w = it < 1000 ? (it + 1) / 1000.0 : 1, f = (double)(it > 1000 ? it - 1000 : 0) / fmax(steps - 1000, 1);
+        /* (MEGA_LR_RESTART=1: a resumed run's own cosine from --lr over its steps, no warmup - a repair / continuation of trained
+           weights; else the schedule of the whole run: 1000 warmup steps, cosine to 2% at --steps) */
+        const int lrr = LRR && it0 > 0;
+        const double w = lrr ? 1 : it < 1000 ? (it + 1) / 1000.0 : 1,
+                     f = lrr ? (double)(it - it0) / fmax(steps - it0 - 1, 1) : (double)(it > 1000 ? it - 1000 : 0) / fmax(steps - 1000, 1);
         opt.lr = lr * w * (0.02 + 0.98 * 0.5 * (1 + cos(M_PI * f)));
         const uint64_t aseed = seed * 0x9e3779b97f4a7c15ull + (uint64_t)it;
         const double tp1 = now();
@@ -1151,6 +1192,9 @@ int cmd_distill(int argc, char **argv)
         nt_grad(L, np, p, g);
         const double q6 = now();
         nt_opt_step(&opt, g);
+        const int gq = GNN > 0 && ((it + 1) % GNN == 0 || it == it0);   /* (MEGA_GNORM=N: per-level gradient and weight norms every N steps) */
+        if (gq)
+            for (int i = 0; i < np0; i++) nt_out(nt_sum_all(nt_square(g[i])), &GNV[2 * i]), nt_out(nt_sum_all(nt_square(p[i])), &GNV[2 * i + 1]);
         const double q7 = now();
         nt_out(lt, lv), nt_out(lh, lv + 1);
         if (DDV) nt_out(ld, lv + 2);
@@ -1159,6 +1203,7 @@ int cmd_distill(int argc, char **argv)
         if (dasync) nt_step_end_async();
         else nt_step_end();
         tst += tp3 - tp2, tse += now() - tp3;
+        if (gq) nt_sync(), dgnorm_print(it + 1, np0);
         free(s.a), free(s.b);
         if (isfinite(lv[0]) && isfinite(lv[1]) && (!DDV || isfinite(lv[2]))) sl[0] += lv[0], sl[1] += lv[1], sl[2] += DDV ? lv[2] : 0, ns++;
         else if (!dnf++) {   /* (the window means skip non-finite steps: the first one is said when it happens, the window line counts them) */
