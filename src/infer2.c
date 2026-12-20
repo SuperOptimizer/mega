@@ -748,6 +748,11 @@ int cmd_infer2(int argc, char **argv)
                             nt h = unet2_forward(i2x(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, P, P, P}, xw), P, uv), &mo);
                             nt_out(nt_sigmoid(nt_slice(h, (int64_t[]){0, U2_INK, 0, 0, 0}, (int64_t[]){1, U2_INK + 1, P, P, P})), yw);
                             nt_step_end();
+                            if (!nwin && getenv("MEGA_I2_WDUMP")) {   /* (the first window's input and ink: ft2's MEGA_FT2_VDUMP check) */
+                                wfile(getenv("MEGA_I2_WDUMP"), "x.f32", xw, sizeof(float) * (size_t)P3), wfile(getenv("MEGA_I2_WDUMP"), "y.f32", yw, sizeof(float) * (size_t)P3);
+                                printf("mega infer2: window 0 dumped: cube origin %lld %lld %lld (9 um), window %lld %lld %lld (2.4 um, in the cube), mu %g sd %g\n",
+                                       (long long)c0[0], (long long)c0[1], (long long)c0[2], (long long)o[0], (long long)o[1], (long long)o[2], MU2, SD2);
+                            }
                             tw += now() - ts, nwin++;
                             par_for_z(cn[0], wacc_range, &(wacc_j){num, den, yw, gw, P, {os[0], os[1], os[2]}, {cn[0], cn[1], cn[2]}, {o[0], o[1], o[2]}});
                             if (FINE) par_for_z(fk[0], facc_range, &(facc_j){fnum, fden, yw, gw, P, {fk[0], fk[1], fk[2]}, {foff[0], foff[1], foff[2]}, {o[0], o[1], o[2]}});

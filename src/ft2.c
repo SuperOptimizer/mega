@@ -36,8 +36,9 @@ typedef struct {
     umb_line umb;      /* MEGA2_UMB: the item's umbilicus (ZARR.umb.txt; none: zeros) */
     int hasn;          /* snorm: the item's whole-scan papyrus statistics as f2norm's affine (scanstat.c; MEGA_SCANNORM=0: per crop) */
     double snorm[4];
+    int pth;           /* (the scan's papyrus threshold, u8: scanstat's t; 0 unknown - the papyrus-only val AUC and MEGA_FT2_NEGPAP) */
 } f2row;
-typedef struct { uint8_t *ct, *tg, *cf, *va, *fb; double norm[4], lab; int irt; uint64_t seed; int row; aug2_geo g; int64_t d[3], off[3]; int flipped; float umb[3]; } f2crop;   /* (flipped: aug2_flip_code's flip done here, on the host) */   /* (g.on with va null: the source box [d], sampled on the GPU) */
+typedef struct { uint8_t *ct, *tg, *cf, *va, *fb; double norm[4], lab; int irt; uint64_t seed; int row; aug2_geo g; int64_t d[3], off[3]; int flipped; float umb[3]; int pth; } f2crop;   /* (flipped: aug2_flip_code's flip done here, on the host) */   /* (g.on with va null: the source box [d], sampled on the GPU) */
 static f2row *FR;
 static int NFR;
 static char FTSV[1024];
@@ -120,7 +121,7 @@ static int f2rows(const char *tsv, f2row **out)
         } else if (scanstat_on()) {   /* (inference normalises by the scan's statistics: the crops alike) */
             scanstat ss;
             if (scanstat_get(r->ct, ctp, &ss)) return fprintf(stderr, "mega ft2: %s: scan statistics failed\n", nm), fclose(f), -1;
-            r->hasn = 1, r->snorm[0] = 0, r->snorm[1] = 255, r->snorm[2] = ss.mu, r->snorm[3] = 1 / ss.sd;
+            r->hasn = 1, r->snorm[0] = 0, r->snorm[1] = 255, r->snorm[2] = ss.mu, r->snorm[3] = 1 / ss.sd, r->pth = ss.t;
         }
         long long b[6];
         const int hb = *bx && strcmp(bx, "-") && sscanf(bx, "%lld,%lld,%lld,%lld,%lld,%lld", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6;
@@ -232,6 +233,13 @@ static int f2make(f2row *R, int nr, double wsum, uint64_t idx, f2crop *o)
     int64_t q[3] = {0, 0, 0}, phi[3];
     uint8_t *pc = malloc((size_t)n);
     uint8_t *pt = malloc((size_t)n);
+    const char *vq = getenv("MEGA_FT2_VQ");   /* (MEGA_FT2_VQ=z,y,x: every crop at that origin - the infer2 tensor check; MEGA_FT2_VDUMP) */
+    long long vqz, vqy, vqx;
+    if (vq && sscanf(vq, "%lld,%lld,%lld", &vqz, &vqy, &vqx) == 3) {
+        q[0] = vqz, q[1] = vqy, q[2] = vqx;
+        for (int a = 0; a < 3; a++) phi[a] = q[a] + P;
+        if (f2read(w->ct, q, phi, pc)) return free(pc), free(pt), -1;
+    } else
     for (int t = 0; t < 16; t++) {   /* (a place with >= 30 % foreground and, irt rows, >= 10 % labelled: irt 0 is no label) */
         for (int a = 0; a < 3; a++) q[a] = w->lo[a] + (int64_t)(f2mix(r += 0x9e37) % (uint64_t)(w->hi[a] - w->lo[a] - P + 1)), phi[a] = q[a] + P;
         if (f2read(w->ct, q, phi, pc) || (w->irt && f2read(w->tg, q, phi, pt))) return free(pc), free(pt), -1;
@@ -292,7 +300,7 @@ static int f2make(f2row *R, int nr, double wsum, uint64_t idx, f2crop *o)
             for (int64_t i = 0; i < nn; i++) g.lat[a * nn + i] += (float)o->off[a];
         }
         for (size_t i = 0; i < nb; i += 8) nl += (w->irt ? o->tg[i] != 0 : 1) && (!o->cf || o->cf[i]);
-        o->lab = (double)nl * 8 / (double)nb, o->irt = w->irt, o->seed = sd, o->row = ri, o->g = g;
+        o->lab = (double)nl * 8 / (double)nb, o->irt = w->irt, o->seed = sd, o->row = ri, o->g = g, o->pth = w->pth;
         o->flipped = !aug2_flip_geo(&o->g, aug2_flip_code(&FC, sd));   /* (the output's flip as the lattice's: one program, not 32) */
         return 0;
     }
@@ -321,7 +329,7 @@ static int f2make(f2row *R, int nr, double wsum, uint64_t idx, f2crop *o)
     aug2_hist(o->ct, n, h);
     f2norm(h, o->norm);
     if (w->hasn) memcpy(o->norm, w->snorm, sizeof o->norm);
-    o->irt = w->irt, o->seed = sd, o->row = ri;
+    o->irt = w->irt, o->seed = sd, o->row = ri, o->pth = w->pth;
     int64_t nl = 0;
     for (int64_t i = 0; i < n; i += 8) nl += (w->irt ? o->tg[i] != 0 : 1) && o->va[i] && (!o->cf || o->cf[i]);
     o->lab = (double)nl * 8 / (double)n;
@@ -400,6 +408,16 @@ static nt f2loss(const aug2_cfg *c, const f2crop *k, const aug2_in *in)
     nt x, t, m;
     aug2_apply(c, k->seed, k->g.on ? &k->g : nullptr, P, in, &x, &t, &m);
     if (unet2_umb()) x = umb_input(k->umb, P, x);
+    if (k->pth > 0 && getenv("MEGA_FT2_NEGPAP") && atoi(getenv("MEGA_FT2_NEGPAP"))) {
+        /* (MEGA_FT2_NEGPAP=1, 12-20: a negative label counts only on papyrus - CT at or above the scan's papyrus threshold, on the
+           normalised input x = (u8 - mu) / sd before the net; positives always. The p4n shells' negatives were 41 % air, and the
+           ink head learnt brightness: val .65 = raw CT's .647, papyrus-only .53) */
+        const double xt = ((double)k->pth - k->norm[2]) * k->norm[3];
+        nt xs = nt_reshape(nt_slice(x, (int64_t[]){0, 0, 0, 0, 0}, (int64_t[]){1, 1, P, P, P}), 4, (int64_t[]){1, P, P, P});
+        nt tp = nt_reshape(t, 4, (int64_t[]){1, P, P, P});
+        nt keep = nt_max(nt_cast(nt_ge(xs, nt_const(xt)), NT_F32), nt_cast(nt_gt(tp, nt_const(0.5)), NT_F32));
+        m = nt_mul(m, keep);
+    }
     nt_mega2_out o;
     nt h = unet2_forward(x, &o);
     /* MEGA2_SLAB=S: the loss per z-slab of S planes, each slab's mean weighted by its share (nwc's slice fold makes a slice of h
@@ -481,6 +499,7 @@ static void f2val(int step)
     enum { NB = 4096 };
     const int64_t P = FP, P3 = P * P * P;
     int64_t *h = calloc(4 * NB, sizeof *h);   /* (k 0 ink, k 0 not, k 2 ink, k 2 not) */
+    int64_t *hp = calloc(4 * NB, sizeof *hp);   /* (the same over papyrus voxels only: CT >= the scan's threshold) */
     int64_t *hf = calloc(4 * NB, sizeof *hf);   /* (MEGA_FIBRE: v fibre, v not, h fibre, h not - against the teacher's p > 0.5, papyrus voxels) */
     float *fv = FFWT ? malloc(sizeof(float) * 2 * (size_t)P3) : nullptr;
     int nfv = 0;
@@ -497,9 +516,16 @@ static void f2val(int step)
         if (unet2_umb()) x = umb_input(k->umb, P, x);
         nt_mega2_out o;
         nt hh = unet2_forward(x, &o);
+        const char *vdd = v == 0 ? getenv("MEGA_FT2_VDUMP") : nullptr;
+        float *vxx = vdd ? malloc(sizeof(float) * (size_t)P3) : nullptr;
+        if (vxx) nt_out(x, vxx);
         nt_out(nt_sigmoid(nt_slice(hh, (int64_t[]){0, U2_INK, 0, 0, 0}, (int64_t[]){1, U2_INK + 1, P, P, P})), VX[0]), nt_out(t, VX[1]), nt_out(m, VX[2]);
         if (fv && k->fb) nt_out(nt_sigmoid(nt_add(nt_conv(o.f0, FFWT, (int[]){1, 1, 1}, (int[]){0, 0, 0}, (int[]){1, 1, 1}, 1), FFB)), fv);
         nt_step_end();
+        if (vxx) {
+            wfile(vdd, "x.f32", vxx, sizeof(float) * (size_t)P3), wfile(vdd, "y.f32", VX[0], sizeof(float) * (size_t)P3), free(vxx);
+            printf("mega ft2: val crop 0 dumped to %s (row %d, norm %g %g %g %g, P %lld)\n", vdd, k->row, k->norm[0], k->norm[1], k->norm[2], k->norm[3], (long long)P);
+        }
         if (fv && k->fb) {
             nfv++;
             for (int ch = 0; ch < 2; ch++)
@@ -518,6 +544,7 @@ static void f2val(int step)
                 int b = (int)(VX[0][i] * NB);
                 b = b < 0 ? 0 : b >= NB ? NB - 1 : b;
                 h[(2 * pass + (VX[1][i] > 0.5f ? 0 : 1)) * NB + b]++;
+                if (k->pth > 0 && !k->g.on && k->ct[i] >= k->pth) hp[(2 * pass + (VX[1][i] > 0.5f ? 0 : 1)) * NB + b]++;
             }
         }
     }
@@ -540,6 +567,11 @@ static void f2val(int step)
             }
         free(p), free(nm);
     }
+    int64_t ppos = 0, pall = 0;
+    for (int i = 0; i < NB; i++) ppos += hp[i], pall += hp[i] + hp[NB + i];
+    if (pall) printf("val papyrus at step %d (%lld labelled papyrus voxels, ink %.3f): AUC k 0 %.4f k 2 %.4f\n", step, (long long)pall, (double)ppos / (double)pall,
+                     f2auc(hp, hp + NB, NB), f2auc(hp + 2 * NB, hp + 3 * NB, NB));
+    free(hp);
     printf("val at step %d (%d crops, %lld labelled voxels, ink %.3f): AUC k 0 %.4f k 2 %.4f\n", step, VN, (long long)nall, nall ? (double)npos / (double)nall : 0.0,
            f2auc(h, h + NB, NB), f2auc(h + 2 * NB, h + 3 * NB, NB));
     if (nfv) printf("fibre val at step %d (%d crops; vs the teacher's p > 0.5 on papyrus): AUC vertical %.4f horizontal %.4f\n", step, nfv,
