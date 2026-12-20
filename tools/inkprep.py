@@ -69,8 +69,8 @@ if NINE:
 
 
 def rs9(v):   # a B2^3 2.4 um plane (flat) -> side^3 at 9.362 um on the window's grid (float)
-    f = uniform_filter(v.reshape(B2, B2, B2).astype(np.float32), size=int(round(SF)), mode="nearest")
-    g = np.arange(A.side) * SF + (O9 * SF + (SF - 1) / 2 - B0)
+    w = int(round(SF)); f = uniform_filter(v.reshape(B2, B2, B2).astype(np.float32), size=w, mode="nearest")
+    g = np.arange(A.side) * SF + (O9 * SF + (SF - 1) / 2 - B0) + (0.5 if w % 2 == 0 else 0.0)   # (even width: see degrade.plain)
     zz, yy, xx = np.meshgrid(g, g, g, indexing="ij")
     return map_coordinates(f, [zz, yy, xx], order=1, mode="nearest").reshape(-1)
 

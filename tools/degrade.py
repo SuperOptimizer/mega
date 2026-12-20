@@ -13,9 +13,11 @@ VS = 9.362
 
 def plain(v, src_um):
     s = VS / src_um
-    f = uniform_filter(v.astype(np.float32), size=max(int(round(s)), 1), mode="nearest")
+    w = max(int(round(s)), 1); f = uniform_filter(v.astype(np.float32), size=w, mode="nearest")
     n = np.floor((np.array(v.shape) - 1) / s).astype(int) + 1
-    g = [np.arange(k) * s + (s - 1) / 2 for k in n]
+    # (an even-width uniform_filter's output i is the mean over [i - w/2, i + w/2 - 1], centred at i - 0.5: sample it half a voxel on, so
+    #  voxel k is the box around its own centre k*s + (s-1)/2; before 12-20 every plain() volume sat half a source voxel low on each axis)
+    g = [np.arange(k) * s + (s - 1) / 2 + (0.5 if w % 2 == 0 else 0.0) for k in n]
     zz, yy, xx = np.meshgrid(*g, indexing="ij")
     return map_coordinates(f, [zz, yy, xx], order=1, mode="nearest")
 
