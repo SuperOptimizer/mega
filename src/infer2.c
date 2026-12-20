@@ -344,7 +344,8 @@ int cmd_infer2(int argc, char **argv)
         return fprintf(stderr, "usage: mega infer2 CKPT SR4.nwc ZARR OUTDIR [--box Z Y X DZ DY DX] [--cube 256] [--margin 16] [--p 256] [--step 0.75] "
                                "[--sr-tile 64] [--sr-ov 16] [--cubes FILE] [--um 9.362]\n"), 2;
     const char *ck = argv[2], *srck = argv[3], *zp = argv[4], *od = argv[5], *cf = nullptr;
-    const int TRI = !strcmp(srck, "-");   /* (SR4 "-": trilinear 4x instead of sr4) */
+    const int TRI = !strcmp(srck, "-");
+    const int IDENT = getenv("MEGA_I2_IDENT") && atoi(getenv("MEGA_I2_IDENT"));   /* (SR4 "-": trilinear 4x instead of sr4) */
     int64_t box[6] = {0}, C = 256, M = 16, P = 256, T = 64, OV = 16;
     int hasbox = 0;
     double step = 0.75, um = 9.362;
@@ -722,6 +723,12 @@ int cmd_infer2(int argc, char **argv)
                                 else unet2_norm(uw, P3, xw);
                             } else if (!wnorm(uw, P, xw, SCN, MU2, SD2)) continue;
                             const double ts = now();
+                            if (IDENT) {   /* (MEGA_I2_IDENT=1: no net, the window's u8 / 255 as its ink: the resample and accumulate paths' check) */
+                                for (int64_t i = 0; i < P3; i++) yw[i] = (float)uw[i] / 255.f;
+                                nwin++;
+                                par_for_z(cn[0], wacc_range, &(wacc_j){num, den, yw, gw, P, {os[0], os[1], os[2]}, {cn[0], cn[1], cn[2]}, {o[0], o[1], o[2]}});
+                                continue;
+                            }
                             nt_step_begin();
                             nt_mega2_out mo;
                             float uv[3] = {0, 0, 0};   /* (MEGA2_UMB: the umbilicus at the window's centre, in the array's 9 um voxels) */
