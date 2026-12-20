@@ -380,11 +380,11 @@ static int f2val_make(const char *tsv, int n)
     FC = aug2_cfg_default();
     FC.geo_p = FC.int_p = FC.rc_p = FC.il_p = FC.inv_p = FC.blank_p = 0, FC.flips = 0;
     const double fud = FUD;
-    FUD = 0, FFON = 0;
+    FUD = 0;
     VC = calloc((size_t)n, sizeof *VC);
     for (uint64_t idx = 0; VN < n && idx < (uint64_t)n * 8; idx++)
         if (!f2make(R, nr, ws, 0x7a1000000ull + idx, &VC[VN])) VN++;
-    FC = keep, FUD = fud, FFON = 1;
+    FC = keep, FUD = fud;
     const int64_t P3 = FP * FP * FP;
     for (int i = 0; i < 3; i++) VX[i] = nt_host_alloc(sizeof(float) * (size_t)P3);
     printf("mega ft2: --val %s: %d rows, %d fixed crops\n", tsv, nr, VN);
@@ -416,6 +416,9 @@ static void f2val(int step)
     enum { NB = 4096 };
     const int64_t P = FP, P3 = P * P * P;
     int64_t *h = calloc(4 * NB, sizeof *h);   /* (k 0 ink, k 0 not, k 2 ink, k 2 not) */
+    int64_t *hf = calloc(4 * NB, sizeof *hf);   /* (MEGA_FIBRE: v fibre, v not, h fibre, h not - against the teacher's p > 0.5, papyrus voxels) */
+    float *fv = FFWT ? malloc(sizeof(float) * 2 * (size_t)P3) : nullptr;
+    int nfv = 0;
     float *tmp = malloc(sizeof(float) * (size_t)P);
     aug2_cfg c = aug2_cfg_default();
     c.geo_p = c.int_p = c.rc_p = c.il_p = c.inv_p = c.blank_p = 0, c.flips = 0;
@@ -430,7 +433,18 @@ static void f2val(int step)
         nt_mega2_out o;
         nt hh = unet2_forward(x, &o);
         nt_out(nt_sigmoid(nt_slice(hh, (int64_t[]){0, U2_INK, 0, 0, 0}, (int64_t[]){1, U2_INK + 1, P, P, P})), VX[0]), nt_out(t, VX[1]), nt_out(m, VX[2]);
+        if (fv && k->fb) nt_out(nt_sigmoid(nt_add(nt_conv(o.f0, FFWT, (int[]){1, 1, 1}, (int[]){0, 0, 0}, (int[]){1, 1, 1}, 1), FFB)), fv);
         nt_step_end();
+        if (fv && k->fb) {
+            nfv++;
+            for (int ch = 0; ch < 2; ch++)
+                for (int64_t i = 0; i < P3; i++) {
+                    if (!k->ct[i]) continue;
+                    int b = (int)(fv[ch * P3 + i] * NB);
+                    b = b < 0 ? 0 : b >= NB ? NB - 1 : b;
+                    hf[(2 * ch + (k->fb[ch * P3 + i] > 127 ? 0 : 1)) * NB + b]++;
+                }
+        }
         for (int pass = 0; pass < 2; pass++) {
             if (pass)
                 for (int ax = 0; ax < 3; ax++) f2max1(VX[0], P, ax, 8, tmp);
@@ -463,8 +477,10 @@ static void f2val(int step)
     }
     printf("val at step %d (%d crops, %lld labelled voxels, ink %.3f): AUC k 0 %.4f k 2 %.4f\n", step, VN, (long long)nall, nall ? (double)npos / (double)nall : 0.0,
            f2auc(h, h + NB, NB), f2auc(h + 2 * NB, h + 3 * NB, NB));
+    if (nfv) printf("fibre val at step %d (%d crops; vs the teacher's p > 0.5 on papyrus): AUC vertical %.4f horizontal %.4f\n", step, nfv,
+                    f2auc(hf, hf + NB, NB), f2auc(hf + 2 * NB, hf + 3 * NB, NB));
     fflush(stdout);
-    free(h), free(tmp);
+    free(h), free(hf), free(fv), free(tmp);
 }
 int cmd_ft2(int argc, char **argv)
 {
