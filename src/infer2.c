@@ -241,6 +241,34 @@ static void sru8_range(int64_t lo, int64_t hi, void *p)
         j->U[i] = (uint8_t)nearbyintf(fminf(fmaxf(v, 0), 255));
     }
 }
+/* SR4 "-": the 9 um cube to 4x by trilinear (sample centres, (j + 0.5) / 4 - 0.5, edge-clamped), rounded to u8 */
+typedef struct { const float *r; uint8_t *U; int64_t c[3]; } tri_j;
+static void tri_range(int64_t lo, int64_t hi, void *p)
+{
+    const tri_j *j = p;
+    const int64_t o1 = 4 * j->c[1], o2 = 4 * j->c[2];
+    for (int64_t z = lo; z < hi; z++) {
+        double fz = fmin(fmax((z + 0.5) / 4 - 0.5, 0), (double)(j->c[0] - 1));
+        int64_t z0 = (int64_t)fz, z1 = z0 + 1 < j->c[0] ? z0 + 1 : z0;
+        const double wz = fz - (double)z0;
+        for (int64_t y = 0; y < o1; y++) {
+            double fy = fmin(fmax((y + 0.5) / 4 - 0.5, 0), (double)(j->c[1] - 1));
+            int64_t y0 = (int64_t)fy, y1 = y0 + 1 < j->c[1] ? y0 + 1 : y0;
+            const double wy = fy - (double)y0;
+            const float *a = j->r + (z0 * j->c[1] + y0) * j->c[2], *b = j->r + (z0 * j->c[1] + y1) * j->c[2],
+                        *c = j->r + (z1 * j->c[1] + y0) * j->c[2], *d = j->r + (z1 * j->c[1] + y1) * j->c[2];
+            uint8_t *u = j->U + (z * o1 + y) * o2;
+            for (int64_t x = 0; x < o2; x++) {
+                double fx = fmin(fmax((x + 0.5) / 4 - 0.5, 0), (double)(j->c[2] - 1));
+                int64_t x0 = (int64_t)fx, x1 = x0 + 1 < j->c[2] ? x0 + 1 : x0;
+                const double wx = fx - (double)x0;
+                const double v0 = (a[x0] * (1 - wx) + a[x1] * wx) * (1 - wy) + (b[x0] * (1 - wx) + b[x1] * wx) * wy,
+                             v1 = (c[x0] * (1 - wx) + c[x1] * wx) * (1 - wy) + (d[x0] * (1 - wx) + d[x1] * wx) * wy;
+                u[x] = (uint8_t)nearbyint(fmin(fmax(v0 * (1 - wz) + v1 * wz, 0), 255));
+            }
+        }
+    }
+}
 /* the 4x cube's blend: one tile's output added with its Hann weights (by z planes, on the cores) */
 typedef struct { float *F; const float *t, *hn; int64_t S2, s[3], o[3]; } tadd_j;
 static void tadd_range(int64_t lo, int64_t hi, void *p)
@@ -316,6 +344,7 @@ int cmd_infer2(int argc, char **argv)
         return fprintf(stderr, "usage: mega infer2 CKPT SR4.nwc ZARR OUTDIR [--box Z Y X DZ DY DX] [--cube 256] [--margin 16] [--p 256] [--step 0.75] "
                                "[--sr-tile 64] [--sr-ov 16] [--cubes FILE] [--um 9.362]\n"), 2;
     const char *ck = argv[2], *srck = argv[3], *zp = argv[4], *od = argv[5], *cf = nullptr;
+    const int TRI = !strcmp(srck, "-");   /* (SR4 "-": trilinear 4x instead of sr4) */
     int64_t box[6] = {0}, C = 256, M = 16, P = 256, T = 64, OV = 16;
     int hasbox = 0;
     double step = 0.75, um = 9.362;
@@ -436,10 +465,12 @@ int cmd_infer2(int argc, char **argv)
     if ((SCN || FLD) && scanstat_get(a, zp, &ss)) return 1;
     if (SCN) {
         /* (the nets first: a zero tile and window compile them, then the weights) */
-        memset(tin, 0, sizeof(float) * (size_t)T3);
-        nt_step_begin();
-        nt_out(sr4_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, tin)), tout);
-        nt_step_end();
+        if (!TRI) {
+            memset(tin, 0, sizeof(float) * (size_t)T3);
+            nt_step_begin();
+            nt_out(sr4_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, tin)), tout);
+            nt_step_end();
+        }
         nt_step_begin();
         uint8_t *z8 = calloc((size_t)P3, 1);
         float *zf = nt_host_alloc(sizeof(float) * (size_t)P3);
@@ -448,7 +479,7 @@ int cmd_infer2(int argc, char **argv)
         nt_out(nt_sum_all(unet2_forward(i2x(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, P, P, P}, zf), P, nullptr), &mo)), yw);
         nt_step_end();
         free(z8);
-        if (nt_load(srck)) return fprintf(stderr, "mega infer2: %s: cannot load\n", srck), 1;
+        if (!TRI && nt_load(srck)) return fprintf(stderr, "mega infer2: %s: cannot load\n", srck), 1;
         unet2_meta_pre();
         if (nt_load(ck)) return fprintf(stderr, "mega infer2: %s: cannot load\n", ck), 1;
         if (unet2_meta_post("mega infer2", 0)) return 3;
@@ -456,7 +487,7 @@ int cmd_infer2(int argc, char **argv)
         if (unet2_meta_norm() == 1) WS = 1;
         float *pt = malloc(sizeof(float) * (size_t)T3);
         double m1 = 0, m2 = 0, nn = 0, p1 = 0, p2 = 0, pn = 0;
-        for (int pass = 0; pass < 2; pass++)
+        for (int pass = 0; pass < 2 * !TRI; pass++)
             for (int i3 = 0; i3 < 27; i3++) {
                 const int64_t ii[3] = {i3 / 9, i3 / 3 % 3, i3 % 3};
                 int64_t o[3], e[3];
@@ -489,6 +520,26 @@ int cmd_infer2(int argc, char **argv)
         printf("mega infer2: whole-scan normalisation%s: sr4 in mu %.2f sd %.2f, out %.4g / %.4g; mega2 papyrus (> %d) mu %.2f sd %.2f; nets loaded + prepass %.1f s\n",
                FLD ? " + field" : "", ss.mu0, ss.sd0, OM, OSD, ss.t, MU2, SD2, now() - t0);
         fflush(stdout);
+    }
+    if (TRI && !loaded) {   /* (no sr4: mega2 compiled on a zero window, then its weights) */
+        nt_step_begin();
+        uint8_t *z8 = calloc((size_t)P3, 1);
+        float *zf = nt_host_alloc(sizeof(float) * (size_t)P3);
+        unet2_norm(z8, P3, zf);
+        nt_mega2_out mo;
+        nt_out(nt_sum_all(unet2_forward(i2x(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, P, P, P}, zf), P, nullptr), &mo)), yw);
+        nt_step_end();
+        free(z8);
+        unet2_meta_pre();
+        if (nt_load(ck)) return fprintf(stderr, "mega infer2: %s: cannot load\n", ck), 1;
+        if (unet2_meta_post("mega infer2", 0)) return 3;
+        if (unet2_meta_norm() == 1 && !WS) {
+            if (!SCN) return fprintf(stderr, "mega infer2: the checkpoint is m2.meta.norm 1 (whole-scan): MEGA_SCANNORM=0 does not apply\n"), 3;
+            WS = 1;
+            if (wscan_get(zp, &MU2, &SD2)) return 1;
+            printf("mega infer2: trilinear input; ZARR.wscan.txt mu %.2f sd %.2f\n", MU2, SD2);
+        }
+        loaded = 1;
     }
     for (int64_t kz = 0; kz < nk[0]; kz++)
         for (int64_t ky = 0; ky < nk[1]; ky++)
@@ -564,10 +615,19 @@ int cmd_infer2(int argc, char **argv)
                 const int fg = nfg > 1000;
                 const double nn = fg ? (double)nfg : (double)cN, mu = SCN ? ss.mu0 : (fg ? sf : sa) / nn,
                              sd = SCN ? ss.sd0 : fmax(sqrt(fmax((fg ? qf : qa) / nn - mu * mu, 0)), 1e-6);
+                const int64_t os[3] = {4 * cn[0], 4 * cn[1], 4 * cn[2]}, oN = os[0] * os[1] * os[2];
+                uint8_t *U;
+                double tg = 0;
+                int nt3[3] = {0, 0, 0};
+                if (TRI) {
+                    U = malloc((size_t)oN);
+                    if (!U) return fprintf(stderr, "mega infer2: out of host memory (4x cube)\n"), 1;
+                    par_for_z(os[0], tri_range, &(tri_j){rd, U, {cn[0], cn[1], cn[2]}});
+                    if (!ncube && getenv("MEGA_I2_DUMP")) wfile(getenv("MEGA_I2_DUMP"), "sr0.u8", U, (size_t)oN);
+                } else {
                 /* sr4 over the cube: scrollsr upscale's tiles, Hann blend, then its u8 pass */
                 const int64_t dp[3] = {cn[0] > T ? cn[0] : T, cn[1] > T ? cn[1] : T, cn[2] > T ? cn[2] : T};
-                const int64_t fs[3] = {4 * dp[0], 4 * dp[1], 4 * dp[2]}, os[3] = {4 * cn[0], 4 * cn[1], 4 * cn[2]};
-                int nt3[3];
+                const int64_t fs[3] = {4 * dp[0], 4 * dp[1], 4 * dp[2]};
                 int64_t *st3[3];
                 float *W[3];
                 for (int k = 0; k < 3; k++) {
@@ -578,7 +638,6 @@ int cmd_infer2(int argc, char **argv)
                 }
                 float *F = calloc((size_t)(fs[0] * fs[1] * fs[2]), sizeof *F);
                 if (!F) return fprintf(stderr, "mega infer2: out of host memory (4x cube)\n"), 1;
-                double tg = 0;
                 for (int iz = 0; iz < nt3[0]; iz++)
                     for (int iy = 0; iy < nt3[1]; iy++)
                         for (int ix = 0; ix < nt3[2]; ix++) {
@@ -603,7 +662,7 @@ int cmd_infer2(int argc, char **argv)
                                     nt_out(nt_sum_all(unet2_forward(i2x(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, P, P, P}, zf), P, nullptr), &mo)), yw);
                                     nt_step_end();
                                     free(z8);
-                                    if (nt_load(srck)) return fprintf(stderr, "mega infer2: %s: cannot load\n", srck), 1;
+                                    if (!TRI && nt_load(srck)) return fprintf(stderr, "mega infer2: %s: cannot load\n", srck), 1;
                                     unet2_meta_pre();
                                     if (nt_load(ck)) return fprintf(stderr, "mega infer2: %s: cannot load\n", ck), 1;
                                     if (unet2_meta_post("mega infer2", 0)) return 3;
@@ -629,13 +688,13 @@ int cmd_infer2(int argc, char **argv)
                 par_for_z(os[0], srnorm_range, &(srnorm_j){F, {W[0], W[1], W[2]}, {os[0], os[1], os[2]}, m1, m2});
                 double s1 = 0, s2 = 0;
                 for (int64_t z = 0; z < os[0]; z++) s1 += m1[z], s2 += m2[z];
-                const int64_t oN = os[0] * os[1] * os[2];
                 const double om = SCN ? OM : s1 / (double)oN, osd = SCN ? OSD : fmax(sqrt(fmax(s2 / (double)oN - om * om, 0)), 1e-6);
-                uint8_t *U = malloc((size_t)oN);
+                U = malloc((size_t)oN);
                 par_for(oN, sru8_range, &(sru8_j){F, U, oN, om, osd, sd, mu});
                 free(F), free(m1), free(m2);
                 if (!ncube && getenv("MEGA_I2_DUMP")) wfile(getenv("MEGA_I2_DUMP"), "sr0.u8", U, (size_t)oN);   /* (the first cube's sr4: the check) */
                 for (int k = 0; k < 3; k++) free(st3[k]), free(W[k]);
+                }
                 /* mega2's windows over the 4x cube, their ink summed into the cube's 9 um voxels */
                 double *num = calloc((size_t)cN, sizeof *num), *den = calloc((size_t)cN, sizeof *den);
                 int64_t wn[3], wp[3][64];
