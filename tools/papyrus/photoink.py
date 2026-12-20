@@ -55,6 +55,7 @@ def chart_top(rgb):
 def catalogue_pxmm(pm, size):
     """px/mm from the catalogue size "W x H cm" and the papyrus mask's bounding box (sides matched long to long); None when
     the size is missing, multi-fragment or the two side ratios disagree by more than 25%"""
+    if isinstance(size, list): size = " ; ".join(map(str, size))
     nums = re.findall(r"(\d+(?:[.,]\d+)?)\s*[xX×]\s*(\d+(?:[.,]\d+)?)\s*cm", size or "")
     if len(nums) != 1 or not pm.any(): return None
     a, b = sorted(float(v.replace(",", ".")) * 10 for v in nums[0]); ys, xs = np.where(pm)

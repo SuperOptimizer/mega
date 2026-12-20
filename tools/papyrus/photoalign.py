@@ -8,11 +8,12 @@ import sys, os, json, argparse, numpy as np
 from scipy import ndimage as ndi
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import layout
 SKIP, MAXC = 0.6, 0.35
-def extent(m, pts, sp):
+def extent(m, pts, sp, cx0=None, cx1=None):
     """first and last ink column within +-0.35 spacing of the line"""
     p = np.array(pts); xs = np.arange(m.shape[1]); yc = np.interp(xs, p[:, 0], p[:, 1])
     on = np.zeros(m.shape[1], bool)
-    for x in range(int(p[0, 0] - sp), int(p[-1, 0] + sp)):
+    a0 = int(min(p[0, 0], cx0 if cx0 is not None else p[0, 0]) - sp); a1 = int(max(p[-1, 0], cx1 if cx1 is not None else p[-1, 0]) + sp)
+    for x in range(a0, a1):                                # the whole column (+1 spacing): lines often start before the first strip
         if 0 <= x < m.shape[1]:
             a, b = int(max(0, yc[x] - 0.35 * sp)), int(min(m.shape[0], yc[x] + 0.35 * sp)); on[x] = m[a:b, x].sum() >= 2
     on = ndi.binary_closing(on, np.ones(int(1.5 * sp)))
@@ -55,7 +56,7 @@ def main():
         m, _ = layout.binarize(ink, valid); det = []
         for c in sorted(cols, key=lambda c: c["x0"]):
             for L in c["lines"]:
-                e = extent(m, L["pts"], c["spacing_px"])
+                e = extent(m, L["pts"], c["spacing_px"], c["x0"], c["x1"])
                 if e and e[1] - e[0] > c["spacing_px"]: det.append((L["pts"], e, c["spacing_px"]))
         txt = side_parts(t["parts"], r.get("side")); nch = [len(x) for x in txt]
         if len(det) < 2 or len(txt) < 2: continue
@@ -63,6 +64,6 @@ def main():
         nphoto += bool(good)
         for i, j, c in good:
             pts, e, sp = det[i]
-            out.append({"pn": r["pn"], "k": r["k"], "turn": r.get("turn", 0), "date1": r["date1"], "pts": pts, "x0": e[0], "x1": e[1], "sp": sp, "adv_px": float(adv), "cost": float(c), "tok": txt[j]})
+            out.append({"pn": r["pn"], "k": r["k"], "turn": r.get("turn", 0), "date1": r["date1"], "pts": pts, "x0": e[0] - 0.2 * sp, "x1": e[1] + 0.2 * sp, "sp": sp, "adv_px": float(adv), "cost": float(c), "tok": txt[j]})
     json.dump(out, open(A.out, "w"), ensure_ascii=False); print(nphoto, "photos,", len(out), "line pairs,", sum(len(o["tok"]) for o in out), "letters")
 if __name__ == "__main__": main()

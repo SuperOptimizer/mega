@@ -70,3 +70,9 @@ Library use: `ink, valid = binarize(load(p)); lay = measure(detect(ink, valid, u
   scrolls' letter blocks through a forward model on real blank-papyrus render texture).
 - `tierc.py RENDER COL OUT.png`: Tier C diplomatic render - the reader's own letters re-typeset from the glyph bank; a
   labelled reconstruction for display only, never training data.
+
+## Reading-based score for 3D ink outputs
+- `readscore.py MANIFEST [--null BOX]`: for renders of 3D ink predictions on a surface ("SEG RENDER SCALE Y0 X0").
+  Paris 4 columns get the reference CER (score.py). Every render, including untranscribed ones such as frag6, gets
+  reference-free legibility: layout quality/flags, line contrast, letters per line and per mm, reader confidence, the
+  character LM's bits/char on the decode, and letters hallucinated between lines and in blank boxes. Evaluation only.
