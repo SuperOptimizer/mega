@@ -1,0 +1,48 @@
+# papyrus: legibility metric, layout prior and Greek reader tools
+
+These tools score how legible an ink render of the known Herculaneum passages is, and measure text layout as a
+content-agnostic prior for surface refinement. Everything runs on CPU (numpy, scipy, Pillow, zarr; torch for the reader).
+Data, models and the reference transcription are not in this repo. Set `PAPYRUS_ROOT` to the data directory (default
+`./papyrus`) and `PAPYRUS_LABELS` to the PHercParis4 ink-label segments directory.
+
+## Self-test
+    python3 tools/papyrus/selftest.py
+
+## Legibility (CER) on known passages
+    python3 tools/papyrus/score.py MANIFEST [--readers DIR] [--lines OUT.tsv] [--json OUT.json] [--null RENDER:SCALE:Y0:X0:Y1:X1]
+    python3 tools/papyrus/compare.py A.tsv B.tsv ...       # paired CER of render arms on common lines, 95% bootstrap CI
+
+- MANIFEST lines are `SEG RENDER SCALE [Y0 X0]`: an ink-bright render (png/jpg/npy) of one PHerc.Paris.4 Grand-Prize segment.
+  render px = (label level-0 px - (Y0, X0)) * SCALE. Level 0 is the open-data ink-label grid (nominal 2.4 um).
+- Outputs:
+  - CER: wildcard character error rate over the edition's visible letters. Illegible traces and lacunae absorb freely.
+  - CERc: the same, certain letters only.
+  - lineacc: share of lines at CER <= 0.25.
+  - null: letters read on blank-papyrus strips; must stay about 0.
+  - Letter F1 against the letter-shaped open-data labels. It rises with blur, so it is reported but not used for ranking.
+- Each edition column is read by a reader fold that never saw it in training (4 folds by column).
+- Decoding is greedy CTC without a language model, so the score measures visual evidence only.
+- Nothing is written back into any render.
+
+## Layout prior (content-agnostic)
+    python3 tools/papyrus/layout.py INK.png --um UM_PER_PX [--json OUT] [--overlay OUT.png]
+
+Columns, line polylines, and these measures:
+- spacing (um), spacing_cv, converge_um_per_mm (lines converging across a column), max_gap_ratio (a jump)
+- slope_sd_deg, straight_um, height_um, stroke_um
+- line_contrast, and a `text` flag (>= 3 lines, cv < 0.25, contrast > 0.3)
+
+Library use: `ink, valid = binarize(load(p)); lay = measure(detect(ink, valid, um), ink, um)`.
+
+## Building the ground truth and the reader
+| step | what it does |
+|---|---|
+| `edparse.py EDITION.txt OUT.json` | parses the edition's line-by-line Leiden text into tokens: certain, uncertain (underdot), trace, lost |
+| `layout.py` + `gtbuild.py` | maps the layout lines of the open-data ink maps to edition lines, using `gt/colmap.tsv` (checked by eye) |
+| `islands.py` | builds the word islands and letter components of the open-data ink labels |
+| `dclp.py` | extracts DCLP (papyri.info, CC BY 3.0) to scriptio-continua lines; PHerc.Paris.4 itself (TM 989336) is excluded |
+| `synth.py` | makes synthetic bookhand lines from the DCLP text |
+| `charlm.py` | builds a Witten-Bell character n-gram LM |
+| `reader.py pretrain` | trains the CRNN+CTC on synthetic lines only |
+| `reader.py train --fold K --init PRE` | fine-tunes on real strips plus blank and speckle null strips |
+| `degrade.py` | makes sanity arms: blur, noise, stroke dropout |
