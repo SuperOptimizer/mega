@@ -1,12 +1,13 @@
 /* qual's AFV fibre model V2 (HF Qualzz20/afv_fiber_9um_v2, Apache-2.0; resenc.c's RESENC_AFV) in nwc:
      mega afvref CKPT DIR: the net on DIR/ct.u8 (S^3, S a multiple of 64) against tools/afvref.py's PyTorch outputs there
        (seg.f32 [4][S^3], centre.f32, affinity.f32 [6], direction.f32 [3]): relative RMS of each.
-     mega afv CKPT ZARR OUT Z0 Y0 X0 Z1 Y1 X1 [--tile 192] [--margin 32]: the model over the 128^3 chunks of a u8 zarr array that the
+     mega afv CKPT ZARR OUT Z0 Y0 X0 Z1 Y1 X1 [--tile 192] [--margin 32] [--sparse]: the model over the 128^3 chunks of a u8 zarr array that the
        box touches (chunk-aligned): each chunk from a TILE^3 window around it (MARGIN on every side, read zeros past the array),
        input normalised as the model's normalize_ct ((v - mean) / max(std, 10) over the window), the centre 128^3 kept. Writes
        zarr v2 arrays (the input's shape, 128^3 chunks, volcomp lossless): OUT/h, OUT/v (round(255 p) of the horizontal and the
        vertical fibre class, softmax of the 4 seg logits), OUT/c (round(255 sigmoid) of the fibre-centre head) and OUT/dx, dy, dz
-       (the unit fibre axis, 128 + round(127 d), its sign with the largest component positive).
+       (the unit fibre axis, 128 + round(127 d), its sign with the largest component positive). --sparse: c, dx, dy, dz are
+       0 where neither fibre class reaches 0.3 (a whole scroll's output ~5x smaller; tracing reads them only on fibres).
    CKPT: the checkpoint as published (checkpoint_final.pth: network_weights encoder.* / decoder.*, auxiliary_weights). */
 #include <math.h>
 #include <stdint.h>
@@ -115,12 +116,14 @@ static int put(const char *dir, const char *name, const void *d, size_t n)
 static const char *AN[6] = {"h", "v", "c", "dx", "dy", "dz"};
 int cmd_afv(int argc, char **argv)
 {
-    if (argc < 11) return fprintf(stderr, "usage: mega afv CKPT ZARR OUT Z0 Y0 X0 Z1 Y1 X1 [--tile 192] [--margin 32]\n"), 2;
+    if (argc < 11) return fprintf(stderr, "usage: mega afv CKPT ZARR OUT Z0 Y0 X0 Z1 Y1 X1 [--tile 192] [--margin 32] [--sparse]\n"), 2;
     int64_t T = 192, Mg = 32, b0[3], b1[3], sh[3];
+    int sparse = 0;
     for (int k = 0; k < 3; k++) b0[k] = atoll(argv[5 + k]), b1[k] = atoll(argv[8 + k]);
-    for (int i = 11; i + 1 < argc; i++) {
-        if (!strcmp(argv[i], "--tile")) T = atoll(argv[++i]);
-        else if (!strcmp(argv[i], "--margin")) Mg = atoll(argv[++i]);
+    for (int i = 11; i < argc; i++) {
+        if (!strcmp(argv[i], "--tile") && i + 1 < argc) T = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--margin") && i + 1 < argc) Mg = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--sparse")) sparse = 1;
     }
     if (T - 2 * Mg != 128 || T % 64) return fprintf(stderr, "mega afv: tile - 2 margin must be 128, tile a multiple of 64\n"), 2;
     nt_arr *a = nt_arr_open(argv[3]);
@@ -182,6 +185,7 @@ int cmd_afv(int argc, char **argv)
                             for (int k = 1; k < 3; k++) big = fabs(d[k]) > fabs(d[big]) ? k : big;
                             const double sgn = (d[big] < 0 ? -1 : 1) / (nn > 1e-12 ? nn : 1);
                             for (int k = 0; k < 3; k++) ob[3 + k][q] = nn > 1e-12 ? (uint8_t)lround(128 + 127 * d[k] * sgn) : 0;
+                            if (sparse && ob[0][q] < 77 && ob[1][q] < 77) ob[2][q] = ob[3][q] = ob[4][q] = ob[5][q] = 0;
                         }
                 for (int c = 0; c < 6; c++) {
                     size_t en = 0;
