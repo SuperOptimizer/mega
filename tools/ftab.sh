@@ -2,7 +2,7 @@
 # ftab.sh: mega ft crop A/B at equal steps: side 192 (today) vs 256 vs 320, all with NWC_STORE_BF16=100, from the released
 # dino_guided checkpoint on armA5's items (fragments + pseudo-labels + Paris 4 anchor), 3000 steps (warmup 300, cosine), the same
 # seed; then val.sh (frag5 frag6 p4h ink9, k 2 AUC) on each arm's step 3000 at today's tile 256.
-cd "$(dirname "$0")/.." || exit 1   # (a mega checkout on forlindesk2 with build/mega)
+cd "$(dirname "$0")/.." || exit 1   # (a mega checkout on the desk with build/mega)
 export NWC_TUNE=cached NWC_SEARCH=cached NWC_MCC=${MCCP:-$HOME/.local/mcc-e65fb69/mcc} NWC_CACHE=/data/nwc-warm NWC_STORE_BF16=100
 C=/data/mega/hf/ink_3d_dino_guided/ckpt_78k_fullsup.pth I=/data/mega/ft/items-armA5.tsv
 for s in ${SIDES:-192 256}; do   # (320 dropped until low-bit gradient storage or recompute lands: 74 GB host RSS)

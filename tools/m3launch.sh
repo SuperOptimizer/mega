@@ -1,5 +1,5 @@
 #!/bin/sh
-# m3launch.sh [N] [SAMPLES] [G] [M3_ARGS] (forlindesk2): mega M3, the real run, in one command, once the user's condition is met.
+# m3launch.sh [N] [SAMPLES] [G] [M3_ARGS] (the desk): mega M3, the real run, in one command, once the user's condition is met.
 # Card: the RTX 5060 Ti 16 GB (the user's default for rented jobs; 5090s are not used). M3's step fits one since a1c5's wf/mem
 # (nwc): MEGADV_CROPS=2 (the step as two exact per-crop programs, the teacher once a step) at NWC_VRAM=15000M, a 12.55 GB arena,
 # ~4.36 s a step in bf16, ~4.14 s with NWC_CONV_FP8=1 (M3_LOWBIT=1 below; only once a7da's low-bit setting is accepted).

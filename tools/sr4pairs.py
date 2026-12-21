@@ -21,7 +21,7 @@ OUT/boxes.log before it is fetched; the Paris 4 harness band (sslsources zex) an
   sr4pairs.py vc Q BULKDIR            (BULKDIR's ct9 / subNN_ct2 .u8.zst -> volcomp .zarr: ct9 lossless, ct2 at Q; real reads either)
 
 A pair: OUT/<kind>/<name>/lr.u8.zst (64^3), hr.u8.zst (256^3) (zstd frames of u8, C order z y x) and meta.json (its boxes, um, seed).
-Run on forlindesk2 under nice 19, from the mega checkout (build/reserved). Never reads a reserved box: the check runs before the fetch."""
+Run on the desk under nice 19, from the mega checkout (build/reserved). Never reads a reserved box: the check runs before the fetch."""
 import json, math, os, shutil, subprocess, sys, time
 import numpy as np
 from concurrent.futures import ThreadPoolExecutor

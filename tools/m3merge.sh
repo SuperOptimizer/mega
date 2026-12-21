@@ -1,5 +1,5 @@
 #!/bin/sh
-# m3merge.sh NAME N [WAIT] (forlindesk2, CPU, niced): the outer loop of mega's multi-instance M3 (tools/m3.sh with M3_H; src/diloco.c).
+# m3merge.sh NAME N [WAIT] (the desk, CPU, niced): the outer loop of mega's multi-instance M3 (tools/m3.sh with M3_H; src/diloco.c).
 # Watches verditelabs/mega-ckpt/NAME: once round g has N worker deltas (delta-NNNNNN-WID.dz), or a quorum (below) and WAIT seconds
 # (default 900) have passed since the first came, it merges them (mega diloco merge: outer Nesterov, M3_OUTER_LR 0.7, M3_OUTER_MU 0.9,
 # the momentum kept as mom-NNNNNN.nwc) into global-(g+1), uploads it, then deletes round g's deltas, the global before it and the old
