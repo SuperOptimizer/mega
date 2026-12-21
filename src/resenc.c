@@ -103,6 +103,13 @@ static nt transp(nt x, const char *pre, int64_t co, int s)   /* ConvTranspose3d(
 {
     const int64_t ci = nt_dim(x, 1), s3 = (int64_t)s * s * s;
     nt w = P(5, (int64_t[]){ci, co, s, s, s}, sqrt(1.0 / (double)(co * s3)), "%s.weight", pre);
+    if (s != 1 && getenv("MEGA_UPCM")) {
+        const int64_t *d = (int64_t[]){nt_dim(x, 0), co, nt_dim(x, 2), nt_dim(x, 3), nt_dim(x, 4)};
+        nt w3 = nt_reshape(nt_permute(w, (int[]){2, 3, 4, 1, 0}), 5, (int64_t[]){s3 * co, ci, 1, 1, 1});
+        nt u = nt_reshape(nt_conv(x, w3, nullptr, nullptr, nullptr, 1), 8, (int64_t[]){d[0], s, s, s, co, d[2], d[3], d[4]});
+        u = nt_reshape(nt_permute(u, (int[]){0, 4, 5, 1, 6, 2, 7, 3}), 5, (int64_t[]){d[0], co, s * d[2], s * d[3], s * d[4]});
+        return nt_add(u, chanv(P(1, (int64_t[]){co}, 0, "%s.bias", pre), 5));
+    }
     nt w2 = nt_reshape(nt_permute(w, (int[]){1, 2, 3, 4, 0}), 5, (int64_t[]){co * s3, ci, 1, 1, 1});
     nt y = nt_conv(x, w2, nullptr, nullptr, nullptr, 1);
     if (s != 1) y = nt_pixel_shuffle(y, (int[]){s, s, s});
