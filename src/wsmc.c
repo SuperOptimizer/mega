@@ -133,6 +133,7 @@ int cmd_wsmc(int argc, char **argv)
         if (!f || fread(BOX, 1, (size_t)n1, f) != (size_t)n1) return fprintf(stderr, "mega wsmc: cannot read %s\n", argv[3]), 1;
         fclose(f);
     }
+    if (wfile(argv[7], "box.txt", argv[3], strlen(argv[3]))) return fprintf(stderr, "mega wsmc: cannot write in %s\n", argv[7]), 1;   /* (makes it: wfile makes one level) */
     setenv("MEGA_BASE", "wsm2", 1);
     mega_set_base(CK);
     int no[3];
