@@ -392,6 +392,8 @@ static int cmd_wsm(int argc, char **argv)
     if (!tsv) return fprintf(stderr, "mega wsm: cannot write %s\n", p), 1;
     fprintf(tsv, "# idx gz gy gx oz oy ox (side %lld, overlap %lld, crop %lld %lld %lld, org %lld %lld %lld)\n", (long long)S, (long long)ov, (long long)n[0],
             (long long)n[1], (long long)n[2], (long long)org[0], (long long)org[1], (long long)org[2]);
+    /* as infer_prec's: 0.263 -> 0.255 s a tile on a 5060 Ti (vast job 1556), the phase's mean difference from bf16's .0076 -> .0077 turns */
+    setenv("MEGA_UPCM", "1", 0), setenv("NWC_QCAT_WIDE", "1", 0), setenv("NWC_STORE_BF16", "40", 0);
     setenv("MEGA_BASE", "wsm2", 1);
     mega_set_base(argv[2]);
     wt_run r = {.S = S, .H = H, .za = za, .zb = zb, .nl = nl, .list = list, .wq = wq, .vin = vin, .i16 = i16, .arr = za_, .crop = crop, .dir = argv[7], .tsv = tsv,
