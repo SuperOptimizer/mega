@@ -9,7 +9,7 @@
    (between two layers only their overlap stays); the weights' sums are not kept but added up again, in window order, when a block is
    finished. A block no window touched costs nothing.
 
-   ZARR: a local zarr, or an http(s) URL of a v2 level: its chunks are fetched ahead of the windows into a cache directory and removed
+   ZARR: a local zarr, or an http(s) URL of a v2 level, or of a sharded v3 one: its chunks are fetched ahead of the windows into a cache directory and removed
    once no window needs them. A chunk is taken as absent only on the status the server gives for a chunk that cannot exist; anything
    else is retried, then fails the run.
 
@@ -486,17 +486,46 @@ static int batch_line(strm *s, batch *b, int id, const uint8_t *done, int64_t n,
         }
     }
 }
+static uint64_t NOSHARD[1];
+/* a key's address and the bytes of it to ask for ("": all of them; *len: their number, 0 not known). A sharded level's keys are its inner
+   chunks' z/y/x, and index/z/y/x for a shard's index. 1: the shard has no such chunk */
+static int where(const strm *s, const char *key, char *u, size_t m, char rng[64], int64_t *len)
+{
+    long long z, y, x;
+    *rng = 0, *len = 0;
+    if (s->shd && sscanf(key, "index/%lld/%lld/%lld", &z, &y, &x) == 3) {
+        *len = 16 * s->sm[0] * s->sm[1] * s->sm[2] + 4;
+        snprintf(u, m, "%s/c/%lld/%lld/%lld", s->url, z, y, x), snprintf(rng, 64, "-%lld", (long long)*len);
+    } else if (s->shd && sscanf(key, "%lld/%lld/%lld", &z, &y, &x) == 3) {
+        const int64_t *g = s->sm, a[3] = {z / g[0], y / g[1], x / g[2]};
+        const uint64_t *ix = s->six[(a[0] * s->sn[1] + a[1]) * s->sn[2] + a[2]];
+        const int64_t i = ((z % g[0]) * g[1] + y % g[1]) * g[2] + x % g[2];
+        if (ix == NOSHARD || ix[2 * i] == UINT64_MAX) return 1;
+        *len = (int64_t)ix[2 * i + 1];
+        snprintf(u, m, "%s/c/%lld/%lld/%lld", s->url, (long long)a[0], (long long)a[1], (long long)a[2]);
+        snprintf(rng, 64, "%llu-%llu", (unsigned long long)ix[2 * i], (unsigned long long)(ix[2 * i] + ix[2 * i + 1] - 1));
+    } else snprintf(u, m, "%s/%s", s->url, key);
+    return 0;
+}
 static int curl_get(strm *s, int id, char **keys, int64_t n, int64_t *left)   /* n keys; the ones not settled moved to the front, *left of them; -1: curl not run */
 {
     char cfg[1200], ln[2600];
     snprintf(cfg, sizeof cfg, "%s/curl%d.cfg", s->cache, id);
     FILE *f = fopen(cfg, "w");
     if (!f) return -1;
-    for (int64_t i = 0; i < n; i++) fprintf(f, "url = \"%s/%s\"\noutput = \"%s/part%d.%lld\"\n", s->url, keys[i], s->cache, id, (long long)i);
+    uint8_t *done = calloc((size_t)n, 1);
+    int64_t *len = calloc((size_t)n, sizeof *len), na = 0;
+    for (int64_t i = 0; i < n; i++) {
+        char u[1400], g[64];
+        if (where(s, keys[i], u, sizeof u, g, &len[i])) { done[i] = 1, na++, set_state(s, keys[i], ABSENT); continue; }
+        fprintf(f, "%surl = \"%s\"\noutput = \"%s/part%d.%lld\"\n", *g && i > na ? "next\n" : "", u, s->cache, id, (long long)i);
+        if (*g)   /* (a range is an operation's own, and a new operation starts with none of the options) */
+            fprintf(f, "range = \"%s\"\nsilent\nconnect-timeout = 20\nspeed-limit = 1000\nspeed-time = 60\nwrite-out = \"%%{http_code} %%{exitcode} %%{filename_effective}\\n\"\n", g);
+    }
     fclose(f);
     batch *b_ = malloc(sizeof *b_);
-    if (!b_ || batch_run(b_, cfg)) return free(b_), -1;
-    uint8_t *done = calloc((size_t)n, 1);
+    if (na == n) b_->eof = 1, b_->n = 0, b_->pid = 0;
+    else if (!b_ || batch_run(b_, cfg)) return free(b_), free(done), free(len), -1;
     while (batch_line(s, b_, id, done, n, ln, sizeof ln)) {
         int code = 0, ex = 0;
         char fn[2048];
@@ -504,9 +533,10 @@ static int curl_get(strm *s, int id, char **keys, int64_t n, int64_t *left)   /*
         const char *b = strrchr(fn, '.');
         const long long i = b ? atoll(b + 1) : -1;
         if (i < 0 || i >= n) continue;
-        if (code == 200 && !ex) {
+        if (code == (len[i] ? 206 : 200) && !ex) {
             char p[1300];
             struct stat st;
+            if (len[i] && (stat(fn, &st) || st.st_size != len[i])) { unlink(fn); continue; }
             snprintf(p, sizeof p, "%s/%s", s->cache, keys[i]);
             for (char *q = p + strlen(s->cache) + 1; (q = strchr(q, '/')); q++) *q = 0, mkdir(p, 0777), *q = '/';
             if (!stat(fn, &st) && !rename(fn, p)) {
@@ -520,9 +550,11 @@ static int curl_get(strm *s, int id, char **keys, int64_t n, int64_t *left)   /*
             if (!ex && s->absent && code == s->absent) done[i] = 1, set_state(s, keys[i], ABSENT);
         }
     }
-    close(b_->fd);
-    while (waitpid(b_->pid, nullptr, 0) < 0 && errno == EINTR) { }
-    free(b_);
+    if (b_->pid) {
+        close(b_->fd);
+        while (waitpid(b_->pid, nullptr, 0) < 0 && errno == EINTR) { }
+    }
+    free(b_), free(len);
     int64_t m = 0;
     for (int64_t i = 0; i < n; i++)
         if (done[i]) free(keys[i]);
@@ -531,7 +563,60 @@ static int curl_get(strm *s, int id, char **keys, int64_t n, int64_t *left)   /*
     *left = m;
     return 0;
 }
+static uint32_t crc32c(const uint8_t *b, size_t n)
+{
+    uint32_t c = ~0u;
+    for (size_t i = 0; i < n; i++) {
+        c ^= b[i];
+        for (int k = 0; k < 8; k++) c = c & 1 ? c >> 1 ^ 0x82f63b78u : c >> 1;
+    }
+    return ~c;
+}
+static int fetch_all(strm *s, int id, char **k, int64_t n);
+/* the indices of the shards that hold these chunks, those not here yet: fetched, checked, kept */
+static int need_index(strm *s, int id, char **k, int64_t n)
+{
+    pthread_mutex_lock(&s->ixmu);   /* (one thread at a time: rows side by side want the same shards) */
+    const int64_t ns = s->sn[0] * s->sn[1] * s->sn[2], ne = s->sm[0] * s->sm[1] * s->sm[2];
+    const size_t il = (size_t)ne * 16 + 4;
+    uint8_t *w = calloc((size_t)ns, 1), *b = malloc(il);
+    char **q = malloc(sizeof *q * (size_t)n), p[1300];
+    int64_t m = 0;
+    int bad = 0;
+    for (int64_t i = 0; i < n; i++) {
+        long long z, y, x;
+        if (sscanf(k[i], "%lld/%lld/%lld", &z, &y, &x) != 3) continue;
+        const int64_t a[3] = {z / s->sm[0], y / s->sm[1], x / s->sm[2]}, j = (a[0] * s->sn[1] + a[1]) * s->sn[2] + a[2];
+        if (s->six[j] || w[j]) continue;
+        w[j] = 1, snprintf(p, sizeof p, "index/%lld/%lld/%lld", (long long)a[0], (long long)a[1], (long long)a[2]), q[m++] = strdup(p);
+    }
+    if (m) bad = fetch_all(s, id, q, m);
+    for (int64_t j = 0; j < ns && !bad; j++) {
+        if (!w[j]) continue;
+        snprintf(p, sizeof p, "%s/index/%lld/%lld/%lld", s->cache, (long long)(j / s->sn[2] / s->sn[1]), (long long)(j / s->sn[2] % s->sn[1]), (long long)(j % s->sn[2]));
+        FILE *f = fopen(p, "rb");
+        if (!f) { s->six[j] = NOSHARD; continue; }   /* (fetched without a failure: the server's word that there is none) */
+        uint32_t c;
+        bad = fread(b, 1, il, f) != il;
+        fclose(f), unlink(p), memcpy(&c, b + il - 4, 4);
+        if (bad || crc32c(b, il - 4) != c) { bad = 1, fprintf(stderr, "mega: %s: a shard's index is damaged (%s)\n", s->url, p); break; }
+        uint64_t *ix = malloc((size_t)ne * 16);
+        memcpy(ix, b, (size_t)ne * 16), s->six[j] = ix;
+        pthread_mutex_lock(&s->mu), s->dbytes -= (int64_t)il, pthread_mutex_unlock(&s->mu);
+    }
+    free(w), free(b), free(q);
+    pthread_mutex_unlock(&s->ixmu);
+    return bad;
+}
 static int fetch_keys(strm *s, int id, char **k, int64_t n)
+{
+    if (s->shd && need_index(s, id, k, n)) {
+        for (int64_t i = 0; i < n; i++) set_state(s, k[i], FAILED), free(k[i]);
+        return -1;
+    }
+    return fetch_all(s, id, k, n);
+}
+static int fetch_all(strm *s, int id, char **k, int64_t n)
 {
     const char *te = getenv("MEGA_FETCH_TRIES");   /* (8: about two minutes of a server not answering) */
     const int nt = te && atoi(te) > 0 ? atoi(te) : 8;
@@ -664,6 +749,62 @@ void drop_chunks(strm *s, int64_t A, int64_t B, int64_t Y)
             }
         }
 }
+static int status(const char *url)   /* what the server answers for it: 0 nothing */
+{
+    char cmd[1600];
+    int c = 0;
+    snprintf(cmd, sizeof cmd, "curl -s -o /dev/null --retry 3 --connect-timeout 20 --max-time 60 -w '%%{http_code}' '%s'", url);
+    FILE *f = popen(cmd, "r");
+    if (f && fscanf(f, "%d", &c) != 1) c = 0;
+    if (f) pclose(f);
+    return c;
+}
+static const char *jval(const char *j, const char *k)   /* the value after the next "k" of j */
+{
+    char q[64];
+    snprintf(q, sizeof q, "\"%s\"", k);
+    if (!j || !(j = strstr(j, q))) return nullptr;
+    j += strlen(q), j += strspn(j, " \n\r\t:");
+    return j;
+}
+static int j3(const char *j, int64_t v[3])
+{
+    long long a[3];
+    if (!j || sscanf(j, " [ %lld , %lld , %lld ]", &a[0], &a[1], &a[2]) != 3) return -1;
+    for (int k = 0; k < 3; k++)
+        if ((v[k] = a[k]) <= 0) return -1;
+    return 0;
+}
+/* A sharded v3 level (the challenge keeps a lossless copy of each scan so: ...-q1-c64-....vcd3d.zarr, 0.4 of the plain one's bytes, the same
+   voxels): the cache holds its inner chunks as a v2 array's. Only what is known to give the scan's own voxels: u8, vc-delta3d at quant 1,
+   zstd, or nothing */
+static int shard_open(strm *s, const char *js)
+{
+    static const char *const NM[] = {"\"sharding_indexed\"", "\"crc32c\"", "\"bytes\"", "\"vc-delta3d\"", "\"zstd\"", "\"name\"", "\"start\""};
+    int64_t sh[3], S[3], ch[3];
+    int c[7] = {0};
+    const char *cd = jval(js, "codecs"), *t = jval(js, "data_type"), *fv = jval(js, "fill_value"), *q;
+    for (int i = 0; i < 7; i++)
+        for (const char *p = cd; p && (p = strstr(p, NM[i])); p++) c[i]++;
+    if (!cd || !t || strncmp(t, "\"uint8\"", 7) || !fv || *fv != '0' || j3(jval(js, "shape"), sh) || j3(jval(jval(js, "chunk_grid"), "chunk_shape"), S) || j3(jval(cd, "chunk_shape"), ch)
+        || c[0] != 1 || c[1] != 1 || c[6] || c[3] + c[4] > 1 || c[5] - (strstr(cd, "\"chunk_grid\"") ? 1 : 0) - (strstr(cd, "\"chunk_key_encoding\"") ? 1 : 0) != c[0] + c[1] + c[2] + c[3] + c[4]
+        || (q = jval(js, "separator"), q && strncmp(q, "\"/\"", 3)))
+        return fprintf(stderr, "mega: %s: a zarr v3 array this does not read over http (u8 shards of vc-delta3d, zstd or plain chunks)\n", s->url), -1;
+    q = jval(cd, "quant");
+    if (c[3] && (!q || atof(q) != 1)) return fprintf(stderr, "mega: %s: a lossy copy (vc-delta3d, quant not 1): not read\n", s->url), -1;
+    for (int k = 0; k < 3; k++) {
+        if (S[k] % ch[k]) return fprintf(stderr, "mega: %s: shards not whole chunks\n", s->url), -1;
+        s->sm[k] = S[k] / ch[k], s->sn[k] = (sh[k] + S[k] - 1) / S[k];
+    }
+    s->shd = 1, s->sep = '/', s->six = calloc((size_t)(s->sn[0] * s->sn[1] * s->sn[2]), sizeof *s->six);
+    pthread_mutex_init(&s->ixmu, nullptr);
+    char p[1300], b[600];
+    snprintf(p, sizeof p, "%s/.zarray", s->cache);
+    const int n = snprintf(b, sizeof b, "{\"zarr_format\": 2, \"shape\": [%lld, %lld, %lld], \"chunks\": [%lld, %lld, %lld], \"dtype\": \"|u1\", \"compressor\": %s, \"fill_value\": 0, "
+        "\"order\": \"C\", \"filters\": null, \"dimension_separator\": \"/\"}\n", (long long)sh[0], (long long)sh[1], (long long)sh[2], (long long)ch[0], (long long)ch[1], (long long)ch[2],
+        c[3] ? "{\"id\": \"vc-delta3d\"}" : c[4] ? "{\"id\": \"zstd\"}" : "null");
+    return !s->six || put_file(p, b, (size_t)n) ? -1 : 0;
+}
 int http_open(strm *s, const char *url)
 {
     if (strpbrk(url, "'\"\\ \n") || strpbrk(s->cache, "'\"\\ \n")) return fprintf(stderr, "mega infer: a URL or cache path with quotes or spaces\n"), -1;
@@ -680,21 +821,23 @@ int http_open(strm *s, const char *url)
             if (strcmp(u, s->url)) return fprintf(stderr, "mega infer: %s holds chunks of %s\n", s->cache, u), -1;
         } else if (put_file(p, s->url, strlen(s->url))) return -1;
     }
-    if (fetch_keys(s, 0, (char *[]){strdup(".zarray")}, 1)) return -1;
     char p[1300], js[8192] = {0};
-    snprintf(p, sizeof p, "%s/.zarray", s->cache);
+    snprintf(p, sizeof p, "%s/.zarray", s->url);
+    int v3 = status(p);
+    if (v3 == 404 || v3 == 403) snprintf(p, sizeof p, "%s/zarr.json", s->url), v3 = status(p) == 200;
+    else v3 = 0;
+    if (fetch_keys(s, 0, (char *[]){strdup(v3 ? "zarr.json" : ".zarray")}, 1)) return -1;
+    snprintf(p, sizeof p, "%s/%s", s->cache, v3 ? "zarr.json" : ".zarray");
     FILE *f = fopen(p, "r");
     if (!f) return -1;
     fread(js, 1, sizeof js - 1, f), fclose(f);
+    if (v3 && (unlink(p), shard_open(s, js))) return -1;   /* (nt_arr_open reads the .zarray that stands for it) */
     const char *d = strstr(js, "\"dimension_separator\"");
-    s->sep = d && strstr(d, "\"/\"") && strstr(d, "\"/\"") - d < 32 ? '/' : '.';
+    if (!v3) s->sep = d && strstr(d, "\"/\"") && strstr(d, "\"/\"") - d < 32 ? '/' : '.';
     /* what the server says of a chunk that cannot exist */
-    char cmd[1400];
-    snprintf(cmd, sizeof cmd, "curl -s -o /dev/null --retry 3 --connect-timeout 20 --max-time 60 -w '%%{http_code}' '%s/999999%c0%c0'", s->url, s->sep, s->sep);
-    f = popen(cmd, "r");
-    if (!f || fscanf(f, "%d", &s->absent) != 1 || (s->absent != 404 && s->absent != 403))
-        return fprintf(stderr, "mega infer: %s: status %d for an absent chunk, not 404 or 403\n", s->url, s->absent), f ? pclose(f) : 0, -1;
-    pclose(f);
+    snprintf(p, sizeof p, "%s/%s999999%c0%c0", s->url, v3 ? "c/" : "", s->sep, s->sep);
+    s->absent = status(p);
+    if (s->absent != 404 && s->absent != 403) return fprintf(stderr, "mega infer: %s: status %d for an absent chunk, not 404 or 403\n", s->url, s->absent), -1;
     return 0;
 }
 void http_forget(strm *s)   /* the cache as if empty (a new pass) */

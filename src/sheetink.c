@@ -42,7 +42,7 @@
 #endif
 
 enum { WS = SHEET_TILE, WH = SHEET_HALF, WS3 = WS * WS * WS, WH3 = WH * WH * WH };
-enum { NTB = 3, MAXW = 32, MAXH = 6 };            /* WSM tiles between the reading thread and the GPU; sheet threads, the write-back's helpers at most */
+enum { NTB = 5, MAXW = 32, MAXH = 6 };            /* WSM tiles between the reading thread and the GPU; sheet threads, the write-back's helpers at most */
 enum { SZ = 8, SY = 16, S3N = SZ * SY * SY };     /* the sums' blocks */
 enum { CK_NONE, CK_RUN, CK_EMPTY, CK_NOFIELD, CK_NOBAND, CK_FOLDED, CK_NOTASKED };
 enum { FREE, FULL, SHEETS, READING, READ };       /* a crop in flight: free, its CT in, its sheets found, on the GPU, its ink read */
@@ -66,7 +66,7 @@ typedef struct {
     double b, str;      /* the turn its tiles were read at (--turn), and the fibres' strength */
 } crop;
 typedef struct {
-    int st;             /* 0 free, 1 to run, 2 run */
+    int st;             /* 0 free, 1 to run, 3 on the GPU, 2 run */
     tile *t;
     float *x, *fg, *bp, *p96, *d96, cs[2];
 } tbuf;
@@ -414,9 +414,14 @@ static void fake_wsm(const run *r, tbuf *b)
             }
     b->cs[0] = 1, b->cs[1] = 0;
 }
+static void tile_run(run *r, tbuf *b)   /* its outputs are there */
+{
+    pthread_mutex_lock(&r->mu), b->st = 2, pthread_cond_broadcast(&r->cv), pthread_mutex_unlock(&r->mu);
+}
 static void gpu(run *r)   /* the two nets, on the thread that made them: a crop's sheets as soon as they are there, else the next tile */
 {
     float *tmp = xm(sizeof(float) * (size_t)(mx(r->RT, r->RTT) * mx(r->RT, r->RTT)));
+    tbuf *fly = nullptr;   /* the tile whose step is launched and not waited for: its outputs are there once the next step is launched */
     for (;;) {
         crop *q = nullptr;
         tbuf *b = nullptr;
@@ -433,14 +438,20 @@ static void gpu(run *r)   /* the two nets, on the thread that made them: a crop'
                 if (r->tb[i].st == 1 && (!b || r->tb[i].t->ready < b->t->ready)) b = &r->tb[i];
                 busy |= r->tb[i].st;
             }
-            if (q || b || r->s.bad || (r->fed && !busy)) break;
+            if (q || b || fly || r->s.bad || (r->fed && !busy)) break;
             pthread_cond_wait(&r->cv, &r->mu);
         }
         if (q) q->st = READING;
+        else if (b) b->st = 3;
         pthread_mutex_unlock(&r->mu);
         const double t1 = now();
         r->tidle += t1 - t0;
-        if (r->s.bad || (!q && !b)) { free(tmp); return; }
+        if (r->s.bad) { nt_sync(), free(tmp); return; }
+        if (!q && !b) {
+            if (!fly) { free(tmp); return; }
+            nt_sync(), tile_run(r, fly), fly = nullptr, r->twsm += now() - t1;
+            continue;
+        }
         if (q) {
             const int64_t T2 = q->T * q->T, tv = SHEET_LAYERS * T2;
             const int turn = q->T == r->RTT;
@@ -449,16 +460,19 @@ static void gpu(run *r)   /* the two nets, on the thread that made them: a crop'
                 for (int64_t i = 0; i < n; i++)
                     for (int64_t k = 0; k < T2; k++) q->y[i * T2 + k] = (q->x[i * tv + 8 * T2 + k] + q->x[i * tv + 5 * T2 + k]) / 512;
             else ink_run_tiles(turn ? r->mt : r->m, q->x, n, q->y);
+            if (fly) nt_sync(), tile_run(r, fly), fly = nullptr;
             for (int64_t i = 0; turn && i < n; i++) turn_back(q->y + i * T2, tmp, (int)q->T, r->c.C, q->b);
             r->tread += now() - t1;
         } else {
             if (r->fake) fake_wsm(r, b);
-            else if (wsm_tile_run(r->wsm, WS, b->x, b->fg, b->bp, b->p96, b->d96, nullptr, b->cs)) return fail(r);
+            else if (wsm_tile_start(r->wsm, WS, b->x, b->fg, b->bp, b->p96, b->d96, nullptr, b->cs)) return fail(r);
             r->twsm += now() - t1, r->ntile++;
+            if (fly) tile_run(r, fly);
+            fly = b;
         }
+        if (!q) continue;
         pthread_mutex_lock(&r->mu);
-        if (q) q->st = READ, free(q->x), q->x = nullptr;
-        else b->st = 2;
+        q->st = READ, free(q->x), q->x = nullptr;
         pthread_cond_broadcast(&r->cv);
         pthread_mutex_unlock(&r->mu);
     }
@@ -1069,14 +1083,16 @@ int cmd_sheetink(int argc, char **argv)
     r.nh = (int)mn(r.nw / 3, MAXH), pthread_mutex_init(&r.pm, nullptr), pthread_mutex_init(&r.fm, nullptr), pthread_cond_init(&r.pcv, nullptr), pthread_cond_init(&r.pdone, nullptr);
     r.nc = r.nw + 4, r.q = calloc((size_t)r.nc, sizeof *r.q);
     for (int i = 0; i < r.nc; i++) r.q[i].ct = xm((size_t)(s->T * s->T * s->T));
-    for (int i = 0; i < NTB; i++) {
-        tbuf *b = &r.tb[i];
-        b->x = xm(4 * WS3), b->fg = xm(4 * WS3), b->bp = xm(4 * WH3), b->p96 = xm(4 * WH3), b->d96 = xm(4 * WH3);
-    }
     if (!r.fake) {
         /* as mega wsm's; auto without a set runs the reader as NWC_PREC=f32 NWC_GEMM=bf16 does */
         setenv("NWC_PREC", "auto", 0), setenv("MEGA_UPCM", "1", 0), setenv("NWC_QCAT_WIDE", "1", 0), setenv("NWC_STORE_BF16", "40", 0), setenv("MEGA_BASE", "wsm2", 1);
         mega_set_base(r.wsm);
+    }
+    for (int i = 0; i < NTB; i++) {
+        tbuf *b = &r.tb[i];
+        b->x = nt_host_alloc(4 * WS3), b->fg = nt_host_alloc(4 * WS3), b->bp = xm(4 * WH3), b->p96 = xm(4 * WH3), b->d96 = xm(4 * WH3);
+    }
+    if (!r.fake) {
         tbuf *b = &r.tb[0];
         for (int64_t i = 0; i < WS3; i++) b->x[i] = (float)(i % 7) * .01f - .03f, b->fg[i] = 1;
         const double t0 = now();

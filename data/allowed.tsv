@@ -37,6 +37,11 @@ scroll:PHercMAN5	allowed	non-GP (user 2026-12-19: unlisted until now; already in
 scroll:PHercMANB	allowed	non-GP (user 2026-12-19: unlisted until now; already in bank1 and sr4 pairs)
 scroll:PHercMANBp	allowed	non-GP (user 2026-12-19: unlisted until now; already in bank1 and sr4 pairs)
 scroll:PHercParis3	allowed	non-GP (user 2026-12-19: unlisted until now; already in bank1 and sr4 pairs)
+scan:PHercParis4-dls	excluded	the DLS (Diamond) scans of PHercParis4: not used (user, 2026-12-21); its ESRF scans are fine
+scan:PHercParis3-dls	excluded	the DLS (Diamond) scans of PHercParis3: not used (user, 2026-12-21); its ESRF scans are fine
+scan:PHerc0332-dls	excluded	the DLS (Diamond) scans of PHerc0332: not used (user, 2026-12-21); its ESRF scans are fine
+scan:PHerc1667-dls	excluded	the DLS (Diamond) scans of PHerc1667: not used (user, 2026-12-21); its ESRF scans are fine
+scan:PHerc0172-dls	excluded	the DLS (Diamond) scans of PHerc0172: not used (user, 2026-12-21); its ESRF scans are fine
 # --- the 13 Grand-Prize scrolls: lower two-thirds only (data/reserved.tsv) ---
 scroll:PHerc0125	lower	GP
 scroll:PHerc0191	lower	GP
@@ -65,10 +70,12 @@ labels:atlas15k-allowed	allowed	ATLAS-15k rev fabd0c5 patches with 3DINK_PRIZE_A
 labels:atlas15k-reserved	excluded	ATLAS-15k patches with 3DINK_PRIZE_ALLOWED = false
 labels:teach1667	allowed	scrollprize/PHerc.1667-iteration-1..5 predictions on PHerc1667 surfaces, lifted to 3D (tools/teach25d.py)
 labels:reader-v34	allowed	the published reader-v3 and reader-v4 maps (community models the prize page names) on segments outside the reserved thirds and the dev set, lifted to 3D (tools/readersplat.py)
+labels:canonical-2um	allowed	ink_canonical_2um's maps of the 2.2-2.4 um ESRF scans, brought to the 9 um surface's grid (model:ink-canonical-2um below: a teacher by the user's decision, 2026-12-21). The PHerc0139 boxes p39a/b/c/u were tagged labels:reader-v34 by mistake until then
 labels:synthetic-ink	allowed	tools/synthink.py: ink signal of allowed sources (its items also list each source's own IDs) painted on allowed hosts' supervised no-ink sheet, footprints from allowed human labels
 labels:s3-fibre	pending	scrollprize's published fibre predictions: the model is not documented; ask before relying on them
 model:atlas-mini-h	excluded	trained on unfiltered ATLAS-15k
 model:afv-fiber-9um	excluded	trained on 12 GP scrolls, z unrestricted (not used: user, 2026-12-15)
 model:pherc1667-it1-5	allowed	scrollprize/PHerc.1667-iteration-1..5 (MIT): trained on PHerc1667 segment l_2 only (non-GP); encoder init Kinetics-700 video
 model:pherc1667-it0	pending	scrollprize/PHerc.1667-iteration-0: segments 500p2a, 658, 20250910185200, 20250919125754* (0009B); the scrolls of 658 and 20250910185200 are not stated
-model:ink-canonical-2um	pending	scrollprize/ink_canonical_2um (VC's production ResNet-152 3D, recipe new_canon_autoresearch_recipe): the card names no training data; not used until VC states it
+model:ink-canonical-2um	allowed	scrollprize/ink_canonical_2um (VC's production ResNet-152 3D): a teacher (user, 2026-12-21); its training data is not stated: disclosed with any entry it taught; never run on reserved regions or the scoring sets
+model:hecate	allowed	the team's hecate 2.4 / 9.6 um: a teacher (user, 2026-12-21); its training scrolls are not stated: the same

@@ -53,6 +53,11 @@ A training item is allowed only if every one of these holds:
 
 A source whose provenance can't be shown to meet these is excluded until it can be, except that a scan (CT) is allowed unless the reserved regions disqualify it (user 2026-12-19: build/reserved -r on every box, crop and item).
 
+**DLS scans** (user, 2026-12-21): the Diamond scans of the scrolls first named 1-5 (PHercParis4, PHercParis3, PHerc0332, PHerc1667, PHerc0172) are
+not used, as input or behind a label; the ESRF scans of the same scrolls are fine. Fragments 1-6 have DLS scans only and may be used
+(5 and 6 stay held out). An item cut from such a scan names it: scan:SCROLL-dls, which the filter refuses. A segment first traced
+on one of them (its name carries the scan's date) is fine when the voxels and the ink map come from an ESRF scan.
+
 ## Sources
 
 | source | verdict | why |
@@ -77,7 +82,9 @@ A source whose provenance can't be shown to meet these is excluded until it can 
 | WSM v3 (scrollprize/winding_surface_model_v3) | **allowed** (ruled by the user, 2026-12-21) | no licence or card on its page; goes on from an earlier run whose data we do not know. `mega sheetink`'s default sheet finder |
 | scrollprize/PHerc.1667-iteration-1..5 (2.5D ink, MIT) | **allowed** (as teacher) | trained on PHerc1667 segment l_2 only (model cards and config.json `train_segment: l_2`); PHerc1667 is not a Grand-Prize volume, so it has no reserved region; encoder initialised from Kinetics-700 video weights |
 | scrollprize/PHerc.1667-iteration-0 | pending | cross-segment baseline on 500p2a + 658 + 20250910185200 + 20250919125754* (the last is PHerc0009B, non-GP); the cards don't name the scrolls of 658 and 20250910185200: not used until they're known |
-| scrollprize/ink_canonical_2um (ResNet-152 3D, VC's production ink model) | pending | the card (and config.json: enc, size, pred_shape, with_norm, total_steps only) names no training segments; VC runs it over every scroll's segments (the S3 `new_canon_autoresearch_recipe` predictions), so it may have seen Grand-Prize data; not a named exception; not used, nor its published predictions, until VC states its training set |
+| scrollprize/ink_canonical_2um (ResNet-152 3D, VC's production ink model) | **allowed as a teacher** (ruled by the user, 2026-12-21; pending before) | a model of the Vesuvius Challenge team. Not known: the card and config.json name no training segments, and VC runs it over every scroll's segments, so it may have seen Grand-Prize data. We run it only outside the reserved regions and off the scoring sets; if weights taught by it enter the entry, the entry says so, and says what is not known |
+| ink_canonical_2um's published maps (labels:canonical-2um) | allowed as labels (the same ruling) | on surfaces outside the reserved thirds, the dev set and the scoring sets. The PHerc0139 boxes of 2026-12-20 hold them; they were tagged labels:reader-v34 by mistake until 2026-12-21 |
+| hecate (2.4 and 9.6 um, 3D ink) | **allowed as a teacher** (ruled by the user, 2026-12-21) | a model of the team; its training scrolls are not stated. The same limits and the same disclosure |
 
 ### qual's AutomatedFiberVolumes
 

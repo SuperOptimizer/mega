@@ -42,6 +42,31 @@ def volume(p, hurt=None):   # hurt (z y x side): other voxels everywhere outside
                         r = full[cz*128+z][cy*128+y][cx*128:cx*128+128]; o = (z*128+y)*128; b[o:o+len(r)] = r
                 if any(b):
                     f = "%s/%d/%d/%d" % (p, cz, cy, cx); os.makedirs(os.path.dirname(f), exist_ok=True); open(f, "wb").write(b)
+def crc32c(b, T=[]):
+    if not T:
+        for i in range(256):
+            for _ in range(8): i = i >> 1 ^ (0x82f63b78 if i & 1 else 0)
+            T.append(i)
+    c = 0xffffffff
+    for x in b: c = T[(c ^ x) & 255] ^ c >> 8
+    return c ^ 0xffffffff
+def sharded(p, q, codec=(), hurt=False):   # q: the array p as a v3 one, shards of 256^3 holding plain chunks of 64^3
+    os.makedirs(q); W, w = 256, 64
+    cf = dict(chunk_shape=[w]*3, codecs=[{"name": "bytes"}, *codec], index_codecs=[{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}], index_location="end")
+    json.dump(dict(shape=sh, data_type="uint8", chunk_grid={"name": "regular", "configuration": {"chunk_shape": [W]*3}}, chunk_key_encoding={"name": "default", "configuration": {"separator": "/"}},
+                   fill_value=0, codecs=[{"name": "sharding_indexed", "configuration": cf}], attributes={}, zarr_format=3, node_type="array"), open(q + "/zarr.json", "w"), indent=2)
+    raw = {}
+    for cz in range(-(-sh[0]//W)):
+        for cy in range(-(-sh[1]//W)):
+            for cx in range(-(-sh[2]//W)):
+                body = bytearray(); ix = bytearray()
+                for i in range(64):
+                    g = (cz*4 + i//16, cy*4 + i//4 % 4, cx*4 + i % 4); k = tuple(e//2 for e in g); f = "%s/%d/%d/%d" % (p, *k)
+                    if k not in raw: raw[k] = open(f, "rb").read() if os.path.exists(f) else None
+                    b = raw[k] and b"".join(raw[k][((g[0]%2*w + z)*128 + g[1]%2*w + y)*128 + g[2]%2*w:][:w] for z in range(w) for y in range(w))
+                    if b and any(b): ix += len(body).to_bytes(8, "little") + len(b).to_bytes(8, "little"); body += b
+                    else: ix += b"\xff"*16
+                if body: f = "%s/c/%d/%d/%d" % (q, cz, cy, cx); os.makedirs(os.path.dirname(f), exist_ok=True); open(f, "wb").write(body + ix + (crc32c(ix) ^ hurt).to_bytes(4, "little"))
 def cmd(z, o, *a): return [M, "sheetink", "none", "none", z, o, "--umb", "%d,%d" % (uy, ux), "--minarea", "800", *a]
 def run(z, o, *a, ok=True):
     r = subprocess.run(cmd(z, o, *a), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -79,15 +104,25 @@ for C, G in ((224, 96), (192, 128)):
     check(t + " killed %d times, then = whole" % kills, kills > 1 and pr.returncode == 0 and files(d + "k") == ref)
     check(t + " another run's directory refused", run(v, d + "w", *A, "--ink", "3,1", ok=False).returncode != 0)
     class H(http.server.SimpleHTTPRequestHandler):
-        n = 0
+        n = ranged = 0
         def log_message(self, *a): pass
         def do_GET(self):
             H.n += 1
             if H.n % 7 == 3 and not self.path.endswith(".zarray") and "999999" not in self.path: return self.send_error(503)
-            super().do_GET()
+            g = self.headers.get("Range"); f = self.translate_path(self.path)
+            if not g or not os.path.isfile(f): return super().do_GET()
+            a, e = g[6:].split("-"); n = os.path.getsize(f); a, e = (int(a), int(e)) if a else (n - int(e), n - 1); H.ranged += 1
+            self.send_response(206); self.send_header("Content-Range", "bytes %d-%d/%d" % (a, e, n)); self.send_header("Content-Length", str(e - a + 1)); self.end_headers()
+            fh = open(f, "rb"); fh.seek(a); self.wfile.write(fh.read(e - a + 1)); fh.close()
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(H, directory=D)); threading.Thread(target=srv.serve_forever, daemon=True).start()
     run("http://127.0.0.1:%d/ct.zarr" % srv.server_port, d + "h", *A)
-    run("http://127.0.0.1:%d/ct.zarr" % srv.server_port, d + "e", *A, "--lattice", "body"); run(v, d + "el", *A, "--lattice", "body"); srv.shutdown()
+    run("http://127.0.0.1:%d/ct.zarr" % srv.server_port, d + "e", *A, "--lattice", "body"); run(v, d + "el", *A, "--lattice", "body")
+    q = D + "/sh.zarr"; sharded(v, q); sharded(v, D + "/bad.zarr", hurt=True); u = "http://127.0.0.1:%d/" % srv.server_port; run(u + "sh.zarr", d + "v3", *A); srv3 = files(d + "v3") == ref and H.ranged > 50
+    sharded(v, D + "/lossy.zarr", codec=[{"name": "vc-delta3d", "configuration": {"predictor": "fast", "quant": 4}}])
+    rb, rl = run(u + "bad.zarr", d + "v3b", *A, ok=False), run(u + "lossy.zarr", d + "v3l", *A, ok=False); srv.shutdown()
+    left = [f for r_, _, fs in os.walk(d + "v3/ct-cache-0-1") for f in fs if f not in (".zarray", "url.txt") and not f.startswith("curl")]
+    check(t + " a sharded copy over HTTP = local, cache emptied", srv3 and not left, str((H.ranged, left[:3])))
+    check(t + " a damaged shard index, a lossy copy: refused", rb.returncode != 0 and b"damaged" in rb.stdout and rl.returncode != 0 and b"lossy" in rl.stdout)
     run(v, d + "t4", *A, "--tiles", "4"); q4 = rep(d + "t4")
     check(t + " four tiles a crop: half the tiles, most of the ink", q4["wsm_tiles"] * 2 == R["wsm_tiles"] and q4["voxels_predicted"] > .8 * R["voxels_predicted"], str((q4["wsm_tiles"], q4["voxels_predicted"], q4["sheets"])))
     run(v, d + "k0", *A, "--ink", "9,9", "--cap", "0"); run(v, d + "k1", *A, "--ink", "9,9", "--cap", "1"); run(v, d + "k2", *A, "--ink", "30,2", "--cap", "1"); k0, k1, k2 = (rep(d + "k%d" % i)["voxels_predicted"] for i in range(3))

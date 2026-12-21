@@ -41,6 +41,10 @@ typedef struct {
     int http, absent;
     char url[1024], cache[1100], sep;
     int64_t cch[3], cnc[3];
+    int shd;                            /* a sharded v3 level: cch are its shards' inner chunks, each fetched by its byte range */
+    int64_t sm[3], sn[3];               /* the inner chunks in a shard and the shards, an axis */
+    uint64_t **six;                     /* the shards' indices (offset, bytes a chunk), as they are needed; NOSHARD: the server has none */
+    pthread_mutex_t ixmu;
     pthread_t fth[FT];
     int64_t fnext, ftake;               /* the next row to give a thread; the next to take its chunks */
     uint8_t *fdone;                     /* rows fetched, in any order; frow: all below it */
