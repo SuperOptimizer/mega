@@ -227,14 +227,14 @@ int wsm_tile_in(const uint8_t *u, int64_t S, int vin, float *x, float *fg, uint8
     return 1;
 }
 /* one step of WSM v2 (mega_set_base done; the checkpoint loaded on the first) on it: the outputs wsm_tile_out takes, q96 (or null) Q's mean */
-int wsm_tile_run(const char *ckpt, int64_t S, const float *x, const float *fg, float *bp, float *p96, float *d96, float *q96, float cs[2])
+static int wsm_tile_go(const char *ckpt, int64_t S, const float *x, const float *fg, float *bp, float *p96, float *d96, float *q96, float cs[2], int wait)
 {
     static int loaded;
     const int64_t H = S / 2;
     nt_step_begin();
     nt h[RESENC_MAXH];
-    resenc_forward(&RESENC_DINO_GUIDED, nt_input(NT_F32, 5, (int64_t[]){1, 1, S, S, S}, x), h);
-    nt fgt = nt_input(NT_F32, 5, (int64_t[]){1, 1, S, S, S}, fg), bd, Q, ph96, dph, phic, ct;
+    resenc_forward(&RESENC_DINO_GUIDED, nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, S, S, S}, x), h);
+    nt fgt = nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, S, S, S}, fg), bd, Q, ph96, dph, phic, ct;
     mega_wsm_heads(fgt, &bd, &Q, &ph96, &dph, &phic, &ct);
     if (!loaded) {
         if (wsm_load_torch(ckpt)) return 1;
@@ -246,8 +246,17 @@ int wsm_tile_run(const char *ckpt, int64_t S, const float *x, const float *fg, f
         nt cnt = nt_avg_pool(fgt, k2, k2, nullptr);
         nt_out(nt_div(nt_avg_pool(nt_mul(Q, fgt), k2, k2, nullptr), nt_max(cnt, nt_full(NT_F32, 5, (int64_t[]){1, 1, H, H, H}, 1e-6))), q96);
     }
-    nt_step_end();
+    if (wait) nt_step_end();
+    else nt_step_end_async();
     return 0;
+}
+int wsm_tile_run(const char *ckpt, int64_t S, const float *x, const float *fg, float *bp, float *p96, float *d96, float *q96, float cs[2])
+{
+    return wsm_tile_go(ckpt, S, x, fg, bp, p96, d96, q96, cs, 1);
+}
+int wsm_tile_start(const char *ckpt, int64_t S, const float *x, const float *fg, float *bp, float *p96, float *d96, float *q96, float cs[2])
+{
+    return wsm_tile_go(ckpt, S, x, fg, bp, p96, d96, q96, cs, 0);
 }
 /* p96 the phase in turns (p16 or null: x 2048, clamped to +-15.9 turns), b96 the band as u8 */
 void wsm_tile_out(int64_t S, const float *bp, float *p96, const float *d96, const float cs[2], uint8_t *b96, int16_t *p16)
@@ -465,7 +474,7 @@ static int cmd_wsm(int argc, char **argv)
     pthread_mutex_init(&r.mu, nullptr), pthread_cond_init(&r.cv, nullptr);
     for (int k = 0; k < WT_SLOTS; k++) {
         wt_slot *w = &r.s[k];
-        w->u = malloc((size_t)S3), w->b96 = malloc((size_t)H3), w->f96 = malloc((size_t)H3), w->x = malloc(sizeof(float) * (size_t)S3), w->fg = malloc(sizeof(float) * (size_t)S3);
+        w->u = malloc((size_t)S3), w->b96 = malloc((size_t)H3), w->f96 = malloc((size_t)H3), w->x = nt_host_alloc(sizeof(float) * (size_t)S3), w->fg = nt_host_alloc(sizeof(float) * (size_t)S3);
         w->bp = malloc(sizeof(float) * (size_t)H3), w->p96 = malloc(sizeof(float) * (size_t)H3), w->d96 = malloc(sizeof(float) * (size_t)H3);
         w->q96 = wq ? malloc(sizeof(float) * 5 * (size_t)H3) : nullptr;
     }
@@ -473,16 +482,20 @@ static int cmd_wsm(int argc, char **argv)
     pthread_t rt, wt;
     if (pthread_create(&rt, nullptr, wt_read, &r)) return fprintf(stderr, "mega wsm: no thread\n"), 1;
     if (pthread_create(&wt, nullptr, wt_write, &r)) return fprintf(stderr, "mega wsm: no thread\n"), 1;
+    wt_slot *fly = nullptr;
     for (int k = 0;; k = (k + 1) % WT_SLOTS) {
         wt_slot *w = &r.s[k];
         if (!wt_to(&r, w, 1)) break;
         const int kind = w->kind;
-        if (!kind) {
-            if (wsm_tile_run(argv[2], S, w->x, w->fg, w->bp, w->p96, w->d96, wq ? w->q96 : nullptr, w->cs)) return 1;
-        }
-        wt_set(&r, w, 2);
+        if (!kind) {   /* (a tile's outputs are there once the next one is launched; the slots go on in order, a slot late) */
+            if (wsm_tile_start(argv[2], S, w->x, w->fg, w->bp, w->p96, w->d96, wq ? w->q96 : nullptr, w->cs)) return 1;
+        } else nt_sync();
+        if (fly) wt_set(&r, fly, 2);
+        fly = kind ? nullptr : w;
+        if (kind) wt_set(&r, w, 2);
         if (kind == 2) break;
     }
+    if (fly) nt_sync(), wt_set(&r, fly, 2);
     pthread_join(rt, nullptr), pthread_join(wt, nullptr);
     const int64_t nrun = r.nrun, nkeep = r.nkeep, nskip = r.nskip;
     const double tread = r.tread;
@@ -495,7 +508,7 @@ static int cmd_wsm(int argc, char **argv)
     free(crop), free(list);
     for (int k = 0; k < WT_SLOTS; k++) {
         wt_slot *w = &r.s[k];
-        free(w->u), free(w->b96), free(w->f96), free(w->x), free(w->fg), free(w->bp), free(w->p96), free(w->d96), free(w->q96);
+        free(w->u), free(w->b96), free(w->f96), nt_host_free(w->x), nt_host_free(w->fg), free(w->bp), free(w->p96), free(w->d96), free(w->q96);
     }
     return 0;
 }
