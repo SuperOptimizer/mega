@@ -1,14 +1,19 @@
 #!/bin/sh
 # sheetink.sh ZARR|URL OUTDIR UMBILICUS [Z0 Z1] [mega sheetink's options]: 3D ink over a scan or a z range of it, on one GPU.
 #   ZARR|URL    one level of a scan of 7 to 10 um (.../scan.zarr/0), a local array or its http(s) address
-#   UMBILICUS   Y,X, or a file of points: "z y x" lines or the challenge's umbilicus json, in that level's voxels
+#   UMBILICUS   Y,X, or a file of points: "z y x" lines or the challenge's umbilicus json, in that level's voxels;
+#               -: data/umbilicus's file for the scroll that ZARR names (its README says which scrolls)
 #   VOXEL=9.362 the voxel size in um, when the name does not say (-9.362um-); MODELS=dir holds wsm2-enc.pt.zst and reader-v4.pth
 #   FAST=0      WSM's encoder and the reader in bf16; else both nets are in 8 bits, the reader taking eight sheets of a crop at a time
 # Every crop is at most 2.5 mm a side and is worked on alone; crops meet only in the output's weighted mean (src/sheetink.c). The same command
 # goes on after an interruption. OUTDIR/ink.zarr: 0 not predicted, else 1 + 254 x the ink's probability.
 set -eu
-[ $# -ge 3 ] || { sed -n '2,9s/^# \{0,1\}//p' "$0"; exit 2; }
+[ $# -ge 3 ] || { sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 2; }
 D=$(cd "$(dirname "$0")" && pwd) Z=$1 O=$2 U=$3; shift 3
+if [ "$U" = - ]; then   # (points in the 9 um volume's level 0)
+    S=$(printf %s "$Z" | grep -o 'PHerc[0-9]\{4\}' | head -n 1) || true; U=$D/data/umbilicus/$S.txt
+    [ -n "$S" ] && [ -s "$U" ] || { echo "sheetink.sh: no umbilicus here for ${S:-this scan}: give the challenge's file" >&2; exit 2; }
+fi
 case ${1:-} in [0-9]*) set -- --z "$@" ;; esac
 V=${VOXEL:-$(printf %s "$Z" | sed -n 's/.*[-_]\([0-9][0-9.]*\)um.*/\1/p')}
 [ -n "$V" ] || { echo "sheetink.sh: no voxel size in the name: set VOXEL (um)" >&2; exit 2; }

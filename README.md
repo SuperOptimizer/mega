@@ -53,7 +53,8 @@ one point a line:
     10100 5180 5940
 
 A point every 500 slices or so, closer where the centre moves; linear between points, flat beyond the first and the last. A point outside
-the scan is refused, one that stands far off both its neighbours is warned of.
+the scan is refused, one that stands far off both its neighbours is warned of. `-` takes our file for the scroll (`data/umbilicus/`: the six
+Grand Prize scrolls the challenge publishes none for, and PHerc0211 corrected; placed from the CT alone).
 
 ## Reserved-region check
 
