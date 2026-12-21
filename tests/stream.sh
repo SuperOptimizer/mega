@@ -109,9 +109,18 @@ for i, (sh, ch, sep, T) in enumerate([([517, 390, 333], 128, "/", 64), ([420, 30
     check(t + " killed %d times, then = whole" % kills, kills > 0 and pr.returncode == 0 and ink(o, sh) == ref and maps(o) == [w, c, l])
     # http: errors now and then; then a server that stops
     class H(http.server.SimpleHTTPRequestHandler):
-        n = 0; dead = False
+        n = 0; dead = False; lists = True
         def log_message(self, *a): pass
         def do_GET(self):
+            if self.path.startswith("/?list-type=2"):          # (S3's listing, 40 a page)
+                from urllib.parse import urlparse, parse_qs
+                q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+                if not H.lists: return self.send_error(404)
+                ks = sorted(k for k in (os.path.relpath(r_ + "/" + f, D) for r_, _, fs in os.walk(D + "/" + q["prefix"].split("/")[0]) for f in fs)
+                            if k.startswith(q["prefix"]) and k > q.get("start-after", ""))
+                b = ("<?xml?><ListBucketResult><IsTruncated>%s</IsTruncated>" % ("true" if len(ks) > 40 else "false") + "".join(
+                     "<Contents><Key>%s</Key><Size>%d</Size></Contents>" % (k, os.path.getsize(D + "/" + k)) for k in ks[:40]) + "</ListBucketResult>").encode()
+                self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b); return
             H.n += 1
             if random.random() < 0.1: time.sleep(0.3)      # (chunks land out of order)
             if H.dead or (H.n % 7 == 3 and not self.path.endswith(".zarray") and "999999" not in self.path): return self.send_error(503)
@@ -145,6 +154,25 @@ for i, (sh, ch, sep, T) in enumerate([([517, 390, 333], 128, "/", 64), ([420, 30
     check(t + " a chunk removed too soon stops the run", r.returncode != 0 and b" is removed " in r.stdout, r.stdout.decode()[-300:])
     r = run(ck, u, d + "l4", "--stream", "--tile", T, env=dict(late, MEGA_TEST_UNORDERED="1", MEGA_TEST_UNCHECKED="1", MEGA_TEST_EARLYDROP="1"))
     check(t + " the release build has none of these switches", ink(d + "l4", sh) == ref)
+    # a local copy against the source's listing
+    cp = z.replace("ct", "copy"); shutil.copytree(z, cp)
+    src = lambda o, *a: run(ck, cp, d + o, "--stream", "--tile", T, *a, ok=False)
+    r = src("c0", "--source", u)
+    check(t + " a whole copy passes --source", r.returncode == 0 and b"has the source's" in r.stdout and b"same sizes" in r.stdout, r.stdout.decode()[-300:])
+    fs = sorted(os.path.join(r_, f) for r_, _, f_ in os.walk(cp) for f in f_ if not f.startswith("."))
+    vic = [f for f in fs if os.path.relpath(f, cp).replace("/", ".").startswith("%d." % (256//ch))][3]
+    keep = open(vic, "rb").read(); os.unlink(vic)
+    r = src("c1", "--source", u)
+    check(t + " a copy lacking a chunk is refused", r.returncode != 0 and b"1 chunks missing" in r.stdout and not os.path.exists(d + "c1/layers.u8"), r.stdout.decode()[-300:])
+    check(t + " ... not when told to go on", src("c2", "--source", u, "--allow-mismatch").returncode == 0)
+    far = (256//ch)*ch - 2*int(T)                                # (no window of this range reaches the lost chunk)
+    check(t + " ... nor in a z-range clear of it", src("c3", "--source", u, "--z", "0", str(min(far, 128))).returncode == 0)
+    r = src("c4"); miss = (-(-sh[0]//ch))*(-(-sh[1]//ch))*(-(-sh[2]//ch)) - len(fs) + 1
+    check(t + " without a source, one warning with the count", r.returncode == 0 and r.stdout.count(b"WARNING: %d of the" % miss) == 1, r.stdout.decode()[:400])
+    open(vic, "wb").write(keep[:-1]); r = src("c5", "--source", u)
+    check(t + " a cut-off chunk is refused", r.returncode != 0 and b"1 of another size" in r.stdout, r.stdout.decode()[-300:])
+    open(vic, "wb").write(keep); H.lists = False; r = src("c6", "--source", u); H.lists = True
+    check(t + " a source without a listing: the warning", r.returncode == 0 and b"gives no listing" in r.stdout)
     # a server that dies on the way: the run fails, no zeros written for what it could not read; then goes on
     H.dead = False; H.n = 0; o = d + "hd"; stop = 60
     get = H.do_GET

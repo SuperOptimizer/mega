@@ -574,6 +574,105 @@ static void http_forget(strm *s)   /* the cache as if empty (a new pass) */
     s->dbytes = 0;
 }
 
+/* ---- a local copy: a chunk with no file reads as zeros, which is right only if the scan has none there ---- */
+/* the bucket's (S3) list of the chunks of layer z of URL: their sizes into sz [cy cx] (-1 not there); 0, 1 no listing to be had, -1 failed on the way */
+static int list_layer(const char *url, char sep, int64_t z, const int64_t cn[3], int64_t *sz)
+{
+    const char *h = strstr(url, "://"), *k = h ? strchr(h + 3, '/') : nullptr;
+    if (!k || strpbrk(url, "'\"\\ \n&?")) return 1;
+    char pre[1100], after[1200] = "", cmd[4096];
+    snprintf(pre, sizeof pre, "%s/%lld%c", k + 1, (long long)z, sep);
+    for (int64_t i = 0; i < cn[1] * cn[2]; i++) sz[i] = -1;
+    const size_t cap = 4 << 20;
+    char *b = malloc(cap);
+    int res = 1;
+    for (int page = 0; res == 1; page++) {
+        snprintf(cmd, sizeof cmd, "curl -s --retry 5 --max-time 120 '%.*s/?list-type=2&prefix=%s%s%s'", (int)(k - url), url, pre, *after ? "&start-after=" : "", after);
+        FILE *f = popen(cmd, "r");
+        if (!f) break;
+        const size_t n = fread(b, 1, cap - 1, f);
+        b[n] = 0;
+        if (pclose(f) || !strstr(b, "<ListBucketResult") || !strstr(b, "</ListBucketResult>")) { res = page ? -1 : 1; break; }
+        for (const char *q = b; (q = strstr(q, "<Key>"));) {
+            q += 5;
+            const char *e = strstr(q, "</Key>"), *zs = e ? strstr(e, "<Size>") : nullptr;
+            if (!zs || e - q >= (long)sizeof after) break;
+            snprintf(after, sizeof after, "%.*s", (int)(e - q), q);
+            long long y, x;
+            char c;
+            if (!strncmp(after, pre, strlen(pre)) && sscanf(after + strlen(pre), "%lld%c%lld", &y, &c, &x) == 3 && y >= 0 && y < cn[1] && x >= 0 && x < cn[2])
+                sz[y * cn[2] + x] = atoll(zs + 6);
+        }
+        if (!strstr(b, "<IsTruncated>true")) res = 0;
+    }
+    free(b);
+    return res;
+}
+static int slurp(const char *cmd_or_path, int cmd, char *b, size_t n)
+{
+    FILE *f = cmd ? popen(cmd_or_path, "r") : fopen(cmd_or_path, "r");
+    if (!f) return -1;
+    b[fread(b, 1, n - 1, f)] = 0;
+    return cmd ? pclose(f) : fclose(f);
+}
+/* the local zarr's chunks under voxels [z0, z1) against URL's listing: names, and sizes when the two arrays' .zarray agree byte for byte
+   (a copy coded otherwise has its own). 0 go on, -1 refuse */
+static int check_copy(nt_arr *a, const char *zarr, const char *url, const int64_t sh[3], int64_t z0, int64_t z1, int force)
+{
+    int64_t ch[3], cn[3];
+    char p[1300], js[8192], rj[8192] = "", u[1024] = "";
+    snprintf(p, sizeof p, "%s/.zarray", zarr);
+    if (slurp(p, 0, js, sizeof js)) return fprintf(stderr, "mega infer: WARNING: %s has no .zarray (not a v2 array): not checked for missing chunks, which would read as no papyrus\n", zarr), 0;
+    nt_arr_chunks(a, ch);
+    for (int k = 0; k < 3; k++) cn[k] = (sh[k] + ch[k] - 1) / ch[k];
+    const char *d = strstr(js, "\"dimension_separator\"");
+    const char sep = d && strstr(d, "\"/\"") && strstr(d, "\"/\"") - d < 32 ? '/' : '.';
+    char rsep = sep;
+    int same = 0, listed = url != nullptr;
+    if (url) {
+        snprintf(u, sizeof u, "%s", url);
+        for (size_t n = strlen(u); n && u[n - 1] == '/';) u[--n] = 0;
+        snprintf(p, sizeof p, "curl -s -f --retry 5 '%s/.zarray'", u);
+        if (strpbrk(u, "'\"\\ \n&?") || slurp(p, 1, rj, sizeof rj)) return fprintf(stderr, "mega infer: --source %s: no .zarray there\n", url), force ? 0 : -1;
+        same = !strcmp(js, rj);
+        d = strstr(rj, "\"dimension_separator\"");
+        rsep = d && strstr(d, "\"/\"") && strstr(d, "\"/\"") - d < 32 ? '/' : '.';
+        /* (the chunk grid must be one: a layer's names mean the same) */
+        long long v[6] = {0};
+        const char *x = strstr(rj, "\"shape\""), *y = strstr(rj, "\"chunks\"");
+        if (!x || !y || sscanf(strchr(x, ':'), ": [ %lld , %lld , %lld", &v[0], &v[1], &v[2]) != 3 || sscanf(strchr(y, ':'), ": [ %lld , %lld , %lld", &v[3], &v[4], &v[5]) != 3 ||
+            v[0] != sh[0] || v[1] != sh[1] || v[2] != sh[2] || v[3] != ch[0] || v[4] != ch[1] || v[5] != ch[2])
+            return fprintf(stderr, "mega infer: --source %s: another shape or chunk size than %s\n", url, zarr), force ? 0 : -1;
+    }
+    int64_t *sz = malloc(sizeof *sz * (size_t)(cn[1] * cn[2])), nmiss = 0, lack = 0, extra = 0, diff = 0, tot = 0;
+    char first[128] = "";
+    for (int64_t z = z0 / ch[0]; z <= (z1 - 1) / ch[0]; z++) {
+        const int l = listed ? list_layer(u, rsep, z, cn, sz) : 1;
+        if (l < 0 && !force) return free(sz), fprintf(stderr, "mega infer: --source %s: the listing broke off at chunk layer %lld\n", url, (long long)z), -1;
+        if (l) listed = 0;
+        for (int64_t i = 0; i < cn[1] * cn[2]; i++, tot++) {
+            struct stat st;
+            snprintf(p, sizeof p, "%s/%lld%c%lld%c%lld", zarr, (long long)z, sep, (long long)(i / cn[2]), sep, (long long)(i % cn[2]));
+            const int64_t n = stat(p, &st) ? -1 : (int64_t)st.st_size;
+            nmiss += n < 0;
+            if (!listed) continue;
+            const int bad = n < 0 && sz[i] >= 0 ? 1 : n >= 0 && sz[i] < 0 ? 2 : same && n != sz[i] ? 3 : 0;
+            lack += bad == 1, extra += bad == 2, diff += bad == 3;
+            if (bad && !*first) snprintf(first, sizeof first, "%s", p + strlen(zarr) + 1);
+        }
+    }
+    free(sz);
+    if (!listed) {
+        fprintf(stderr, "mega infer: WARNING: %lld of the %lld chunks under this z-range have no file in %s and will be read as no papyrus. %s\n", (long long)nmiss, (long long)tot, zarr,
+                url ? "--source gives no listing, so an incomplete copy cannot be told from a complete one" : "If the copy could be incomplete, --source URL checks it against the bucket");
+        return 0;
+    }
+    if (!(lack + extra + diff)) return printf("mega infer: the local copy has the source's %lld chunks of this z-range%s\n", (long long)(tot - nmiss), same ? ", of the same sizes" : " (coded otherwise: sizes not compared)"), 0;
+    fprintf(stderr, "mega infer: %s is not the source's copy in this z-range: %lld chunks missing, %lld the source does not have, %lld of another size (first: %s)%s\n", zarr, (long long)lack,
+            (long long)extra, (long long)diff, first, force ? "; going on (--allow-mismatch)" : "; --allow-mismatch runs it all the same");
+    return force ? 0 : -1;
+}
+
 /* ---- one pass: the unfinished chunk layers [c0, c1) ---- */
 static int64_t pass(strm *s, const char *ckpt, nt_arr *a, int64_t c0, int64_t c1, int64_t *nwin)
 {
@@ -686,7 +785,8 @@ static int open_map(const strm *s, const char *nm, int64_t n)
 
 int infer_stream(int argc, char **argv)
 {
-    const char *ckpt = argv[2], *zarr = argv[3], *cache = nullptr;
+    const char *ckpt = argv[2], *zarr = argv[3], *cache = nullptr, *source = nullptr;
+    int force = 0;
     static strm s;
     int64_t Z0 = 0, Z1 = INT64_MAX, si = 0, sn = 1;
     double step = 0.75;
@@ -699,8 +799,10 @@ int infer_stream(int argc, char **argv)
         else if (!strcmp(argv[i], "--step") && i + 1 < argc) step = atof(argv[++i]);
         else if (!strcmp(argv[i], "--volcomp") && i + 1 < argc) s.vq = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--cache") && i + 1 < argc) cache = argv[++i];
+        else if (!strcmp(argv[i], "--source") && i + 1 < argc) source = argv[++i];
+        else if (!strcmp(argv[i], "--allow-mismatch")) force = 1;
         else if (!strcmp(argv[i], "--dry")) s.dry = 1;
-        else return fprintf(stderr, "mega infer --stream: unknown %s (--z Z0 Z1, --slab I/N, --tile, --step, --volcomp Q, --cache DIR, --dry)\n", argv[i]), 2;
+        else return fprintf(stderr, "mega infer --stream: unknown %s (--z Z0 Z1, --slab I/N, --tile, --step, --volcomp Q, --cache DIR, --source URL, --allow-mismatch, --dry)\n", argv[i]), 2;
     }
     if (sn < 1 || si < 0 || si >= sn || s.T < 64 || step <= 0 || step > 1) return fprintf(stderr, "mega infer --stream: bad --slab, --tile or --step\n"), 2;
     snprintf(s.dir, sizeof s.dir, "%s", argv[4]);
@@ -735,6 +837,12 @@ int infer_stream(int argc, char **argv)
     if (Z0 >= Z1) return fprintf(stderr, "mega infer --stream: empty z-range\n"), 2;
     const int64_t ca = Z0 / C, cb = (Z1 + C - 1) / C, c0 = ca + (cb - ca) * si / sn, c1 = ca + (cb - ca) * (si + 1) / sn;   /* (whole chunks, outwards) */
     if (c0 >= c1) return fprintf(stderr, "mega infer --stream: slab %lld/%lld is empty\n", (long long)si, (long long)sn), 2;
+    if (!s.http) {
+        int64_t lo = 0, hi = s.ng[0];   /* (the window layers that touch it reach outside) */
+        while (s.pos[0][lo] + s.T <= c0 * C) lo++;
+        while (s.pos[0][hi - 1] >= mn(c1 * C, s.sh[0])) hi--;
+        if (check_copy(a, zarr, source, s.sh, s.pos[0][lo], s.pos[0][hi - 1] + s.T, force)) return 1;
+    }
     mega_set_base(ckpt);
     const char *e1 = getenv("MEGA_SCANNORM");
     if (s.http && ((e1 && !strcmp(e1, "1")) || scanstat_field_on())) {   /* (scanstat.c reads 8^3 boxes of 64^3: their chunks first) */

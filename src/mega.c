@@ -411,7 +411,7 @@ static int cmd_infer(int argc, char **argv)
     for (int i = 5; i < argc; i++)
         if (!strcmp(argv[i], "--stream")) return infer_stream(argc, argv);
     if (argc < 5) return fprintf(stderr, "usage: mega infer CKPT ZARR OUTDIR [--box Z Y X DZ DY DX] [--tile T] [--step F] [--qmatch REF] [--wins FILE [--keep FILE]]\n"
-                                 "       mega infer CKPT ZARR|URL OUTDIR --stream [--z Z0 Z1] [--slab I/N] [--tile T] [--step F] [--volcomp Q] [--cache DIR] [--dry]   (src/stream.c)\n"), 2;
+                                 "       mega infer CKPT ZARR|URL OUTDIR --stream [--z Z0 Z1] [--slab I/N] [--tile T] [--step F] [--volcomp Q] [--cache DIR] [--source URL [--allow-mismatch]] [--dry]   (src/stream.c)\n"), 2;
     nt_arr *a = nt_arr_open(argv[3]);
     if (!a) return fprintf(stderr, "mega: %s: %s\n", argv[3], nt_data_error()), 1;
     int64_t o[3] = {0, 0, 0}, n[3], T = 256;
