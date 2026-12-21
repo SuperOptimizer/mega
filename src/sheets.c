@@ -502,7 +502,7 @@ static int finish(sheets_work *w, const uint8_t *ct, const frame *f, float *h, u
         } else fa[i] = pk[i] + 3;
         if (m2[i]) w->sel[nm++] = top - low;
     }
-    out->con = nm ? median(w->sel, nm) : 0;
+    out->con = nm ? median(w->sel, nm) : 0, out->cap = nullptr;
     float *mv = w->d, *face = xm(sizeof(float) * (size_t)C2);
     smoothfield(w, pk, m2, mv), smoothfield(w, fa, m2, face);
     if (w->c.snap)
