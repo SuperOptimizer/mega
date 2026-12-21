@@ -35,5 +35,8 @@ perfect spiral and unroll it. Python (numpy, scipy; pypardiso, libigl, pyamg for
 - **Whole scroll:** slabs.py (phisolve slab by slab, resumable, joined without a step in z), seams.py (do traced fibres cross the joints as well as they run inside a slab?),
   smap (a solve as the map of a perfect spiral), page (a flat 3-D page of a few turns, moved onto the sheet's inner face). Base: `uw sync --circ --whole`, CT directions `WN=12 KT=0.05`, no ridge
   rows (`SHEETS=`): on the test box they cost turns and drift.
+  **Pinning alone is not enough:** free slabs settle on different turn counts where they overlap, and the pinned slab between them takes the difference as a slant (V fibres off by over 1/4 turn over 48
+  voxels: 30.7% against 19.1% in a free slab; seams.py does not see it). Three sweeps of windows shifted by half a slab, each started from the current whole (phisolve `INIT= WARM=1 NIT=2 RTOL=2e-5`, `PIN=` at
+  its ends), bring it to 19.6%, tested on three slabs. slabs.py does not do the sweeps yet.
 - **Empty gaps:** ctvoids; phisolve `VOID= KV= VC=`. Scaling down the sync's steps where they gain over a turn across a gap changes nothing; trusting them less in gaps is worse. A cap on S itself is untested.
 - trust: a map of where a solve may slip. Does not work: AUC 0.6 against traced fibres, no better than the wrap spacing alone.
