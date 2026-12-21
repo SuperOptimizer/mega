@@ -5,19 +5,23 @@ Paris 4 held-out box b0 at 68 68 68), the original checkpoint's ema_model loaded
 dec_y24, dec_y48, dec_y96, dec_feat (the decoder's outputs) and the heads' outputs (band logits, Q, phi_96, phasor_delta_96, phi_192),
 for mega's WSM net check (`mega wsmref`)."""
 import os, sys
-import numpy as np, torch, zarr
+import numpy as np, torch
 S_ = os.environ.get("WSM_SRC", "/data/mega/wsm2/src78180bea")
 sys.path[:0] = [S_ + "/vesuvius/src", S_ + "/dinovol"]
 from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasV9Model
-from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import standardise
+try: from vesuvius.neural_tracing.winding_models.atlas_surface.model import normalize_ct   # (villa 4aedfb258 on; needs its vc_reader)
+except ImportError:
+    from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import standardise; normalize_ct = None
 out = sys.argv[1]; os.makedirs(out, exist_ok=True)
 zp, z0, y0, x0 = (sys.argv[2], *map(int, sys.argv[3:6])) if len(sys.argv) > 5 else ("/data/mega/p4h/b0/vol9.zarr", 68, 68, 68)
 S = 192
-u8 = np.ascontiguousarray(np.asarray(zarr.open(zp, mode="r")[z0:z0 + S, y0:y0 + S, x0:x0 + S]), dtype=np.uint8)
+if zp.endswith(".u8"): u8 = np.fromfile(zp, np.uint8).reshape(S, S, S)   # a raw 192^3 tile (Z Y X given but not used)
+else: import zarr; u8 = np.ascontiguousarray(np.asarray(zarr.open(zp, mode="r")[z0:z0 + S, y0:y0 + S, x0:x0 + S]), dtype=np.uint8)
 ck = torch.load(os.environ.get("WSM_CKPT", "/data/mega/wsm2/wsm_v2_ckpt_025000.pt"), map_location="cpu", weights_only=False, mmap=True)
 cfg = ck["cfg"]
 m = AtlasV9Model(init_backbone="none", pooled_phasor_grid=int(cfg.get("pooled_phasor_grid", 0)),
-                 pooled_phasor_max_turns=float(cfg.get("pooled_phasor_max_turns", 0.55)), vit_attention_mode=cfg.get("vit_attention_mode", "full"))
+                 pooled_phasor_max_turns=float(cfg.get("pooled_phasor_max_turns", 0.55)), vit_attention_mode=cfg.get("vit_attention_mode", "full"),
+                 **({"ct_norm": cfg.get("ct_norm", "zscore")} if normalize_ct else {}))   # (no ct_norm in a checkpoint: z-score, as upstream's loader)
 sd = {k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in ck["ema_model"].items()}
 r = m.load_state_dict(sd, strict=False)
 print("missing", r.missing_keys, "unexpected", r.unexpected_keys)
@@ -44,7 +48,7 @@ bb.forward_features = bfwd
 ct = torch.from_numpy(u8)[None, None]
 with torch.no_grad():
     o = m(ct.float())
-    x = standardise(ct.float())
+    x = normalize_ct(ct, mode=m.ct_norm) if normalize_ct else standardise(ct.float())
 u8.tofile(f"{out}/ct.u8"); x.numpy().astype(np.float32).tofile(f"{out}/x.f32")
 for k, a in list(acts.items()) + [(k, v.float().numpy()) for k, v in dec.items()] + [(k, o[k].float().numpy()) for k in ("band", "Q", "phi_96", "phasor_delta_96", "phi_192") if k in o]:
     a.astype(np.float32).tofile(f"{out}/{k}.f32"); print(k, a.shape, float(np.abs(a).mean()))
