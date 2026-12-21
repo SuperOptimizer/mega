@@ -555,6 +555,7 @@ static int pass(run *r, int64_t c0, int64_t c1)   /* the unfinished chunk layers
     r->stg = calloc((size_t)NC, sizeof *r->stg), r->cvc = calloc((size_t)NC, 1);
     r->hash = calloc(NHASH, sizeof *r->hash);
     r->nq = r->qhead = 0, r->fed = 0, r->ldone = c0, r->wdone = s->iz0, r->stage = -1;
+    s->use = r->want + s->iz0 * s->ng[1] * s->ng[2];
     s->frow = 0, s->crow = 0, s->fquit = 0, s->fnext = 0, s->ftake = 0, s->ttook = 0, s->asked = 0;
     if (s->http) {
         http_forget(s);
@@ -701,6 +702,7 @@ int cmd_sheetink(int argc, char **argv)
         else if (!strcmp(argv[i], "--ink") && m && sscanf(argv[i + 1], "%lf,%lf", &r.out, &r.in) == 2) i++;
         else if (!strcmp(argv[i], "--batch") && m) r.batch = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--flip")) r.dir = r.dir == INK_REVERSE ? INK_FORWARD : INK_REVERSE;
+        else if (!strcmp(argv[i], "--rtile") && m) r.RT = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--jobs") && m) r.nw = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cache") && m) cache = argv[++i];
         else if (!strcmp(argv[i], "--source") && m) source = argv[++i];
@@ -710,11 +712,12 @@ int cmd_sheetink(int argc, char **argv)
     const int even = !strcmp(lattice, "even"), body = !strcmp(lattice, "body");
     if (argc < 6 || !umb || (!even && !body && strcmp(lattice, "cubic")))
         return fprintf(stderr, "usage: mega sheetink WSM.pt.zst READER.pth ZARR|URL OUTDIR --umb Y,X|FILE [--z Z0 Z1] [--slab I/N] [--crop 288] [--step 192] [--lattice cubic|even|body] [--only FILE]\n"
-                               "       [--ink OUT,IN] [--minarea N] [--band J,N,C] [--fold F] [--search V] [--batch B] [--jobs N] [--cache DIR] [--source URL] [--allow-mismatch] [--flip]\n"
+                               "       [--ink OUT,IN] [--minarea N] [--band J,N,C] [--fold F] [--search V] [--batch B] [--rtile T] [--jobs N] [--cache DIR] [--source URL] [--allow-mismatch] [--flip]\n"
                                "  the crops' corners on multiples of --step: all of them; even: those whose three multiples sum to an even number; body: all even or all odd\n"
-                               "  --umb FILE: \"z y x\" lines or json with \"control_points\", linear in z. --flip: the reader is shown each sheet's layers the other way round (a control: ink should go)\n"), 2;
-    s->T = r.c.C, r.RT = (r.c.C + 31) / 32 * 32;
-    if (r.c.C < WS || r.c.C > 2 * WS || r.c.C % 8 || step < 8 || sn < 1 || si < 0 || si >= sn || r.batch < 1 || r.nw < 1 || r.nw > MAXW || r.c.search < 1 || r.c.search > 12 || r.out + r.in < 0 || r.out + r.in > 32)
+                               "  --umb FILE: \"z y x\" lines or json with \"control_points\", linear in z. --flip: the reader is shown each sheet's layers the other way round (a control: ink should go)\n"
+                               "  --rtile: the reader's tile, the crop's square with its mirror image round it (the crop rounded up to 32)\n"), 2;
+    s->T = r.c.C, r.RT = r.RT ? r.RT : (r.c.C + 31) / 32 * 32;
+    if (r.c.C < WS || r.c.C > 2 * WS || r.c.C % 8 || step < 8 || sn < 1 || si < 0 || si >= sn || r.batch < 1 || r.nw < 1 || r.nw > MAXW || r.c.search < 1 || r.c.search > 12 || r.RT % 32 || r.RT < r.c.C || r.RT > 3 * r.c.C / 2 || r.out + r.in < 0 || r.out + r.in > 32)
         return fprintf(stderr, "mega sheetink: --crop 192 to 384 and a multiple of 8, --jobs 1 to %d, --search 1 to 12, or another option out of range\n", MAXW), 2;
     r.wsm = argv[2], r.rdr = argv[3];
     const char *zarr = argv[4], *in = zarr, *de = getenv("MCUDA_DRY");

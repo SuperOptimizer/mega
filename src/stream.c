@@ -464,7 +464,15 @@ void *fetch_main(void *arg)
         while (r < nr && !s->fquit && !s->bad && s->ftake != r && !tst("MEGA_TEST_UNORDERED")) pthread_cond_wait(&s->fcv, &s->mu);
         const int q = r >= nr || s->fquit || s->bad;
         int64_t m = 0;
-        char **ks = q ? nullptr : take(s, (int64_t[][3]){{s->pos[0][s->iz0 + r / s->ng[1]], s->pos[1][r % s->ng[1]], 0}}, 1, (int64_t[]){s->T, s->T, s->sh[2]}, &m);
+        char **ks = nullptr;
+        if (!q && !s->use) ks = take(s, (int64_t[][3]){{s->pos[0][s->iz0 + r / s->ng[1]], s->pos[1][r % s->ng[1]], 0}}, 1, (int64_t[]){s->T, s->T, s->sh[2]}, &m);
+        else if (!q) {   /* the row's windows asked for alone */
+            int64_t (*bx)[3] = malloc(sizeof *bx * (size_t)s->ng[2]), nb = 0;
+            for (int64_t i = r * s->ng[2]; i < (r + 1) * s->ng[2]; i++)
+                if (s->use[i]) memcpy(bx[nb++], s->wl[i], sizeof *bx);
+            if (nb) ks = take(s, bx, nb, (int64_t[]){s->T, s->T, s->T}, &m);
+            free(bx);
+        }
         if (r == tr + 1) s->ttook = 1;
         if (!q) s->ftake = r + 1, pthread_cond_broadcast(&s->fcv);
         pthread_mutex_unlock(&s->mu);

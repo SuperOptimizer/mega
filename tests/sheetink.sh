@@ -80,7 +80,9 @@ for C, G in ((224, 96), (192, 128)):
             if H.n % 7 == 3 and not self.path.endswith(".zarray") and "999999" not in self.path: return self.send_error(503)
             super().do_GET()
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(H, directory=D)); threading.Thread(target=srv.serve_forever, daemon=True).start()
-    run("http://127.0.0.1:%d/ct.zarr" % srv.server_port, d + "h", *A); srv.shutdown()
+    run("http://127.0.0.1:%d/ct.zarr" % srv.server_port, d + "h", *A)
+    run("http://127.0.0.1:%d/ct.zarr" % srv.server_port, d + "e", *A, "--lattice", "body"); run(v, d + "el", *A, "--lattice", "body"); srv.shutdown()
+    check(t + " body lattice: HTTP = local, other than cubic", files(d + "e") == files(d + "el") != ref and files(d + "e")["crops.u8"].count(6) > 0)
     left = [f for r_, _, fs in os.walk(d + "h/ct-cache-0-1") for f in fs if f not in (".zarray", "url.txt") and not f.startswith("curl")]
     check(t + " over HTTP = local, cache emptied", files(d + "h") == ref and not left, str(left[:3]))
     # one crop, with other voxels everywhere outside it

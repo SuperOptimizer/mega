@@ -51,6 +51,7 @@ typedef struct {
     int fquit, ttook;
     _Atomic int64_t asked;              /* the last row a reader asked for */
     double twait;
+    const uint8_t *use;                 /* null, or the pass's windows that will be read (the others' chunks are not fetched) */
     const uint8_t *lcv;                 /* the layers' thread: the pass's coverage codes, layers finished to lto */
     int64_t lto;
     int lquit;
