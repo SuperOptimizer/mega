@@ -49,7 +49,12 @@ weighted mean. Where two crops hold the very same 192^3 WSM tile (close spacings
 sees anything of its neighbour. `make testsheetink` checks both, a crop alone and one reusing its neighbour's tiles: other voxels
 everywhere outside a crop leave its ink as it was. The program reads, resumes and splits as `mega infer --stream` does. `OUTDIR/ink.zarr`: 0 not predicted, v = 1 + 254 p
 otherwise, p the reader's probability, not rescaled. Both nets run in 8 bits, a fifth faster than bf16
-(`FAST=0`) and no worse against hand labels or the full-context reading. `make testsheetink` (CPU, 3 minutes).
+(`FAST=0`) and no worse against hand labels or the full-context reading. `make testsheetink` (CPU, 4 minutes).
+
+**Folds.** Where a crop's sheets run in several directions, they are found over up to four planes, each with the part of the crop that lies
+along it (`--split 1`, the default; `--split 0` drops such a crop whole, as before). On 168 slices of PHerc0211 that covers 97.1% of the
+papyrus instead of 92.9%, with no harm on two segments below the reserved thirds. What it does not show: ink read in folds is not
+validated, and about 1 folded plane in 7 may be read from the wrong side (the umbilicus was right on 85% of 46 checked in PHerc0358).
 
 The umbilicus says which face of a sheet is the inner one, nothing else. Its file is the challenge's own
 (`SCROLL/representations/umbilicus/*.json` in the open-data bucket: `control_points`, each an x, y, z), or, made by hand, a text file of

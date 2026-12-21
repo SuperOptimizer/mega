@@ -6,6 +6,7 @@
    is a height map h(u, v) along n, u across, v down z. A sheet is then moved to the CT's sheet centre along its own normal, its inner
    face is where the CT has fallen half way to the gap toward the umbilicus, and 17 layers one voxel apart are cut for the reader.
    Nothing outside the crop is read but the umbilicus, which gives the side.
+   A folded crop (its main normal holds too little of the band) is worked on so over up to four planes, each with the band that lies along it.
 
    The steps and constants are those of the Python it replaces (scipy.ndimage's filters: 'reflect' borders, truncated at 4 sigma);
    nearest-pixel fills may take another of two pixels equally near. */
@@ -20,7 +21,7 @@
 #include "mega.h"
 #include "sheets.h"
 
-const sheets_cfg SHEETS_DEFAULT = {.C = 288, .tiles = 8, .minarea = 5000, .join = 100, .norm = 90, .cross = 40, .fold = .6, .search = 6, .snap = 1, .split = 0};
+const sheets_cfg SHEETS_DEFAULT = {.C = 288, .tiles = 8, .minarea = 5000, .join = 100, .norm = 90, .cross = 40, .fold = .6, .search = 6, .snap = 1, .split = 1};
 const char *const SHEETS_WHY[] = {"ok", "empty", "nofield", "noband", "folded"};
 enum { ND = 29, NCAND = 256 };   /* the CT's profile: -14..14 voxels */
 
@@ -751,16 +752,14 @@ int sheets_crop(sheets_work *w, const int64_t o[3], const uint8_t *ct, const she
     int any = 0;
     for (int j = 0; j < np; j++) {
         const double tw[3] = {0, umb[0] - ((double)o[1] + at[j][1]), umb[1] - ((double)o[2] + at[j][2])};
-        /* toward the umbilicus; of a fold's plane, where the phase rises: it does so toward the scroll's middle along the winding, so the two limbs of
-           a fold keep the sheet's own inner side, which one of them turns outward */
-        const double t = nv[j][0] * tw[0] + nv[j][1] * tw[1] + nv[j][2] * tw[2], g = nv[j][0] * G[j][0] + nv[j][1] * G[j][1] + nv[j][2] * G[j][2];
-        if ((fold && fabs(g) > .7 * wt[j] ? g : t) < 0)
+        /* toward the umbilicus, in a fold too. (WSM's phase, which mostly rises that way, is no better a guide: on 46 folded planes of PHerc0358 whose
+           side is known each was right on 85%, and they differed on 2) */
+        if (nv[j][0] * tw[0] + nv[j][1] * tw[1] + nv[j][2] * tw[2] < 0)
             for (int d = 0; d < 3; d++) nv[j][d] = -nv[j][d];
         const double s2 = G[j][0] * nv[j][0] + G[j][1] * nv[j][1] + G[j][2] * nv[j][2] < 0 ? -1 : 1;
         if (fold)
             for (int64_t i = 0; i < n3; i++) bd[i] = w->own[i] == 1 + j ? w->bd[i] : 0;
         any |= plane(w, ct, bd, nv[j], c0, s2, fold ? 1 + j : 0, out, nout);
-        if (getenv("SHEETS_DBG")) fprintf(stderr, "plane %lld %lld %lld | %d/%d fold %d ali %.2f nv %.2f %.2f %.2f s2 %.0f rise %.2f side %.2f sheets %d\n", (long long)o[0], (long long)o[1], (long long)o[2], j, np, fold, *ali, nv[j][0], nv[j][1], nv[j][2], s2, fabs(g) / fmax(wt[j], 1), (nv[j][1] * tw[1] + nv[j][2] * tw[2]) / hypot(tw[1], tw[2]), *nout);
     }
     if (fold) free(bd);
     return fold && !any ? SHEETS_FOLDED : SHEETS_OK;
@@ -939,13 +938,14 @@ int cmd_sheets(int argc, char **argv)
         else if (!strcmp(argv[i], "--crop") && i + 1 < argc) r.c.C = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--tiles") && i + 1 < argc) r.c.tiles = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--minarea") && i + 1 < argc) r.c.minarea = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--split") && i + 1 < argc) r.c.split = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--split") && i + 1 < argc) r.c.split = atoi(argv[++i]) != 0;
         else if (!strcmp(argv[i], "--fold") && i + 1 < argc) r.c.fold = atof(argv[++i]);
         else if (!strcmp(argv[i], "--jobs") && i + 1 < argc) jobs = atoi(argv[++i]);
         else return fprintf(stderr, "mega sheets: unknown option %s\n", argv[i]), 2;
     }
     const int C = r.c.C;
-    if (argc < 5 || !lf || r.umb[0] < 0) return fprintf(stderr, "usage: mega sheets TILEDIR ZARR OUT --umb Y,X --list FILE [--crop 288] [--minarea 5000] [--split 0|1] [--fold F] [--jobs 4]\n"), 2;
+    if (argc < 5 || !lf || r.umb[0] < 0) return fprintf(stderr, "usage: mega sheets TILEDIR ZARR OUT --umb Y,X --list FILE [--crop 288] [--minarea 5000] [--split 1|0] [--fold F] [--jobs 4]\n"
+                                                                       "  --split 0: no sheets from a folded crop (its main normal holds less than --fold of the band)\n"), 2;
     if (C < SHEET_TILE || C > 2 * SHEET_TILE || C % 8 || jobs < 1 || jobs > 64) return fprintf(stderr, "mega sheets: --crop 192 to 384, a multiple of 8; --jobs 1 to 64\n"), 2;
     r.td = argv[2], r.out = argv[4];
     char p[1300], ln[512];

@@ -11,7 +11,7 @@ typedef struct {
     int join, norm, cross; /* the band (0..255) over which a voxel counts: joining the tiles' phases, the main normal, a sheet's crossing */
     double fold;           /* the main normal's share of the gradients at least, else the crop is dropped as folded */
     int search;            /* the CT's sheet centre: at most this far from the phase's, voxels */
-    int split;             /* 1: a folded crop's sheets over up to four planes, each with the band that lies along it; 0: none of them */
+    int split;             /* 1 (default): a folded crop's sheets over up to four planes, each with the band that lies along it; 0: none of them */
     int snap;              /* 0: the phase's surface as it is */
 } sheets_cfg;
 static inline int sheets_uses(const sheets_cfg *c, int i) { return c->tiles != 4 || !((i >> 2 ^ i >> 1 ^ i) & 1); }

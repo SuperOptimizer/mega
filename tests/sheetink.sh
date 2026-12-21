@@ -64,6 +64,12 @@ for C, G in ((224, 96), (192, 128)):
     run(v, d + "j", *A, "--jobs", "1"); check(t + " one sheet thread = six", files(d + "j") == ref)
     for k in (2, 0, 1): run(v, d + "s", *A, "--slab", "%d/3" % k)
     check(t + " 3 slabs = whole", files(d + "s") == ref)
+    run(v, d + "n", *A, "--split", "0"); off = files(d + "n"); R0 = rep(d + "n"); x = [(a, b) for a, b in zip(off["crops.u8"], ref["crops.u8"]) if a != b]
+    check(t + " --split 0 drops the folded crops, 1 reads them", R0["folded"] > 0 and R["folded"] < R0["folded"] and set(x) == {(5, 1)} and R["sheets"] > R0["sheets"], str((R0["folded"], R["folded"], R0["sheets"], R["sheets"], x[:3])))
+    # a folded crop (it holds the umbilicus), with other voxels everywhere outside it
+    o = (G, 0, G); fv = "%s/fold%d.zarr" % (D, C); volume(fv, (*o, C)); l = D + "/fold.txt"; open(l, "w").write("%d %d %d\n" % o)
+    run(v, d + "f0", *A, "--only", l, "--split", "0"); run(v, d + "f1", *A, "--only", l); run(fv, d + "f2", *A, "--only", l)
+    check(t + " a folded crop's ink hangs on nothing outside it", rep(d + "f0")["folded"] == 1 and rep(d + "f1")["sheets"] > 3 and files(d + "f1") == files(d + "f2"), str([(rep(d + k)["folded"], rep(d + k)["sheets"]) for k in ("f0", "f1", "f2")]))
     if C != 224: continue
     kills = 0
     for a in range(60):
