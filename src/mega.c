@@ -187,7 +187,7 @@ static int cmd_wsmref(int argc, char **argv)
     return bad;
 }
 /* a WSM tile's net input from its CT u [S^3]: standardised on its own (vin: on u8 / 255 as villa's infer_volume.py feeds it, std under 1 there,
-   so only the mean comes off), the mask fg, and fg96 (any nonzero voxel in the 2^3); 0: all zero, nothing made */
+   so only the mean comes off; WSM_NONZERO: WSM v3's, on the u8 scale by the nonzero voxels alone, zeros left at 0), the mask fg, and fg96 (any nonzero voxel in the 2^3); 0: all zero, nothing made */
 int wsm_tile_in(const uint8_t *u, int64_t S, int vin, float *x, float *fg, uint8_t *f96)
 {
     const int64_t S3 = S * S * S, H = S / 2;
@@ -195,7 +195,15 @@ int wsm_tile_in(const uint8_t *u, int64_t S, int vin, float *x, float *fg, uint8
     for (int64_t i = 0; i < S3; i++) nz += u[i] != 0;
     if (!nz) return 0;
     for (int64_t i = 0; i < S3; i++) fg[i] = u[i] != 0;
-    if (vin) {   /* villa infer_volume.py's input: standardise(u / 255) = (v - mean) / max(std, 1) on the [0, 1] scale */
+    if (vin == WSM_NONZERO) {   /* vc_reader's Normalize("zscore", nonzero): the population's standard deviation */
+        double m = 0, q = 0;
+        for (int64_t i = 0; i < S3; i++) m += u[i], q += (double)u[i] * u[i];
+        m /= (double)nz;
+        const double sd = fmax(sqrt(fmax(q / (double)nz - m * m, 0)), 1e-6);
+        float lut[256] = {0};
+        for (int c = 1; c < 256; c++) lut[c] = (float)((c - m) / sd);
+        for (int64_t i = 0; i < S3; i++) x[i] = lut[u[i]];
+    } else if (vin) {   /* villa infer_volume.py's input: standardise(u / 255) = (v - mean) / max(std, 1) on the [0, 1] scale */
         double m = 0, q = 0;
         for (int64_t i = 0; i < S3; i++) m += u[i] / 255.0;
         m /= (double)S3;
@@ -360,7 +368,7 @@ static void *wt_write(void *v)
     free(q16);
     return nullptr;
 }
-/* mega wsm CKPT SRC NZ NY NX OUTDIR [--org Z,Y,X] [--zt A,B] [--side 192] [--overlap 38] [--q] [--villa-in] [--list FILE] [--i16]: stage 1 of the unwrap
+/* mega wsm CKPT SRC NZ NY NX OUTDIR [--org Z,Y,X] [--zt A,B] [--side 192] [--overlap 38] [--q] [--villa-in | --nonzero-in] [--list FILE] [--i16]: stage 1 of the unwrap
    pipeline (villa atlas_surface infer_volume.py's): WSM v2 (resenc.c, base wsm2, every head) on side^3 tiles of a box NZ x NY x NX.
    SRC: a u8 zarr array (the box at --org, its voxels) or a raw u8 crop of the box (C order z y x, e.g. `uw box`'s). Tile origins
    every side - overlap per axis, the last one flush with the box's end (_axis_origins; the same parity for an even stride); a tile
@@ -370,15 +378,15 @@ static void *wt_write(void *v)
    turns), band_96 (u8: round(255 x the 2^3 mean of sigmoid(band))), fg_96 (u8: any nonzero CT voxel in the 2^3), and with --q Q_96
    (5 x f32: the 2^3 mean of Q over nonzero CT). OUTDIR/tiles-zA-B.tsv: idx gz gy gx oz oy ox (box voxels). The input is
    standardise()d on the u8 scale (training's); --villa-in: on u8 / 255 as villa's infer_volume.py feeds it (std under 1 there, so
-   only the mean comes off). --list FILE: only the tiles whose origins ("Z Y X" a line, box voxels) it lists; each must lie on the box's
-   tile grid, else nothing is run. --i16: the phase as i16, turns x 2048, clamped to +-15.9 turns. */
+   only the mean comes off); --nonzero-in: WSM v3's (wsm_tile_in). --list FILE: only the tiles whose origins ("Z Y X" a line, box voxels)
+   it lists; each must lie on the box's tile grid, else nothing is run. --i16: the phase as i16, turns x 2048, clamped to +-15.9 turns. */
 static int cmd_wsm(int argc, char **argv)
 {
     if (argc < 8)
-        return fprintf(stderr, "usage: mega wsm CKPT SRC NZ NY NX OUTDIR [--org Z,Y,X] [--zt A,B] [--side 192] [--overlap 38] [--q] [--villa-in] [--list FILE] [--i16]\n"), 2;
+        return fprintf(stderr, "usage: mega wsm CKPT SRC NZ NY NX OUTDIR [--org Z,Y,X] [--zt A,B] [--side 192] [--overlap 38] [--q] [--villa-in | --nonzero-in] [--list FILE] [--i16]\n"), 2;
     const int64_t n[3] = {atoll(argv[4]), atoll(argv[5]), atoll(argv[6])};
     int64_t S = 192, ov = 38, org[3] = {0, 0, 0}, za = 0, zb = 1 << 30;
-    int wq = 0, vin = 0, i16 = 0;
+    int wq = 0, vin = WSM_ZSCORE, i16 = 0;
     int64_t (*list)[3] = nullptr, nl = 0;
     for (int i = 8; i < argc; i++) {
         if (!strcmp(argv[i], "--side") && i + 1 < argc) S = atoll(argv[++i]);
@@ -390,7 +398,8 @@ static int cmd_wsm(int argc, char **argv)
             long long a0, a1;
             if (sscanf(argv[++i], "%lld,%lld", &a0, &a1) == 2) za = a0, zb = a1;
         } else if (!strcmp(argv[i], "--q")) wq = 1;
-        else if (!strcmp(argv[i], "--villa-in")) vin = 1;
+        else if (!strcmp(argv[i], "--villa-in")) vin = WSM_VILLA;
+        else if (!strcmp(argv[i], "--nonzero-in")) vin = WSM_NONZERO;
         else if (!strcmp(argv[i], "--i16")) i16 = 1;
         else if (!strcmp(argv[i], "--list") && i + 1 < argc) {
             if (!(list = read_triples(argv[++i], &nl))) return fprintf(stderr, "mega wsm: cannot read %s\n", argv[i]), 2;
