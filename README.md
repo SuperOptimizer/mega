@@ -75,4 +75,4 @@ those scrolls are never read; their lower two-thirds may be (self-supervised tra
 
 ## License
 
-Code: MIT. Weights and training data derived from Vesuvius Challenge CT: CC BY-NC 4.0.
+Code: MIT (LICENSE). Weights, ink volumes and training data derived from Vesuvius Challenge CT: CC BY-NC 4.0.
