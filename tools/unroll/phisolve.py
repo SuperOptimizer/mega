@@ -185,6 +185,12 @@ if KW:   # the turns across the sheets over KL nodes (every 5th start), the sync
     c_ = np.concatenate([np.zeros((NZ, NT, 1)), np.cumsum(d.astype(np.float64), axis=2)], 2); d = (c_[:, :, KL:] - c_[:, :, :-KL])   # (nan from the first gap on: rows inside the sheets' reach only)
     m = np.isfinite(d); m[:, :, np.arange(m.shape[2]) % 5 != 0] = False; win0 = nrow; add(G[:, :, :-KL][m], G[:, :, KL:][m], d[m], KW, 9); nwin = nrow - win0
     say(f"turn-count rows over {KL} nodes: {nwin}, weight {KW}")
+CNT = os.environ.get("CNT"); ncnt = 0
+if CNT:   # neighbouring sheets on a ray, from the CT (ctcount.py): one turn apart, weight WC w, a capped loss (a split sheet counts as two)
+    q_ = np.load(CNT)["rows"].astype(np.float64); f0_, f1_ = q_[:, 2] / DR, q_[:, 3] / DR; q_ = q_[f1_ < NR - 1]; f0_, f1_ = q_[:, 2] / DR, q_[:, 3] / DR; i0_, i1_ = f0_.astype(int), f1_.astype(int); a0_, a1_ = f0_ - i0_, f1_ - i1_
+    b_ = G[q_[:, 0].astype(int), q_[:, 1].astype(int), 0]; ncnt = len(q_); r = np.arange(nrow, nrow + ncnt); cnt0 = nrow; nrow += ncnt
+    rows.extend([r] * 4); cols.extend([b_ + i1_, b_ + i1_ + 1, b_ + i0_, b_ + i0_ + 1]); vals.extend([1 - a1_, a1_, a0_ - 1, -a0_]); rhs.append(np.ones(ncnt)); wts.append(float(os.environ.get("WC", "3")) * q_[:, 4]); kind.append(np.full(ncnt, 9, np.int8))
+    say(f"one-turn rows from the CT: {ncnt}, weight {os.environ.get('WC', '3')}")
 # anchor
 m = np.isfinite(Sb).ravel(); r = np.arange(nrow, nrow + m.sum())
 rows.append(r); cols.append(np.nonzero(m)[0]); vals.append(np.ones(m.sum())); rhs.append(Sb.ravel()[m]); wts.append(np.full(m.sum(), WA)); kind.append(np.full(m.sum(), 5, np.int8)); nrow += m.sum()
@@ -340,7 +346,7 @@ if RIDGE:
     ridge_score(x, "sync filled")
 # IRLS
 w = w0.copy()
-lnk = ([(far0, far0 + nfar)] if FAR else []) + ([(win0, win0 + nwin)] if nwin else [])   # long links
+lnk = ([(far0, far0 + nfar)] if FAR else []) + ([(win0, win0 + nwin)] if nwin else []) + ([(cnt0, cnt0 + ncnt)] if ncnt else [])   # long links
 def nolong(M):   # M without them, for the hierarchy: they fill its coarse levels
     for a_, b_ in lnk: M = M - A[a_:b_].T @ sp.diags(w[a_:b_] ** 2) @ A[a_:b_]
     return M
@@ -354,12 +360,15 @@ for it in range(NIT):
         dw = np.where(np.abs(v - tgt) < 0.3, WR ** 2, 0.0)
         M = (M + Ar.T @ sp.diags(dw) @ Ar).tocsr(); rr = rr + Ar.T @ (dw * tgt)
     tm = time.time(); tol = RTOL if it == NIT - 1 else max(RTOL, 1e-3)
-    if PREC == "amg" and it < 2: amg = None; amg = Amg(nolong(M))   # (without the far rows: their long links fill the coarse levels; the weights settle after the first round: that hierarchy serves the rest)
+    if PREC == "amg" and it < int(os.environ.get("NAMG", "2")): amg = None; amg = Amg(nolong(M))   # (without the far rows: their long links fill the coarse levels; the weights settle after the first round: that hierarchy serves the rest)
     ts = time.time(); x, info = pcg(M, rr, x, tol, int(os.environ.get("CGIT", "600")), amg if PREC == "amg" else precond)
     say(f"  assembly {tm - ta:.0f} s, hierarchy {ts - tm:.0f} s, pcg ({PREC}) {info} iterations to {tol:.0e}, {time.time() - ts:.0f} s")
     res = A @ x - b
     eps = np.where(K < 3, 0.05, 0.1)
     w = w0 * np.where((K == 5) | (K == 8), 1.0, 1 / np.sqrt(np.maximum(np.abs(res), eps) / eps))   # L1 on gradients, Huber-ish on fibres
+    if ncnt:   # L1 for the first solve, then a pair that fits no one turn drops out
+        q_ = slice(cnt0, cnt0 + ncnt); e = res[q_]; w[q_] = w0[q_] * (1 / np.sqrt(np.maximum(np.abs(e), 0.1) / 0.1) if it < 1 else 1 / (1 + (e / 0.25) ** 2))
+        say(f"one-turn rows: p50 of S across a gap {1 + np.median(e):.2f}, off by > 1/4 turn {(np.abs(e) > .25).mean():.1%}, > 1/2 {(np.abs(e) > .5).mean():.1%} (too few turns {(e < -.5).mean():.1%}, too many {(e > .5).mean():.1%})")
     KC = float(os.environ.get("KC", "0"))
     if KC and it >= 1:   # the sync's steps across the sheets: L1 for the first two solves, then capped: one off by much more than KC turn drops out
         q_ = np.nonzero(K == 0)[0]; e = res[q_]; w[q_] = w0[q_] / (1 + (e / KC) ** 2); say(f"steps across the sheets off by over {KC} turn (weight under half): {(np.abs(e) > KC).mean():.2%}")
