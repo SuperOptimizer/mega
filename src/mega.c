@@ -1032,8 +1032,12 @@ static int64_t ft_newest(const char *dir, char *path, size_t pn)
     closedir(d);
     return best;
 }
-/* the batch maker of mega ft: B crops (CT normalised and augmented, target, mask) from the items, by the seed; runs on its own thread,
-   one batch ahead of the GPU (two buffers), so the step does not wait on zarr reads, normalisation and augmentation */
+/* the batch maker of mega ft: B crops (CT normalised and augmented, target, mask) from the items, by the seed; FTW threads, up to FTQ
+   batches ahead of the GPU, so the step does not wait on zarr reads, normalisation and augmentation. The batches are one thread's, bit for
+   bit: no draw hangs on the data, so a worker runs the next batch's draws alone (ft_fill without x) to leave the seed where the one after starts */
+enum { FTQ = 5, FTW = 3 };
+typedef struct { float *tmp, *nz; uint8_t *u, *uc; } ftbuf;   /* (a worker's own) */
+static ftbuf ft_bufs(int64_t n) { return (ftbuf){malloc(sizeof(float) * (size_t)n), malloc(sizeof(float) * (size_t)n), malloc((size_t)n), malloc((size_t)n)}; }
 typedef struct {
     ftitem *it;
     int ni, B;
@@ -1047,9 +1051,9 @@ typedef struct {
     pthread_mutex_t crmu;
     pthread_cond_t crcv;
     uint64_t seed;
-    float *x[2], *t[2], *m[2], *tmp, *nz;
-    uint8_t *u, *uc;
-    int ready[2], stop, err;
+    float *x[FTQ], *t[FTQ], *m[FTQ];
+    int64_t next, used;   /* batches begun by the workers, given back by the step */
+    int ready[FTQ], nw, stop, err;
     pthread_mutex_t mu;
     pthread_cond_t cv;
 } ftfill;
@@ -1089,6 +1093,7 @@ static void ft_randconv(float *a, int64_t S, uint64_t *s, float *tmp)
     for (int i = 0; i < 27; i++) k[i] /= sqrt(kn);
     const int d = 1 + (int)(rng(s) % 2);
     const double al = ft_u(s);
+    if (!a) return;
     for (int64_t i = 0; i < n; i++) m0 += a[i], q0 += (double)a[i] * a[i];
     m0 /= (double)n, q0 = sqrt(fmax(q0 / (double)n - m0 * m0, 1e-12));
     memcpy(tmp, a, sizeof *a * (size_t)n);
@@ -1120,8 +1125,9 @@ static void ft_degrade(float *a, int64_t S, uint64_t *s, float *tmp, float *nz)
 {
     const int64_t n = S * S * S;
     const double sxy = 0.6 * ft_u(s), sz = 0.8 * ft_u(s), sd = 0.15 * ft_u(s);
-    ft_blur1(a, S, 0, sz, tmp), ft_blur1(a, S, 1, sxy, tmp), ft_blur1(a, S, 2, sxy, tmp);
     uint64_t ns = rng(s);
+    if (!a) return;
+    ft_blur1(a, S, 0, sz, tmp), ft_blur1(a, S, 1, sxy, tmp), ft_blur1(a, S, 2, sxy, tmp);
     for (int64_t i = 0; i < n; i++) nz[i] = (float)ft_g(&ns);
     for (int ax = 0; ax < 3; ax++) ft_blur1(nz, S, ax, 0.7, tmp);
     double q = 0;
@@ -1137,6 +1143,7 @@ static void ft_illum(float *x, int64_t S, uint64_t *seed)
     const double a = 0.1 + 0.3 * ft_u(seed);
     for (int i = 0; i < 64; i++) (&g[0][0][0])[i] = (float)(2 * ft_u(seed) - 1);
     for (int64_t z = 0; z < S && z < 1024; z++) zs[z] = (float)(0.2 * ft_u(seed) - 0.1);
+    if (!x) return;
     for (int pass = 0; pass < 3; pass++)
         for (int64_t z = 1; z < S && z < 1024; z++) zs[z] = 0.6f * zs[z - 1] + 0.4f * zs[z];
     double mu = 0;
@@ -1171,7 +1178,7 @@ static void ft_blank(float *x, int64_t S, uint64_t *seed)
 {
     const int64_t n = S * S * S;
     double mu = 0;
-    for (int64_t i = 0; i < n; i++) mu += x[i];
+    for (int64_t i = 0; x && i < n; i++) mu += x[i];
     mu /= (double)n;
     const int nb = 1 + (int)(rng(seed) % 3);
     for (int k = 0; k < nb; k++) {
@@ -1180,7 +1187,7 @@ static void ft_blank(float *x, int64_t S, uint64_t *seed)
             const int64_t w = (int64_t)((0.1 + 0.3 * ft_u(seed)) * (double)S);
             lo[a] = (int64_t)(rng(seed) % (uint64_t)(S - w + 1)), hi[a] = lo[a] + w;
         }
-        for (int64_t z = lo[0]; z < hi[0]; z++)
+        for (int64_t z = lo[0]; x && z < hi[0]; z++)
             for (int64_t y = lo[1]; y < hi[1]; y++)
                 for (int64_t xx = lo[2]; xx < hi[2]; xx++) x[(z * S + y) * S + xx] = (float)mu;
     }
@@ -1356,10 +1363,9 @@ static void *ft_crworker(void *arg)
     }
     return nullptr;
 }
-static int ft_fill(ftfill *F, float *x, float *t, float *m)
+static int ft_fill(ftfill *F, const ftbuf *W, uint64_t *seed, float *x, float *t, float *m)   /* x null: the seed moved past the batch, nothing made (not with --aug-crush) */
 {
     const int64_t S = F->S, n = S * S * S;
-    uint64_t *seed = &F->seed;
     for (int b = 0; b < F->B; b++) {
         /* --aug-crush: the next crushed crop of the workers' ring, in order (its coin drawn only when on: runs without it keep their
            crops); a ring entry with no crush falls back to this crop, plain */
@@ -1377,15 +1383,17 @@ static int ft_fill(ftfill *F, float *x, float *t, float *m)
         ftitem *I = &F->it[crushed ? cs->item : k];
         if (crushed) memcpy(q, cs->q, sizeof q);
         const int64_t cr[6] = {q[0], q[1], q[2], S, S, S};
-        if (crushed) memcpy(F->u, cs->b[0], (size_t)n);
-        else if (nt_arr_read(I->ct, cr, NT_D_U8, F->u)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), -1;
-        net_norm(F->u, n, x + b * n);
+        float *xc = x ? x + b * n : nullptr;
+        if (!x) ;
+        else if (crushed) memcpy(W->u, cs->b[0], (size_t)n);
+        else if (nt_arr_read(I->ct, cr, NT_D_U8, W->u)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), -1;
+        if (x) net_norm(W->u, n, xc);
         if (F->augi > 0 && (double)(rng(seed) % 1000000) / 1e6 < F->augi) {   /* intensity: contrast, brightness, curvature, noise */
             const double ca = 0.75 + 0.5 * (double)(rng(seed) % 1000000) / 1e6, cb = 0.2 * ((double)(rng(seed) % 1000000) / 1e6 - 0.5);
             const double gk = 0.3 * ((double)(rng(seed) % 1000000) / 1e6 - 0.5), sd = 0.08 * (double)(rng(seed) % 1000000) / 1e6;
-            float *xb = x + b * n;
+            float *xb = xc;
             uint64_t ns = rng(seed);
-            for (int64_t i = 0; i < n; i++) {
+            for (int64_t i = 0; xb && i < n; i++) {
                 double v = xb[i];
                 v = ca * (v + gk * v * v) + cb;
                 double gsum = 0;   /* (a cheap gaussian: the sum of 4 uniforms, centred and scaled) */
@@ -1393,26 +1401,30 @@ static int ft_fill(ftfill *F, float *x, float *t, float *m)
                 xb[i] = (float)(v + sd * (gsum - 2.0) * 1.7320508);
             }
         }
-        if (F->augdeg > 0 && ft_u(seed) < F->augdeg) ft_degrade(x + b * n, S, seed, F->tmp, F->nz);
-        if (F->augrc > 0 && ft_u(seed) < F->augrc) ft_randconv(x + b * n, S, seed, F->tmp);
-        if (F->augl > 0 && ft_u(seed) < F->augl) ft_illum(x + b * n, S, seed);
+        if (F->augdeg > 0 && ft_u(seed) < F->augdeg) ft_degrade(xc, S, seed, W->tmp, W->nz);
+        if (F->augrc > 0 && ft_u(seed) < F->augrc) ft_randconv(xc, S, seed, W->tmp);
+        if (F->augl > 0 && ft_u(seed) < F->augl) ft_illum(xc, S, seed);
         if (F->augv > 0 && ft_u(seed) < F->augv) {   /* intensity inversion about the crop's mean (ink_9um's InvertImageTransform) */
-            float *xb = x + b * n;
+            float *xb = xc;
             double mu = 0;
-            for (int64_t i = 0; i < n; i++) mu += xb[i];
+            for (int64_t i = 0; xb && i < n; i++) mu += xb[i];
             mu /= (double)n;
-            for (int64_t i = 0; i < n; i++) xb[i] = (float)(2 * mu - xb[i]);
+            for (int64_t i = 0; xb && i < n; i++) xb[i] = (float)(2 * mu - xb[i]);
         }
-        if (F->augb > 0 && ft_u(seed) < F->augb) ft_blank(x + b * n, S, seed);
+        if (F->augb > 0 && ft_u(seed) < F->augb) ft_blank(xc, S, seed);
+        if (!x) {   /* (the draws left: the flip's) */
+            (void)rng(seed);
+            continue;
+        }
         if (crushed) {
-            memcpy(F->u, cs->b[1], (size_t)n);
-            if (I->cf) memcpy(F->uc, cs->b[3], (size_t)n);
+            memcpy(W->u, cs->b[1], (size_t)n);
+            if (I->cf) memcpy(W->uc, cs->b[3], (size_t)n);
         } else {
-            if (nt_arr_read(I->tg, cr, NT_D_U8, F->u)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), -1;
-            if (I->cf && nt_arr_read(I->cf, cr, NT_D_U8, F->uc)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), -1;
+            if (nt_arr_read(I->tg, cr, NT_D_U8, W->u)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), -1;
+            if (I->cf && nt_arr_read(I->cf, cr, NT_D_U8, W->uc)) return fprintf(stderr, "mega ft: read: %s\n", nt_data_error()), -1;
         }
         float *tb = t + b * n, *mb = m + b * n;
-        const uint8_t *u = F->u, *uc = F->uc;
+        const uint8_t *u = W->u, *uc = W->uc;
         for (int64_t i = 0; i < n; i++) {
             if (I->irt) tb[i] = u[i] ? (float)(u[i] - 1) / 254.0f : 0.0f, mb[i] = u[i] && (!I->cf || uc[i]) ? 1.0f : 0.0f;
             else tb[i] = (float)u[i] / 255.0f, mb[i] = !I->cf || uc[i] ? 1.0f : 0.0f;
@@ -1425,7 +1437,7 @@ static int ft_fill(ftfill *F, float *x, float *t, float *m)
             pthread_mutex_unlock(&F->crmu);
         }
         const unsigned code = (unsigned)(rng(seed) % 32);
-        if (code) ft_aug(x + b * n, S, code, F->tmp), ft_aug(tb, S, code, F->tmp), ft_aug(mb, S, code, F->tmp);
+        if (code) ft_aug(xc, S, code, W->tmp), ft_aug(tb, S, code, W->tmp), ft_aug(mb, S, code, W->tmp);
     }
     return 0;
 }
@@ -1445,14 +1457,16 @@ static uint64_t ft_hash(const float *x, const float *t, const float *m, int64_t 
 static void *ft_producer(void *arg)
 {
     ftfill *F = arg;
-    for (int64_t k = 0;; k++) {
-        const int s = (int)(k & 1);
+    const ftbuf W = ft_bufs(F->S * F->S * F->S);
+    for (;;) {
         pthread_mutex_lock(&F->mu);
-        while (F->ready[s] && !F->stop) pthread_cond_wait(&F->cv, &F->mu);
-        const int stop = F->stop;
+        while (F->next >= F->used + FTQ && !F->stop) pthread_cond_wait(&F->cv, &F->mu);
+        if (F->stop) { pthread_mutex_unlock(&F->mu); break; }
+        const int s = (int)(F->next++ % FTQ);
+        uint64_t seed = F->seed;
+        if (F->nw > 1) (void)ft_fill(F, &W, &F->seed, nullptr, nullptr, nullptr);
         pthread_mutex_unlock(&F->mu);
-        if (stop) break;
-        const int e = ft_fill(F, F->x[s], F->t[s], F->m[s]);
+        const int e = !W.tmp || !W.nz || !W.u || !W.uc ? fprintf(stderr, "mega ft: out of memory\n"), -1 : ft_fill(F, &W, F->nw > 1 ? &seed : &F->seed, F->x[s], F->t[s], F->m[s]);
         pthread_mutex_lock(&F->mu);
         if (e) F->err = 1;
         F->ready[s] = 1;
@@ -1460,6 +1474,7 @@ static void *ft_producer(void *arg)
         pthread_mutex_unlock(&F->mu);
         if (e) break;
     }
+    free(W.tmp), free(W.nz), free(W.u), free(W.uc);
     return nullptr;
 }
 /* ---- the up-res task (mega ft --upres PAIRS): tools/pair's bulk pairs (DIR/ct9.u8.zst, 384^3 at 9 um; DIR/pair.json's subs_zyx:
@@ -1708,9 +1723,7 @@ static int cmd_ft(int argc, char **argv)
                 mega_wsm() ? (bbm != 1 ? ", backbone lr x the --lr-backbone factor" : "") : "");
     }
     const int64_t n = S * S * S, nb = (int64_t)B * n;
-    ftfill F = {.it = it, .ni = ni, .B = B, .wsum = wsum, .augi = augi, .augrc = augrc, .augdeg = augdeg, .augv = augv, .augl = augl, .augb = augb, .augcr = augcr, .augcre = augcre, .S = S, .tmp = malloc(sizeof(float) * (size_t)n),
-                .nz = malloc(sizeof(float) * (size_t)n), .u = malloc((size_t)n),
-                .uc = malloc((size_t)n)};
+    ftfill F = {.it = it, .ni = ni, .B = B, .wsum = wsum, .augi = augi, .augrc = augrc, .augdeg = augdeg, .augv = augv, .augl = augl, .augb = augb, .augcr = augcr, .augcre = augcre, .S = S, .nw = augcr > 0 ? 1 : FTW   /* (a crushed crop is taken from its ring in order; its own workers make it) */};
     if (augcr > 0) {   /* (MEGA_CRUSH_WORKERS, default 8: each crop takes ~1-4 s on one core, mostly the crush columns) */
         const char *cw = getenv("MEGA_CRUSH_WORKERS");
         F.crw = cw && atoi(cw) > 0 ? atoi(cw) : 8, F.crn = 2 * F.crw, F.crseed = seed ^ 0xC2B2AE3D27D4EB4Full;
@@ -1724,7 +1737,7 @@ static int cmd_ft(int argc, char **argv)
         fprintf(stderr, "mega ft: --aug-crush %g (augmentations' deform: crush p 1 (squash 1.1..1.5, void 0.25..0.7), elastic p %g; lat 2;"
                 " kept at >= 90 %% inside the item; %d workers)\n", augcr, augcre, F.crw);
     }
-    for (int s2 = 0; s2 < 2; s2++)
+    for (int s2 = 0; s2 < FTQ; s2++)
         F.x[s2] = malloc(sizeof(float) * (size_t)nb), F.t[s2] = malloc(sizeof(float) * (size_t)nb), F.m[s2] = malloc(sizeof(float) * (size_t)nb);
     pthread_mutex_init(&F.mu, nullptr), pthread_cond_init(&F.cv, nullptr);
     const resenc_cfg *c = &RESENC_DINO_GUIDED;
@@ -1776,15 +1789,15 @@ static int cmd_ft(int argc, char **argv)
     int64_t lnum = 0, unum = 0, st = step0 > 0 ? step0 : 0, ki = 0, nis = 0, nus = 0;
     seed ^= (uint64_t)st * 0x9E3779B97F4A7C15ull;
     F.seed = seed;
-    pthread_t prod;
+    pthread_t prod[FTW];
     if (getenv("MEGA_CRUSH_DUMP") && augcr > 0)   /* (MEGA_CRUSH_DUMP=DIR: one batch's crushed crops written there, then exit: a CPU check) */
-        _exit(ft_fill(&F, F.x[0], F.t[0], F.m[0]) ? 1 : 0);   /* (_exit: the workers are still running) */
-    pthread_create(&prod, nullptr, ft_producer, &F);
+        _exit(ft_fill(&F, &(ftbuf[]){ft_bufs(n)}[0], &F.seed, F.x[0], F.t[0], F.m[0]) ? 1 : 0);   /* (_exit: the workers are still running) */
+    for (int i = 0; i < F.nw; i++) pthread_create(&prod[i], nullptr, ft_producer, &F);
     char last[1024] = "";
     for (int64_t k = 0; st < steps && (until < 0 || st < until) && !FT_TERM; st++, k++) {
         /* a step: ink (a producer batch) or, every --up-every steps, up-res (one pair window); the first step both (every parameter made) */
         const int dou = nup && k % upk == 0, doi = !dou || k == 0;
-        const int slot = (int)(ki & 1);
+        const int slot = (int)(ki % FTQ);
         const double tw0 = now();
         if (doi) {
             pthread_mutex_lock(&F.mu);
@@ -1872,7 +1885,7 @@ static int cmd_ft(int argc, char **argv)
         else tsteps += now() - ts0, nis++;
         if (doi) {
             pthread_mutex_lock(&F.mu);
-            F.ready[slot] = 0;
+            F.ready[slot] = 0, F.used++;
             pthread_cond_broadcast(&F.cv);
             pthread_mutex_unlock(&F.mu);
             ki++;
@@ -1900,7 +1913,7 @@ static int cmd_ft(int argc, char **argv)
     F.stop = 1;
     pthread_cond_broadcast(&F.cv);
     pthread_mutex_unlock(&F.mu);
-    pthread_join(prod, nullptr);
+    for (int i = 0; i < F.nw; i++) pthread_join(prod[i], nullptr);
     if (F.crw) {
         pthread_mutex_lock(&F.crmu);
         F.crstop = 1;
