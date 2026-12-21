@@ -62,7 +62,15 @@ def add(i0, i1, target, w, k, shift=0.0):   # S[i1] - S[i0] = target (S[i1] carr
     rhs.append(target - shift); wts.append(np.broadcast_to(w, (n,)).astype(np.float64)); kind.append(np.full(n, k, np.int8)); nrow += n
 G = np.arange(N).reshape(NZ, NT, NR)
 # phase gradient rows (kind 0 rho, 1 theta, 2 z)
-d = wrap(ph[:, :, 1:] - ph[:, :, :-1]); m = np.isfinite(d); add(G[:, :, :-1][m], G[:, :, 1:][m], d[m], (np.minimum(tw[:, :, 1:], tw[:, :, :-1])[m] if TW else 1.0) * float(os.environ.get("KR", "1")), 0)   # (KR: the weight of the sync's steps across the sheets)
+VOID = os.environ.get("VOID"); KV = float(os.environ.get("KV", "0.1")); vw = 1.0   # empty runs along the rays (ctvoids.py): the sync's steps across the sheets and the prior's weigh
+if VOID: zv = np.load(VOID); vw = 1 - (1 - KV) * zv["ev"]                          # KV there; a run they gain more than VC turn over is scaled down to VC (at most: a run inside a split sheet may gain nothing)
+d = wrap(ph[:, :, 1:] - ph[:, :, :-1]); VC = float(os.environ.get("VC", "0.7"))
+if VOID:
+    q_ = zv["runs"]; iz_, it_ = q_[:, 0].astype(int), q_[:, 1].astype(int); r0_, r1_ = np.ceil(q_[:, 2] / DR).astype(int), np.minimum(np.floor(q_[:, 3] / DR).astype(int), NR - 1) - 1   # (the edges wholly inside a run)
+    dz_ = np.nan_to_num(d); c_ = np.concatenate([np.zeros((NZ, NT, 1)), np.cumsum(dz_.astype(np.float64), axis=2)], 2); gn_ = np.where(r1_ >= r0_, c_[iz_, it_, np.minimum(np.maximum(r1_ + 1, r0_), NR - 1)] - c_[iz_, it_, np.minimum(r0_, NR - 1)], 0); big = np.nonzero(gn_ > VC)[0]
+    for k in big: d[iz_[k], it_[k], r0_[k]:r1_[k] + 1] *= VC / gn_[k]
+    say(f"empty runs: {len(q_)}, the sync gains over {VC} turn on {len(big) / len(q_):.2%}: scaled down, {(gn_[big] - VC).sum() / (NZ * NT):.2f} turns a ray; the steps in the empty weigh {KV}")
+m = np.isfinite(d); add(G[:, :, :-1][m], G[:, :, 1:][m], d[m], (np.minimum(tw[:, :, 1:], tw[:, :, :-1])[m] if TW else 1.0) * (vw[m] if VOID else 1.0) * float(os.environ.get("KR", "1")), 0)   # (KR: the weight of the sync's steps across the sheets)
 NORM = os.environ.get("NORM")   # sheet directions from the CT (ctnormals.py): S follows the sheet through a node to the next theta' and z (weight
 if NORM:                        # WN c); the sync's own steps there weigh KT (1 - c), KT WTS at least: from the sync mostly the count across the sheets
     zn = np.load(NORM); cn = zn["c"]; WN = float(os.environ.get("WN", "1")); keepw = float(os.environ.get("KT", "1")) * np.maximum(1 - cn, float(os.environ.get("WTS", "0.05")))
@@ -96,7 +104,7 @@ if os.environ.get("CUTRES", "0") == "1":   # the sync phase's residues (rho-thet
 # weak prior everywhere (fills no-data wedges and the slit, pins to a perfect spiral where nothing else speaks): radial slope DR/pitch,
 # angular hand/NT, z 0
 WP = float(os.environ.get("WP", "0.05")); g_ = np.nanmedian(wrap(ph[:, :, 1:] - ph[:, :, :-1]))
-add(G[:, :, :-1].ravel(), G[:, :, 1:].ravel(), np.full(G[:, :, :-1].size, g_), WP, 7)
+add(G[:, :, :-1].ravel(), G[:, :, 1:].ravel(), np.full(G[:, :, :-1].size, g_), WP * (vw.ravel() if VOID else 1.0), 7)
 add(G.ravel(), np.roll(G, -1, axis=1).ravel(), np.full(G.size, HAND / NT), WP, 7, sh.ravel())
 add(G[:-1].ravel(), G[1:].ravel(), np.zeros(G[:-1].size), WP, 7)
 say(f"prior: radial slope {g_:.4f} turn per node (pitch {DR / g_:.1f} vox), weight {WP}")
@@ -133,6 +141,7 @@ def chains(fn):
 SS = 6
 fib = {}
 for fam, fn in (("h", CH), ("v", CV)):
+    if fn == "-": continue   # (no traced fibres)
     cs = chains(fn); A_, B_ = [], []
     P0, P1, TG, CID = [], [], [], []
     for k, t in enumerate(cs):
@@ -185,9 +194,24 @@ if KW:   # the turns across the sheets over KL nodes (every 5th start), the sync
     c_ = np.concatenate([np.zeros((NZ, NT, 1)), np.cumsum(d.astype(np.float64), axis=2)], 2); d = (c_[:, :, KL:] - c_[:, :, :-KL])   # (nan from the first gap on: rows inside the sheets' reach only)
     m = np.isfinite(d); m[:, :, np.arange(m.shape[2]) % 5 != 0] = False; win0 = nrow; add(G[:, :, :-KL][m], G[:, :, KL:][m], d[m], KW, 9); nwin = nrow - win0
     say(f"turn-count rows over {KL} nodes: {nwin}, weight {KW}")
+CNT = os.environ.get("CNT"); ncnt = 0
+if CNT:   # neighbouring sheets on a ray, from the CT (ctcount.py): one turn apart, weight WC w, a capped loss (a split sheet counts as two)
+    q_ = np.load(CNT)["rows"].astype(np.float64); f0_, f1_ = q_[:, 2] / DR, q_[:, 3] / DR; q_ = q_[f1_ < NR - 1]; f0_, f1_ = q_[:, 2] / DR, q_[:, 3] / DR; i0_, i1_ = f0_.astype(int), f1_.astype(int); a0_, a1_ = f0_ - i0_, f1_ - i1_
+    b_ = G[q_[:, 0].astype(int), q_[:, 1].astype(int), 0]; ncnt = len(q_); r = np.arange(nrow, nrow + ncnt); cnt0 = nrow; nrow += ncnt
+    rows.extend([r] * 4); cols.extend([b_ + i1_, b_ + i1_ + 1, b_ + i0_, b_ + i0_ + 1]); vals.extend([1 - a1_, a1_, a0_ - 1, -a0_]); rhs.append(np.ones(ncnt)); wts.append(float(os.environ.get("WC", "3")) * q_[:, 4]); kind.append(np.full(ncnt, 9, np.int8))
+    say(f"one-turn rows from the CT: {ncnt}, weight {os.environ.get('WC', '3')}")
 # anchor
 m = np.isfinite(Sb).ravel(); r = np.arange(nrow, nrow + m.sum())
 rows.append(r); cols.append(np.nonzero(m)[0]); vals.append(np.ones(m.sum())); rhs.append(Sb.ravel()[m]); wts.append(np.full(m.sum(), WA)); kind.append(np.full(m.sum(), 5, np.int8)); nrow += m.sum()
+PIN = os.environ.get("PIN")   # "SLAB:za,zb ...": S of an earlier slab (its OUTDIR) held at the z from za to zb (scan level), weight WPIN, not reweighted: slabs solved between two finished ones
+if PIN:
+    x_pin = np.full((NZ, NT, NR), np.nan, np.float32)
+    for it_ in PIN.split():
+        d_, _, zz = it_.rpartition(":"); za_, zb_ = map(int, zz.split(",")); gp = open(f"{d_}/grid.txt").read().split(); assert int(gp[3]) == DZ and int(gp[5]) == NT and float(gp[7]) == DR, "PIN: another grid"
+        Sp = np.load(f"{d_}/S.npy", mmap_mode="r")
+        for z in range(za_, zb_ + 1, DZ): x_pin[(z - ZA) // DZ] = Sp[(z - int(gp[1])) // DZ]
+    m = np.isfinite(x_pin).ravel(); r = np.arange(nrow, nrow + m.sum()); rows.append(r); cols.append(np.nonzero(m)[0]); vals.append(np.ones(m.sum())); rhs.append(x_pin.ravel()[m].astype(np.float64)); wts.append(np.full(m.sum(), float(os.environ.get("WPIN", "10")))); kind.append(np.full(m.sum(), 8, np.int8)); nrow += m.sum()
+    say(f"pinned to neighbouring slabs: {int(m.sum() / NT / NR)} z nodes")
 WCUT = float(os.environ.get("WCUT", "0"))
 if WCUT > 0:   # the seam theta' = 2pi- -> 0: S continuous with the ideal slope hand/NT, every (z, rho), hard (not reweighted)
     i0 = G[:, NT - 1, :].ravel(); i1 = G[:, 0, :].ravel(); add(i0, i1, np.full(len(i0), HAND / NT), WCUT, 8)
@@ -340,7 +364,7 @@ if RIDGE:
     ridge_score(x, "sync filled")
 # IRLS
 w = w0.copy()
-lnk = ([(far0, far0 + nfar)] if FAR else []) + ([(win0, win0 + nwin)] if nwin else [])   # long links
+lnk = ([(far0, far0 + nfar)] if FAR else []) + ([(win0, win0 + nwin)] if nwin else []) + ([(cnt0, cnt0 + ncnt)] if ncnt else [])   # long links
 def nolong(M):   # M without them, for the hierarchy: they fill its coarse levels
     for a_, b_ in lnk: M = M - A[a_:b_].T @ sp.diags(w[a_:b_] ** 2) @ A[a_:b_]
     return M
@@ -354,12 +378,15 @@ for it in range(NIT):
         dw = np.where(np.abs(v - tgt) < 0.3, WR ** 2, 0.0)
         M = (M + Ar.T @ sp.diags(dw) @ Ar).tocsr(); rr = rr + Ar.T @ (dw * tgt)
     tm = time.time(); tol = RTOL if it == NIT - 1 else max(RTOL, 1e-3)
-    if PREC == "amg" and it < 2: amg = None; amg = Amg(nolong(M))   # (without the far rows: their long links fill the coarse levels; the weights settle after the first round: that hierarchy serves the rest)
+    if PREC == "amg" and it < int(os.environ.get("NAMG", "2")): amg = None; amg = Amg(nolong(M))   # (without the far rows: their long links fill the coarse levels; the weights settle after the first round: that hierarchy serves the rest)
     ts = time.time(); x, info = pcg(M, rr, x, tol, int(os.environ.get("CGIT", "600")), amg if PREC == "amg" else precond)
     say(f"  assembly {tm - ta:.0f} s, hierarchy {ts - tm:.0f} s, pcg ({PREC}) {info} iterations to {tol:.0e}, {time.time() - ts:.0f} s")
     res = A @ x - b
     eps = np.where(K < 3, 0.05, 0.1)
     w = w0 * np.where((K == 5) | (K == 8), 1.0, 1 / np.sqrt(np.maximum(np.abs(res), eps) / eps))   # L1 on gradients, Huber-ish on fibres
+    if ncnt:   # L1 for the first solve, then a pair that fits no one turn drops out
+        q_ = slice(cnt0, cnt0 + ncnt); e = res[q_]; w[q_] = w0[q_] * (1 / np.sqrt(np.maximum(np.abs(e), 0.1) / 0.1) if it < 1 else 1 / (1 + (e / 0.25) ** 2))
+        say(f"one-turn rows: p50 of S across a gap {1 + np.median(e):.2f}, off by > 1/4 turn {(np.abs(e) > .25).mean():.1%}, > 1/2 {(np.abs(e) > .5).mean():.1%} (too few turns {(e < -.5).mean():.1%}, too many {(e > .5).mean():.1%})")
     KC = float(os.environ.get("KC", "0"))
     if KC and it >= 1:   # the sync's steps across the sheets: L1 for the first two solves, then capped: one off by much more than KC turn drops out
         q_ = np.nonzero(K == 0)[0]; e = res[q_]; w[q_] = w0[q_] / (1 + (e / KC) ** 2); say(f"steps across the sheets off by over {KC} turn (weight under half): {(np.abs(e) > KC).mean():.2%}")
@@ -385,6 +412,7 @@ if RIDGE: ridge_score(x, "phi")
 g = np.abs((A @ x - b)[:ngrad]) > 0.25
 say(f"switch candidates: {g.sum()} overridden phase edges of {ngrad}")
 np.save(f"{out}/conflict_rows.npy", np.nonzero(g)[0].astype(np.int32))
+if os.environ.get("NOPH"): say(f"done ({time.time() - t0:.0f} s)"); sys.exit()
 # the solved phase as a half-res cartesian slab (z ZA/2 .. ZB/2)
 hz = np.arange(ZA // 2, ZB // 2 + 1); out_ph = np.full((len(hz), P.shape[1], P.shape[2]), -32768, np.int16)
 YY, XX = np.mgrid[0:P.shape[1], 0:P.shape[2]]
