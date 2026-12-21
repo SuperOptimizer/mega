@@ -322,8 +322,8 @@ class Amg:   # one V cycle on pyamg's smoothed aggregation hierarchy, single pre
         if k == len(self.L): return self.inv @ b
         x = self.smooth(k, None, b); r = b - self.L[k][0] @ x; return self.smooth(k, x + self.L[k][4] @ self.cycle(k + 1, self.L[k][5] @ r), b)
     def __call__(self, r): n = np.linalg.norm(r); return self.cycle(0, (r / n).astype(np.float32)).astype(np.float64) * n
-def pcg(M, rhs, x, tol, maxit, pre):   # flexible (the V cycle is single precision, and may be of an earlier round's M)
-    M = Mul(M); r = rhs - M @ x; z = pre(r); p = z.copy(); rz = r @ z; n0 = np.linalg.norm(rhs)
+def pcg(M, rhs, x, tol, maxit, pre, n0=None):   # flexible (the V cycle is single precision, and may be of an earlier round's M)
+    M = Mul(M); r = rhs - M @ x; z = pre(r); p = z.copy(); rz = r @ z; n0 = n0 or np.linalg.norm(rhs)
     for k in range(maxit):
         q = M @ p; al = rz / (p @ q); x = x + al * p; r0 = r; r = r - al * q; rn = np.linalg.norm(r) / n0
         if rn < tol: return x, k + 1
@@ -362,8 +362,13 @@ if RIDGE:
             f"sheet straightness: RMS of ridge centres from their spiral sheet {np.sqrt(np.mean(d ** 2)) * pitch:.2f} vox (pitch {pitch:.1f}; random {pitch / np.sqrt(12):.1f})")
         return off
     ridge_score(x, "sync filled")
+if PIN:   # start on the pinned nodes, the change needed there spread linearly in z between them
+    X3 = x.reshape(NZ, NT, NR).astype(np.float64); pz = np.nonzero(np.isfinite(x_pin).all((1, 2)))[0]; D_ = x_pin[pz] - X3[pz]
+    for iz in range(NZ): k = int(np.clip(np.searchsorted(pz, iz) - 1, 0, max(len(pz) - 2, 0))); k1 = min(k + 1, len(pz) - 1); f_ = np.clip((iz - pz[k]) / max(pz[k1] - pz[k], 1), 0, 1); X3[iz] += (1 - f_) * D_[k] + f_ * D_[k1]
+    x = X3.ravel()
 # IRLS
-w = w0.copy()
+w = w0.copy(); WARM = os.environ.get("WARM") == "1"   # INIT is a finished solve: start from its weights too, not from L2, and hold every round to RTOL
+if WARM: res = A @ x - b; eps = np.where(K < 3, 0.05, 0.1); w = w0 * np.where((K == 5) | (K == 8), 1.0, 1 / np.sqrt(np.maximum(np.abs(res), eps) / eps))
 lnk = ([(far0, far0 + nfar)] if FAR else []) + ([(win0, win0 + nwin)] if nwin else []) + ([(cnt0, cnt0 + ncnt)] if ncnt else [])   # long links
 def nolong(M):   # M without them, for the hierarchy: they fill its coarse levels
     for a_, b_ in lnk: M = M - A[a_:b_].T @ sp.diags(w[a_:b_] ** 2) @ A[a_:b_]
@@ -377,9 +382,9 @@ for it in range(NIT):
         v = Ar @ x; off = np.angle(np.mean(np.exp(2j * np.pi * v))) / (2 * np.pi); tgt = np.round(v - off) + off
         dw = np.where(np.abs(v - tgt) < 0.3, WR ** 2, 0.0)
         M = (M + Ar.T @ sp.diags(dw) @ Ar).tocsr(); rr = rr + Ar.T @ (dw * tgt)
-    tm = time.time(); tol = RTOL if it == NIT - 1 else max(RTOL, 1e-3)
+    tm = time.time(); tol = RTOL if it == NIT - 1 or WARM else max(RTOL, 1e-3)
     if PREC == "amg" and it < int(os.environ.get("NAMG", "2")): amg = None; amg = Amg(nolong(M))   # (without the far rows: their long links fill the coarse levels; the weights settle after the first round: that hierarchy serves the rest)
-    ts = time.time(); x, info = pcg(M, rr, x, tol, int(os.environ.get("CGIT", "600")), amg if PREC == "amg" else precond)
+    ts = time.time(); x, info = pcg(M, rr, x, tol, int(os.environ.get("CGIT", "600")), amg if PREC == "amg" else precond, np.linalg.norm(A.T @ (w ** 2 * b * (K != 8))) if PIN else None)   # (the pins hold S itself: their share of the right side is so large that the relative test would pass at once)
     say(f"  assembly {tm - ta:.0f} s, hierarchy {ts - tm:.0f} s, pcg ({PREC}) {info} iterations to {tol:.0e}, {time.time() - ts:.0f} s")
     res = A @ x - b
     eps = np.where(K < 3, 0.05, 0.1)
