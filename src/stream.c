@@ -46,6 +46,7 @@
 #endif
 
 static int sync_disk(int fd) { return (int)syscall(306, fd); }   /* (syncfs on x86-64: mcc's libc names neither) */
+enum { FT = 4, AHEAD = 10 };   /* a URL: rows of windows fetched at once (a curl each), rows ahead of the one being blended */
 enum { BZ = 8, BYX = 64, C = 128, B3 = BZ * BYX * BYX, NTH = 16 };
 static int64_t mn(int64_t a, int64_t b) { return a < b ? a : b; }
 static int64_t mx(int64_t a, int64_t b) { return a > b ? a : b; }
@@ -79,7 +80,9 @@ typedef struct {
     int http, absent;
     char url[1024], cache[1100], sep;
     int64_t cch[3], cnc[3];
-    pthread_t fth;
+    pthread_t fth[FT];
+    int64_t fnext, ftake;               /* the next row to give a thread; the next to take its chunks */
+    uint8_t *fdone;                     /* rows fetched, in any order; frow: all below it */
     pthread_cond_t fcv;
     int64_t frow, crow;                 /* rows fetched; the row being blended */
     uint8_t *have, *gone;               /* chunks on disk [cz cy cx]; [cz cy] removed */
@@ -329,15 +332,15 @@ static void on_blend(void *arg, int nth, const float *g, const float *y, int64_t
 }
 
 /* ---- a URL: the chunks of the rows of windows ahead, by one curl a row ---- */
-static int curl_get(strm *s, char **keys, int64_t n, int64_t *left)   /* n keys; the ones not settled moved to the front, *left of them; -1: curl not run */
+static int curl_get(strm *s, int id, char **keys, int64_t n, int64_t *left)   /* n keys; the ones not settled moved to the front, *left of them; -1: curl not run */
 {
     char cfg[1200], cmd[2600], ln[2600];
-    snprintf(cfg, sizeof cfg, "%s/curl.cfg", s->cache);
+    snprintf(cfg, sizeof cfg, "%s/curl%d.cfg", s->cache, id);
     FILE *f = fopen(cfg, "w");
     if (!f) return -1;
-    for (int64_t i = 0; i < n; i++) fprintf(f, "url = \"%s/%s\"\noutput = \"%s/part.%lld\"\n", s->url, keys[i], s->cache, (long long)i);
+    for (int64_t i = 0; i < n; i++) fprintf(f, "url = \"%s/%s\"\noutput = \"%s/part%d.%lld\"\n", s->url, keys[i], s->cache, id, (long long)i);
     fclose(f);
-    snprintf(cmd, sizeof cmd, "curl -s --parallel --parallel-max 48 --connect-timeout 20 --speed-limit 1000 --speed-time 60 -K '%s' -w '%%{http_code} %%{exitcode} %%{filename_effective}\\n'", cfg);
+    snprintf(cmd, sizeof cmd, "curl -s --parallel --parallel-max 64 --connect-timeout 20 --speed-limit 1000 --speed-time 60 -K '%s' -w '%%{http_code} %%{exitcode} %%{filename_effective}\\n'", cfg);
     f = popen(cmd, "r");
     if (!f) return -1;
     uint8_t *done = calloc((size_t)n, 1);
@@ -353,7 +356,12 @@ static int curl_get(strm *s, char **keys, int64_t n, int64_t *left)   /* n keys;
             struct stat st;
             snprintf(p, sizeof p, "%s/%s", s->cache, keys[i]);
             for (char *q = p + strlen(s->cache) + 1; (q = strchr(q, '/')); q++) *q = 0, mkdir(p, 0777), *q = '/';
-            if (!stat(fn, &st) && !rename(fn, p)) done[i] = 1, s->bget += st.st_size, s->nget++, s->dbytes += st.st_size, s->dpeak = mx(s->dpeak, s->dbytes);
+            if (!stat(fn, &st) && !rename(fn, p)) {
+                done[i] = 1;
+                pthread_mutex_lock(&s->mu);
+                s->bget += st.st_size, s->nget++, s->dbytes += st.st_size, s->dpeak = mx(s->dpeak, s->dbytes);
+                pthread_mutex_unlock(&s->mu);
+            }
         } else {
             unlink(fn);
             if (!ex && s->absent && code == s->absent) done[i] = 1;
@@ -368,13 +376,13 @@ static int curl_get(strm *s, char **keys, int64_t n, int64_t *left)   /* n keys;
     *left = m;
     return 0;
 }
-static int fetch_keys(strm *s, char **k, int64_t n)
+static int fetch_keys(strm *s, int id, char **k, int64_t n)
 {
     const char *te = getenv("MEGA_FETCH_TRIES");   /* (8: about two minutes of a server not answering) */
     const int nt = te && atoi(te) > 0 ? atoi(te) : 8;
     for (int t = 0; n && t < nt && !s->fquit; t++) {
         if (t) sleep(t < 5 ? 1u << t : 30);
-        if (curl_get(s, k, n, &n)) return -1;
+        if (curl_get(s, id, k, n, &n)) return -1;
     }
     if (n) fprintf(stderr, "mega infer: %s: %lld chunks could not be fetched (first %s)\n", s->url, (long long)n, k[0]);
     for (int64_t i = 0; i < n; i++) free(k[i]);
@@ -386,8 +394,8 @@ static char *ckey(const strm *s, int64_t z, int64_t y, int64_t x)
     snprintf(b, sizeof b, "%lld%c%lld%c%lld", (long long)z, s->sep, (long long)y, s->sep, (long long)x);
     return strdup(b);
 }
-/* the chunks of nb boxes (o, of n voxels) not here yet, in one go */
-static int fetch_boxes(strm *s, const int64_t (*o)[3], int64_t nb, const int64_t n[3])
+/* the chunks of nb boxes (o, of n voxels) nobody has taken yet, taken (s->mu held): their keys, *mm of them */
+static char **take(strm *s, const int64_t (*o)[3], int64_t nb, const int64_t n[3], int64_t *mm)
 {
     char **ks = nullptr;
     int64_t m = 0, cap = 0;
@@ -403,24 +411,33 @@ static int fetch_boxes(strm *s, const int64_t (*o)[3], int64_t nb, const int64_t
                     *h = 1, ks[m++] = ckey(s, z, y, x);
                 }
     }
-    const int r = m ? fetch_keys(s, ks, m) : 0;
-    free(ks);
-    return r;
+    *mm = m;
+    return ks;
 }
+typedef struct { strm *s; int id; } fjob;
 static void *fetch_main(void *arg)
 {
-    strm *s = arg;
+    strm *s = ((fjob *)arg)->s;
+    const int id = ((fjob *)arg)->id;
+    free(arg);
     const int64_t nr = (s->iz1 - s->iz0) * s->ng[1];
-    for (int64_t r = 0; r < nr; r++) {
+    for (;;) {
         pthread_mutex_lock(&s->mu);
-        while (!s->fquit && !s->bad && r > s->crow + 4) pthread_cond_wait(&s->fcv, &s->mu);
-        const int q = s->fquit || s->bad;
+        const int64_t r = s->fnext++;
+        while (r < nr && !s->fquit && !s->bad && r > s->crow + AHEAD) pthread_cond_wait(&s->fcv, &s->mu);
+        /* (the chunks taken in row order: one taken by a later row first would be missing from the earlier row when that counts as here) */
+        while (r < nr && !s->fquit && !s->bad && s->ftake != r) pthread_cond_wait(&s->fcv, &s->mu);
+        const int q = r >= nr || s->fquit || s->bad;
+        int64_t m = 0;
+        char **ks = q ? nullptr : take(s, (int64_t[][3]){{s->pos[0][s->iz0 + r / s->ng[1]], s->pos[1][r % s->ng[1]], 0}}, 1, (int64_t[]){s->T, s->T, s->sh[2]}, &m);
+        if (!q) s->ftake = r + 1, pthread_cond_broadcast(&s->fcv);
         pthread_mutex_unlock(&s->mu);
         if (q) break;
-        const int e = fetch_boxes(s, (int64_t[][3]){{s->pos[0][s->iz0 + r / s->ng[1]], s->pos[1][r % s->ng[1]], 0}}, 1, (int64_t[]){s->T, s->T, s->sh[2]});
+        const int e = m ? fetch_keys(s, id, ks, m) : 0;
+        free(ks);
         pthread_mutex_lock(&s->mu);
         if (e) s->bad = 1;
-        else s->frow = r + 1;
+        else for (s->fdone[r] = 1; s->frow < nr && s->fdone[s->frow];) s->frow++;
         pthread_cond_broadcast(&s->fcv);
         pthread_mutex_unlock(&s->mu);
         if (e) break;
@@ -473,7 +490,7 @@ static int http_open(strm *s, const char *url)
             if (strcmp(u, s->url)) return fprintf(stderr, "mega infer: %s holds chunks of %s\n", s->cache, u), -1;
         } else if (put_file(p, s->url, strlen(s->url))) return -1;
     }
-    if (fetch_keys(s, (char *[]){strdup(".zarray")}, 1)) return -1;
+    if (fetch_keys(s, 0, (char *[]){strdup(".zarray")}, 1)) return -1;
     char p[1300], js[8192] = {0};
     snprintf(p, sizeof p, "%s/.zarray", s->cache);
     FILE *f = fopen(p, "r");
@@ -524,10 +541,15 @@ static int64_t pass(strm *s, const char *ckpt, nt_arr *a, int64_t c0, int64_t c1
     s->front = malloc(sizeof *s->front * (size_t)s->nby);
     for (int64_t i = 0; i < s->nby; i++) s->front[i] = s->z0 / BZ;
     s->stg = calloc((size_t)NC, sizeof *s->stg), s->cov = calloc((size_t)NC, sizeof *s->cov), s->cvc = calloc((size_t)NC, 1);
-    s->frow = 0, s->crow = 0, s->fquit = 0;
+    s->frow = 0, s->crow = 0, s->fquit = 0, s->fnext = 0, s->ftake = 0;
     if (s->http) {
         http_forget(s);
-        if (pthread_create(&s->fth, nullptr, fetch_main, s)) return -1;
+        s->fdone = calloc((size_t)(nl * s->ng[1]), 1);
+        for (int t = 0; t < FT; t++) {
+            fjob *j = malloc(sizeof *j);
+            *j = (fjob){s, t};
+            if (pthread_create(&s->fth[t], nullptr, fetch_main, j)) return -1;
+        }
     }
     printf("mega infer: z %lld .. %lld: %lld windows in %lld layers of %lld x %lld\n", (long long)s->z0, (long long)s->z1, (long long)NW, (long long)nl,
            (long long)s->ng[1], (long long)s->ng[2]);
@@ -537,7 +559,8 @@ static int64_t pass(strm *s, const char *ckpt, nt_arr *a, int64_t c0, int64_t c1
     if (nw >= 0 && !s->bad) retire(s, NTH, s->iz1, 0);
     if (s->http) {
         pthread_mutex_lock(&s->mu), s->fquit = 1, pthread_cond_broadcast(&s->fcv), pthread_mutex_unlock(&s->mu);
-        pthread_join(s->fth, nullptr);
+        for (int t = 0; t < FT; t++) pthread_join(s->fth[t], nullptr);
+        free(s->fdone);
     }
     if (s->bad) nw = -1;
     if (nw < 0) return -1;   /* (the process ends) */
@@ -670,11 +693,22 @@ int infer_stream(int argc, char **argv)
                 const int64_t e = k == 0 ? i / 64 : k == 1 ? i / 8 % 8 : i % 8, gk = mn((s.sh[k] + 63) / 64, 8);
                 o[i][k] = gk > 1 ? (int64_t)llround((double)mn(e, gk - 1) * (double)(s.sh[k] - 64) / (double)(gk - 1)) : 0;
             }
-        if (fetch_boxes(&s, (const int64_t(*)[3])o, 512, (int64_t[]){64, 64, 64})) return 1;
+        int64_t m;
+        char **ks = take(&s, (const int64_t(*)[3])o, 512, (int64_t[]){64, 64, 64}, &m);
+        if (m && fetch_keys(&s, 0, ks, m)) return 1;
+        free(ks);
     }
     char norm[300];
     if (infer_norm_setup(a, in, norm, sizeof norm)) return 1;
     if (getenv("MEGA_INFER_FAKE")) strcat(norm, "; FAKE NET (a test)");
+    const char *de = getenv("MCUDA_DRY");
+    if (de && !strcmp(de, "1") && !s.dry) {   /* (nwc's gpurun first runs a command on a GPU that computes zeros, to compile: they must not count as
+                                                 finished layers. One window compiles all there is) */
+        float *x = nt_host_alloc(sizeof *x * (size_t)(s.T * s.T * s.T)), *y = nt_host_alloc(sizeof *y * (size_t)(s.T * s.T * s.T));
+        for (int64_t i = 0; i < s.T * s.T * s.T; i++) x[i] = (float)(i % 7) - 3;
+        for (int k = 0; k < 2; k++) teacher_run(ckpt, x, s.T, y);
+        return fprintf(stderr, "mega infer --stream: MCUDA_DRY: kernels compiled, nothing written\n"), 0;
+    }
     if (!s.dry) {
         if (config(&s, ckpt, zarr, step, norm)) return 1;
         if ((s.fcov = open_map(&s, "coverage.u8", s.nc[0] * s.nc[1] * s.nc[2])) < 0 || (s.fwin = open_map(&s, "windows.u8", s.ng[0] * s.ng[1] * s.ng[2])) < 0 ||

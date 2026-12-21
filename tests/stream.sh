@@ -96,6 +96,8 @@ for i, (sh, ch, sep, T) in enumerate([([517, 390, 333], 128, "/", 64), ([420, 30
     run(ck, z, d + "nz", "--stream", "--tile", T, env={"MEGA_SCANNORM": "1", "MEGA_SCANSTAT_DIR": D}); run(ck, z, d + "nr", "--tile", T, env={"MEGA_SCANNORM": "1", "MEGA_SCANSTAT_DIR": D})
     n_ = unz(d + "nr/ink.u8.zst")
     check(t + " whole-scan statistics = in memory", ink(d + "nz", sh) == n_ and n_ != ref)
+    r = run(ck, z, d + "md", "--stream", "--tile", T, env={"MCUDA_DRY": "1"})
+    check(t + " a dry GPU (MCUDA_DRY) writes nothing", r.returncode == 0 and os.listdir(d + "md") == [])
     check(t + " another run's directory refused", run(ck, z, d + "st", "--stream", "--tile", T, "--step", "0.5", ok=False).returncode != 0)
     # killed at random points, then finished
     o, kills = d + "rs", 0
@@ -110,13 +112,14 @@ for i, (sh, ch, sep, T) in enumerate([([517, 390, 333], 128, "/", 64), ([420, 30
         def log_message(self, *a): pass
         def do_GET(self):
             H.n += 1
+            if random.random() < 0.1: time.sleep(0.3)      # (chunks land out of order)
             if H.dead or (H.n % 7 == 3 and not self.path.endswith(".zarray") and "999999" not in self.path): return self.send_error(503)
             super().do_GET()
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(H, directory=D))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     u = "http://127.0.0.1:%d/%s" % (srv.server_port, os.path.basename(z))
     run(ck, u, d + "ht", "--stream", "--tile", T)
-    left = [f for r, _, fs in os.walk(d + "ht/ct-cache-0-1") for f in fs if f not in (".zarray", "url.txt", "curl.cfg")]
+    left = [f for r, _, fs in os.walk(d + "ht/ct-cache-0-1") for f in fs if f not in (".zarray", "url.txt") and not f.startswith("curl")]
     check(t + " over HTTP with 503s = in memory, cache emptied", ink(d + "ht", sh) == ref and not left, str(left[:3]))
     run(ck, u, d + "hn", "--stream", "--tile", T, env={"MEGA_SCANNORM": "1", "MEGA_SCANSTAT_DIR": d + "hn"})
     check(t + " over HTTP with whole-scan statistics = in memory", ink(d + "hn", sh) == n_)
