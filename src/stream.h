@@ -58,7 +58,20 @@ typedef struct {
     pthread_t lth;
     pthread_cond_t lcond;
     double tsync;
+    _Atomic int64_t nstall;             /* downloads that stood still, killed and asked for again */
 } strm;
+/* a line a minute on what has moved (MEGA_BEAT: seconds, 0 none), and a warning when nothing has: say writes the program's own part to b and
+   returns a number that grows with its work */
+typedef struct {
+    strm *s;
+    const char *prog;
+    int64_t (*say)(void *arg, char *b, size_t n);
+    void *arg;
+    pthread_t th;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int quit, on;
+} beat;
 typedef struct { strm *s; int id; } fjob;
 
 void par(int64_t n, int nth, void (*fn)(int64_t, void *), void *arg);   /* fn(i, arg) for i in [0, n) on nth threads, taken in turn */
@@ -70,6 +83,8 @@ void *fetch_main(void *arg);
 int on_read(void *s, int64_t w, int after);                             /* before and after window w is read: waits for its chunks, checks them */
 void drop_chunks(strm *s, int64_t A, int64_t B, int64_t Y);             /* the cached chunks below z A, and those below z B and y Y */
 int check_copy(nt_arr *a, const char *zarr, const char *url, const int64_t sh[3], int64_t z0, int64_t z1, int force);
+void beat_start(beat *b, strm *s, const char *prog, int64_t (*say)(void *, char *, size_t), void *arg);
+void beat_stop(beat *b);
 /* finished chunk layers made to last and marked behind the run: start (cvc the pass's codes, 2 and 3 written), the layers below k are done, wait for all */
 int layers_start(strm *s, const uint8_t *cvc);
 void layers_done(strm *s, int64_t k);
