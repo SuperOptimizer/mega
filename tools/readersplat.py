@@ -1,4 +1,4 @@
-"""readersplat.py SEGDIRS OUT --scroll S --scan ID [--boxes K] [--box E] [--weight W]: 2D reader maps of published 9 um segments lifted to
+"""readersplat.py SEGDIRS OUT --scroll S --scan ID [--boxes K] [--box E] [--weight W] [--jobs J]: 2D reader maps of published 9 um segments lifted to
 3D training items (mega ft's irt encoding) on the native scan, nothing degraded.
 SEGDIRS: comma-separated dirs, each x.tif y.tif z.tif meta.json (tifxyz, level-0 voxels) and r3.tif r4.tif (reader-v3 / v4, u8, the mesh's
 grid at 1/scale). All segments of one scan are pooled: a box may hold several sheets. K boxes of E^3 (default 320), greedy by min(ink, not ink):
@@ -12,7 +12,7 @@ labelled pixels (-10..+10) whose lightly smoothed CT is under the gap level (pea
 and they win over ink. A pixel whose
 face lies over 5.5 voxels from the traced sheet, or 1.5 off its neighbourhood's, or on a sheet of low contrast, gets no target. Boxes pass build/reserved (reserved thirds and the dev set, 256 voxels) before any CT is read, and stay clear of --avoid.
 -> OUT-bK/{vol9.zarr, irtarget.zarr, prep.json}, one items line each; a depth check: CT and ink / no-ink contrast by depth from the face."""
-import json, os, subprocess, sys, time, urllib.request, concurrent.futures as cf
+import json, multiprocessing as mp, os, subprocess, sys, time, urllib.request, concurrent.futures as cf
 import numpy as np, tifffile, zarr, numcodecs
 from numcodecs import Blosc
 from scipy import ndimage as ni
@@ -67,7 +67,8 @@ while len(B) < K:
     B.append((o, hi)); used |= np.all((pts[:3] >= o[:, None]) & (pts[:3] < hi[:, None]), 0)
 print(f"{len(B)} boxes hold {used.mean():.2f} of the labelled points, {(used & (pts[3] > 0)).sum() / max((pts[3] > 0).sum(), 1):.2f} of the ink", flush=True)
 D = np.arange(-12, 12.01, .5, np.float32); comp = Blosc(cname="zstd", clevel=5, shuffle=Blosc.BITSHUFFLE)
-for b, (o, hi) in enumerate(B):
+def cut(b):
+    o, hi = B[b]
     c0, c1 = o // 128, (hi - 1) // 128 + 1; ks = [(z, y, x) for z in range(c0[0], c1[0]) for y in range(c0[1], c1[1]) for x in range(c0[2], c1[2])]; A = np.zeros((c1 - c0) * 128, np.uint8)
     with cf.ThreadPoolExecutor(12) as ex:
         for q, v in zip(ks, ex.map(chunk, ks)): z = (np.array(q) - c0) * 128; A[z[0]:z[0] + 128, z[1]:z[1] + 128, z[2]:z[2] + 128] = v
@@ -100,3 +101,5 @@ for b, (o, hi) in enumerate(B):
     json.dump({"scroll": S, "scan": SCAN, "box_level0": [o.tolist(), hi.tolist()], "segments": used_seg, "ink_vox": int((t > 1).sum()), "neg_vox": int((t == 1).sum()), "air_vox": int(AIR.sum()), "ct_profile": m0[:13].round(1).tolist(), "ct_contrast_by_depth": con}, open(od + "/prep.json", "w"), indent=1)
     print(f"  b{b} {o.tolist()} segments {len(used_seg)}, ink {(t > 1).sum()} not ink {(t == 1).sum()} (air {AIR.sum()}); contrast at -6..+6 {con}", flush=True)
     print(f"{os.path.basename(OUT)}-b{b}\t{od}/vol9.zarr\t{od}/irtarget.zarr\t-\t{WT}\tirt\tscroll:{S},labels:reader-v34,reserved-checked", flush=True)
+with mp.get_context("fork").Pool(int(arg("--jobs", 1))) as pool: pool.map(cut, range(len(B)), chunksize=1)
+print("READERSPLAT DONE", flush=True)

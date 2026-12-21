@@ -15,6 +15,7 @@ Apart from PHerc0139, r9's scroll rows are all 2.4 um scans degraded to 9 um; th
 - **Rows:** tools/readersplat.py on 15 segments with legible text (0009B 5, 0814 5, 0841 3, 0306B 1, 0343 1), boxes of 320^3; none on 0211 or 1447. Ink where both readers are over .45 (soft, 2 voxels at the inner face), not ink where both are under .30 near legible ink, disagreement ignored, air and cracks beside labelled sheet not ink. Item weight .65.
 - **Arms:** r9synTod-s8's recipe with and without these rows, seeds 8 and 9, 3000 steps, all four trained afresh on one build.
 - **Go, fixed before any result, all in both seeds:** (1) PHerc0211 rank correlation at least .35 and at least .10 above the same-seed control; (2) letters visible to a reader who does not know the arm; (3) frag6 and frag5 (full items, k 0) no more than .01 below the same-seed control.
+- **Beside it, not in the rule:** the same score on PHerc1447 w058 and w062; panels of every arm, passed or not; which segments the rows came from.
 - **Limit:** the 0211 reference is partly made of the two teachers, so (1) shows that the net copies them on an unseen scroll, not that it is right. The correlation with argus-v3 alone is reported beside it; frag6 and frag5 are the check against real ink.
 
 The earlier rule, kept for a later run with the 2.4 um teacher as an extra source:

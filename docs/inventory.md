@@ -256,7 +256,7 @@ The rule for using them: 5 and 6 stay held out; 0500P2 is ink9um validation and 
 | Frag6 PHerc51Cr4Fr8 | DLS 3.24 + 7.91 um | ir.png on the 3.24 um surface | yes | validation only |
 | PHerc0343P | ESRF 2.215 um + 4.32 um (TA) | 17-band multispectral (420 nm to 1050 nm; IR bands 700, 730, 780, 850, 940, 1050 x2) jpgs, ~17 MB each, plus PSC tif; front-surface path 2um_front_surface | no: ufsm2 fragir registered the published label canvas, residual p50 12.8 um / p90 27.7 um | train candidate |
 | PHerc0500P2 | ESRF 2.215 um + 4.317 um | 17-band multispectral | no | out (ink9um validation) |
-| PHerc0009B | 4.32 um TA | 17-band multispectral | no | out (no papyrus contrast in ultra; Grand Prize scroll, check reserved first) |
+| PHerc0009B | 4.32 um TA | 17-band multispectral | no | out (no papyrus contrast in ultra; not a Grand Prize scroll: the prize page and reserved.tsv list the same 13 without it, checked 2026-12-20) |
 
 Prior work (read only, never modify: /vesuvius is scroll data): /vesuvius/ufsm/ufsm2/fragir (registration of label canvases
 to CT: faces.py, reg2d.py, warp_label.py, render_mesh.py, verify.py, regmap.py) and /vesuvius/ultra/fragir (*.fill: binary labels
