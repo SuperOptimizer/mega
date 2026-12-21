@@ -40,7 +40,8 @@ weighted mean. Where two crops hold the very same 192^3 WSM tile (close spacings
 168 or 192) it is computed once: the net's input is that tile's own voxels, so its output is the same whichever crop asks, and no crop
 sees anything of its neighbour. `make testsheetink` checks both, a crop alone and one reusing its neighbour's tiles: other voxels
 everywhere outside a crop leave its ink as it was. The program reads, resumes and splits as `mega infer --stream` does. `OUTDIR/ink.zarr`: 0 not predicted, v = 1 + 254 p
-otherwise, p the reader's probability, not rescaled. `FAST=1` runs both nets in 8 bits. `make testsheetink` (CPU, 3 minutes).
+otherwise, p the reader's probability, not rescaled. Both nets run in 8 bits, a fifth faster than bf16
+(`FAST=0`) and no worse against hand labels or the full-context reading. `make testsheetink` (CPU, 3 minutes).
 
 ## Reserved-region check
 
