@@ -808,6 +808,32 @@ static int pass(run *r, int64_t c0, int64_t c1)   /* the unfinished chunk layers
     return 0;
 }
 
+/* how a WSM file's tiles are to be standardised: its own training setting (WSM v3's holds ct_norm "zscore_nonzero", kept by tools/wsmextract.py), else
+   WSM v2's, as villa's first inference script had it (its training's z-score kept less ink: .383 of the labels on PHerc0358 against .396) */
+static int wsm_in_of(const char *path)
+{
+    static const char K[] = "zscore_nonzero";
+    enum { KN = sizeof K - 1 };
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    const size_t in = ZSTD_DStreamInSize(), out = ZSTD_DStreamOutSize();
+    char *a = xm(in), *b = xm(out + KN);
+    ZSTD_DStream *d = ZSTD_createDStream();
+    ZSTD_initDStream(d);
+    size_t keep = 0, n;
+    int r = WSM_VILLA;
+    while (r == WSM_VILLA && (n = fread(a, 1, in, f)) > 0)
+        for (ZSTD_inBuffer i = {a, n, 0}; r == WSM_VILLA && i.pos < i.size;) {
+            ZSTD_outBuffer o = {b + keep, out, 0};
+            if (ZSTD_isError(ZSTD_decompressStream(d, &o, &i))) { r = -1; break; }
+            const size_t m = keep + o.pos;
+            if (memmem(b, m, K, KN)) r = WSM_NONZERO;
+            keep = m < KN - 1 ? m : KN - 1;
+            memmove(b, b + m - keep, keep);
+        }
+    ZSTD_freeDStream(d), fclose(f), free(a), free(b);
+    return r;
+}
 static int same_or_put(const char *path, const char *b)
 {
     char *o = calloc(1 << 20, 1);
@@ -925,7 +951,7 @@ int cmd_sheetink(int argc, char **argv)
     const char *cache = nullptr, *source = nullptr, *lattice = "cubic", *list = nullptr, *umb = nullptr;
     int64_t Z0 = 0, Z1 = INT64_MAX, si = 0, sn = 1, step = 192;
     int force = 0;
-    r.c = SHEETS_DEFAULT, r.dir = INK_REVERSE, r.batch = 1, r.nw = 4, r.out = 4, r.in = 4, r.cap = 1, r.wsmin = WSM_VILLA, r.turn = 1, r.tdeg = 30, r.tstr = .05;
+    r.c = SHEETS_DEFAULT, r.dir = INK_REVERSE, r.batch = 1, r.nw = 4, r.out = 4, r.in = 4, r.cap = 1, r.wsmin = -1, r.turn = 1, r.tdeg = 30, r.tstr = .05;
     for (int i = 6; i < argc; i++) {
         const int m = i + 1 < argc;
         if (!strcmp(argv[i], "--z") && i + 2 < argc) Z0 = atoll(argv[i + 1]), Z1 = atoll(argv[i + 2]), i += 2;
@@ -965,6 +991,7 @@ int cmd_sheetink(int argc, char **argv)
                                "       [--ink OUT,IN] [--cap 0|1] [--tiles 8|4] [--wsm-in villa|zscore|nonzero] [--minarea N] [--band J,N,C] [--fold F] [--split 1|0] [--sheets 0|1] [--turn 1|0] [--turn-from DEG,STRENGTH] [--search V] [--batch B] [--rtile T] [--jobs N] [--cache DIR] [--source URL] [--allow-mismatch] [--flip]\n"
                                "  the crops' corners on multiples of --step: all of them; even: those whose three multiples sum to an even number; body: all even or all odd\n"
                                "  --umb FILE: \"z y x\" lines or json with \"control_points\", linear in z. --flip: the reader is shown each sheet's layers the other way round (a control: ink should go)\n"
+                               "  --wsm-in: how WSM's tiles are standardised; else as the checkpoint says (v3: over its nonzero voxels; v2: villa)\n"
                                "  --split 1 (default): a folded crop's sheets are found over up to four planes; 0: the crop is dropped. 1 covers more papyrus (PHerc0211: 93 to 97%%)\n"
                                "    and changes unfolded crops not at all. Ink read in folds is not validated, and about 1 folded plane in 7 may be read from the wrong side\n"
                                "  --sheets 1: the crops' sheets and their ink, read in both layer orders, kept in OUTDIR/sheets (one unbroken run; the second order is a control)\n"
@@ -988,6 +1015,7 @@ int cmd_sheetink(int argc, char **argv)
         if (http_open(s, zarr)) return 1;
         in = s->cache;
     }
+    if (r.wsmin < 0 && (r.wsmin = r.fake ? WSM_VILLA : wsm_in_of(r.wsm)) < 0) return fprintf(stderr, "mega sheetink: %s cannot be read\n", r.wsm), 1;
     if (!(r.a = nt_arr_open(in))) return fprintf(stderr, "mega sheetink: %s: %s\n", in, nt_data_error()), 1;
     if (!getenv("NT_ZARR_CACHE_MB")) nt_arr_cache(r.a, 3LL << 30);
     nt_arr_shape(r.a, s->sh);

@@ -41,7 +41,7 @@ details. `make teststream` checks it on the CPU (about 4 minutes).
     MODELS=dir ./sheetink.sh ZARR_OR_URL OUTDIR Y,X                      # a whole scan; Y,X or a file of points: the umbilicus
     MODELS=dir ./sheetink.sh ZARR_OR_URL OUTDIR umbilicus.json 5120 6144 # a z range
 
-Each crop of at most 2.5 mm is worked on alone: WSM v2 on its corners, the papyrus sheets its phase and the CT show, a 2D ink reader
+Each crop of at most 2.5 mm is worked on alone: the winding surface model (WSM v3; `WSM=2`: v2) on its corners, the papyrus sheets its phase and the CT show, a 2D ink reader
 on each sheet flattened, and that ink put back round the sheet's inner face (`--ink 4,4`: from 4 voxels into the sheet to 4
 past the face, toward the umbilicus; nowhere further than half way to the next sheet found in the crop, `--cap 0` lifts that). Crops meet only in a
 weighted mean. Where two crops hold the very same 192^3 WSM tile (close spacings such as `--step` 72 with crops of 264, not the usual
@@ -51,6 +51,12 @@ everywhere outside a crop leave its ink as it was. The program reads, resumes an
 otherwise, p the reader's probability, not rescaled. Both nets run in 8 bits, a fifth faster than bf16
 (`FAST=0`) and no worse against hand labels or the full-context reading. `make testsheetink` (CPU, 4 minutes).
 
+**The sheet finder** is WSM v3 (huggingface scrollprize/winding_surface_model_v3) since December 21, 2026, chosen by us and not by a test it passed: on
+PHerc0358, both without turning, it keeps .407 of the labelled ink against v2's .396 (we had asked for .02 more) and covers a little more of
+it (.90 against .84 on the hardest surface); on PHerc1447 w058 hand-label AUC is .784 against .791. Its page has no licence and no model card, and this
+repository holds no weights. Its input is standardised over the nonzero voxels, as the checkpoint itself says; `WSM=2 ./sheetink.sh`
+(and `./getmodels.sh`) goes back to v2.
+
 **Folds.** Where a crop's sheets run in several directions, they are found over up to four planes, each with the part of the crop that lies
 along it (`--split 1`, the default; `--split 0` drops such a crop whole, as before). On 168 slices of PHerc0211 that covers 97.1% of the
 papyrus instead of 92.9%, with no harm on two segments below the reserved thirds. What it does not show: ink read in folds is not
@@ -58,8 +64,8 @@ validated, and about 1 folded plane in 7 may be read from the wrong side (the um
 
 **Turned papyrus.** The reader reads letters turned by some 45 degrees badly, and a crop's sheets stand with z up whichever way the papyrus
 lies. Where the fibres, measured on the crop's own CT, stand 30 degrees or more off the axes, the reader sees the sheets turned to them, on a
-384 px tile instead of 288, and its ink is turned back (`--turn 0`: never; `--turn-from DEG,STRENGTH`: other limits). On PHerc0358 this keeps
-.485 of the labelled ink instead of .398 (mean of three surfaces); no crop of the PHerc1447 and PHerc0211 segments we test on is turned. What it
+384 px tile instead of 288, and its ink is turned back (`--turn 0`: never; `--turn-from DEG,STRENGTH`: other limits). On PHerc0358 this kept,
+measured with WSM v2, .485 of the labelled ink instead of .398 (mean of three surfaces); no crop of the PHerc1447 and PHerc0211 segments we test on is turned. What it
 does not show: the limits were chosen on PHerc0358 itself, whose labels were drawn from models' maps, and no other tilted scroll was tested.
 
 The umbilicus says which face of a sheet is the inner one, nothing else. Its file is the challenge's own
