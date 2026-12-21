@@ -1598,6 +1598,9 @@ static void infer_prec(int argc, char **argv)
     if (e && !strcmp(e, "bf16")) return;
     setenv("NWC_ATTN_FP8", "1", 0);   /* (attention in fp8 too: a7da, 2026-12-15, w4deg-s7 and b4up s7 within 0.003 of bf16 on frag6 / p4h /
                                          frag5 with the ViT GEMMs bf16; 0.297 vs 0.383 s a window bf16. NWC_ATTN_FP8=0 turns it off) */
+    /* the up-convolutions' channels in voxel order, the concats' fp8 writers reading the skips' stored codes, buffers of 100 MB or
+       more bf16: 0.248 -> 0.234 s a window on a 5060 Ti (vast job 1550), the output no further from bf16's */
+    setenv("MEGA_UPCM", "1", 0), setenv("NWC_QCAT_WIDE", "1", 0), setenv("NWC_STORE_BF16", "100", 0);
     if (getenv("NWC_PREC_SET")) return;
     char x[1024], want[128], ln[256];
     const ssize_t k = readlink("/proc/self/exe", x, sizeof x - 64);
