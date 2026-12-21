@@ -15,7 +15,7 @@ p4h box and harness band (z 50000-55000) are never sampled. Per source scan and 
 /data/mega/scanstat/SCAN-MODE.json; the item file adds the item -> source map (origin, voxel scale) for the field.
 Statistics as src/scanstat.c computes them: Otsu over the voxels > 0, papyrus = voxels > t, mean / std; voxels > 0's mean / std;
 the papyrus mean per 16 z x 12 radius (from the scan's y x centre) bin over the scan median, filled and 3x3 smoothed.
-Run from the mega checkout on forlindesk2 (build/reserved), niced."""
+Run from the mega checkout on the desk (build/reserved), niced."""
 import json, os, sys
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

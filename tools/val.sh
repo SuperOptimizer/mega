@@ -1,5 +1,5 @@
 #!/bin/sh
-# val.sh CKPT NAME [ITEMS]: mega's validation harness (M0) for a dino_guided-format checkpoint, from the mega checkout on forlindesk2:
+# val.sh CKPT NAME [ITEMS]: mega's validation harness (M0) for a dino_guided-format checkpoint, from the mega checkout on the desk:
 # `mega infer` over each item (one gpurun -g mega call each, in a 60G systemd scope), then tools/fragscore.py (thin slab, k 0..4).
 # ITEMS (default "frag5 frag6 p4h"): frag5 / frag6 = fragments 5-6 (DLS 7.91 um -> 9.362 um, /data/mega/frag/fragN);
 # p4h = the Paris 4 held-out band's boxes (ESRF 2.4 um -> 9.362 um by M1, /data/mega/p4h/bK), pooled; ink9 = the official ink_9um
@@ -7,13 +7,20 @@
 # 46527 (PHerc1667's degraded boxes left out: its labels peak > 8 voxels off, tools/ink9check.py, 2026-12-14); each item's k 2
 # AUC also to /data/mega/val/NAME.items.txt (the two scrolls disagree: pooled hides it).
 # Predictions go to <item>/pred-NAME; the table to /data/mega/val/NAME.txt. INFER_ARGS: added to `mega infer` (e.g. "--step 0.75").
-# INFER=infer2 (G4, the prize-legal pipeline): `mega infer2 CKPT SR4 ...` (SR4: sr4's .nwc, default /home/forrest/fast/mega/sr4r1/last.nwc)
+# INFER=infer2 (G4, the prize-legal pipeline): `mega infer2 CKPT SR4 ...` (SR4, required: sr4's .nwc, or dir:D)
 # over the cores holding labelled surface points (tools/i2cubes.py, I2CORE = the core, default 224), the rest 0; INFER_ARGS go to infer2.
 # Precision: mega infer's default (fp8 activations, data/prec-infer.set, from 2026-12-14; MEGA_INFER_PREC=bf16 for the old harness numbers).
 set -u
 export MCUDA_SASS_FALLBACKS=${MCUDA_SASS_FALLBACKS:-/data/mega/val/sass-fallbacks.log}   # (a950's audit: kernels that fell back to NVIDIA's compiler)
 C=$1 N=$2 ITEMS=${3:-frag5 frag6 p4h} D=/data/mega PY=${PY:-/data/inksdk-venv-villa/bin/python}
 G=${VAL_G:-sh third_party/nwc/scripts/gpurun.sh -g mega -e 2400}   # (VAL_G: another gpurun call, e.g. "env GPURUN_OWNER=mega sh third_party/nwc/scripts/gpurun.sh -g 1 -e 2400" to leave gpu0 to recon)
+if [ "${INFER:-infer}" = infer2 ]; then
+    case ${SR4:-} in
+    "") echo "val: INFER=infer2 needs SR4 set: sr4's checkpoint (.nwc) or dir:D (infer2.c)" >&2; exit 2 ;;
+    dir:*) [ -d "${SR4#dir:}" ] || { echo "val: SR4=$SR4: no such directory" >&2; exit 2; } ;;
+    *) [ -s "$SR4" ] || { echo "val: SR4=$SR4: no such file, or empty" >&2; exit 2; } ;;
+    esac
+fi
 mkdir -p $D/val
 run() {   # run ITEMDIR
     [ -s "$1/pred-$N/ink.u8.zst" ] && return 0
@@ -25,7 +32,7 @@ run() {   # run ITEMDIR
         if [ "${INFER:-infer}" = infer2 ]; then
             nice $PY tools/i2cubes.py "$1" "$1/pred-$N/cubes.txt" --core "${I2CORE:-224}"   # (I2CORE: --cube less 2 x --margin when INFER_ARGS change them)
             # shellcheck disable=SC2086
-            o=$($G systemd-run --user --scope -q -p MemoryMax=60G build/mega infer2 "$C" "${SR4:-/home/forrest/fast/mega/sr4r1/last.nwc}" "$1/vol9.zarr" "$1/pred-$N" --cubes "$1/pred-$N/cubes.txt" ${INFER_ARGS:-} 2>&1)
+            o=$($G systemd-run --user --scope -q -p MemoryMax=60G build/mega infer2 "$C" "$SR4" "$1/vol9.zarr" "$1/pred-$N" --cubes "$1/pred-$N/cubes.txt" ${INFER_ARGS:-} 2>&1)
             printf "%s\n" "$o" > "$1/pred-$N/infer2.log"
         else
         o=$($G systemd-run --user --scope -q -p MemoryMax=60G build/mega infer "$C" "$1/vol9.zarr" "$1/pred-$N" ${INFER_ARGS:-} 2>&1)

@@ -3,7 +3,7 @@ scan? sr4's pairs (/data/mega/sr4pairs/index.tsv, deg kind, the split's first N)
 NAS volcomp copy (NAS_VOLCOMP; L0 is q 8, L1 q 4) plain and deblocked (volcomp_deblock_ex, zero guard, on the region grown to the
 16-grid plus one block a side, as nwc's nt_arr_read now does), and fetched raw from the open-data bucket. PSNR to raw over the
 box's non-zero raw voxels, at level 0 and after a 4^3 mean (what a 9.362 um view of it keeps); and the block-face share of the error.
-CPU only; run from a mega checkout on forlindesk2 (tools/libvcshim.so with vc_deblock), niced.
+CPU only; run from a mega checkout on the desk (tools/libvcshim.so with vc_deblock), niced.
 12-19 (vs raw S3): L0 q8, 40 held 0814 boxes: 36.32 -> 36.58 dB (+0.26, all better; block faces +0.63), 4^3 mean 47.14 -> 46.86;
 20 train 0009B boxes: 35.77 -> 35.99, 4^3 mean 46.86 -> 46.70; L1 q4, 20 held: 34.33 -> 34.34 (+0.01), 4^3 mean 51.71 -> 51.70."""
 import ctypes, json, os, sys

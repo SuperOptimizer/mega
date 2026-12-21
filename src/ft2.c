@@ -33,11 +33,15 @@ typedef struct {
     int64_t sh[3], lo[3], hi[3];   /* (crops inside [lo, hi): the 9th column's box, else the whole array) */
     double w;
     int irt;
+    int32_t *blk;      /* (up4 irt rows: the 32^3 fine blocks - 8^3 at 9 um - with >= 64 9 um target voxels, z y x fine origins; crops centre on one, as mega ft's) */
+    int64_t nb;
+    int up4;
     umb_line umb;      /* MEGA2_UMB: the item's umbilicus (ZARR.umb.txt; none: zeros) */
     int hasn;          /* snorm: the item's whole-scan papyrus statistics as f2norm's affine (scanstat.c; MEGA_SCANNORM=0: per crop) */
     double snorm[4];
+    int pth;           /* (the scan's papyrus threshold, u8: scanstat's t; 0 unknown - the papyrus-only val AUC and MEGA_FT2_NEGPAP) */
 } f2row;
-typedef struct { uint8_t *ct, *tg, *cf, *va, *fb; double norm[4], lab; int irt; uint64_t seed; int row; aug2_geo g; int64_t d[3], off[3]; int flipped; float umb[3]; } f2crop;   /* (flipped: aug2_flip_code's flip done here, on the host) */   /* (g.on with va null: the source box [d], sampled on the GPU) */
+typedef struct { uint8_t *ct, *tg, *cf, *va, *fb; double norm[4], lab; int irt; uint64_t seed; int row; aug2_geo g; int64_t d[3], off[3]; int flipped; float umb[3]; int pth; } f2crop;   /* (flipped: aug2_flip_code's flip done here, on the host) */   /* (g.on with va null: the source box [d], sampled on the GPU) */
 static f2row *FR;
 static int NFR;
 static char FTSV[1024];
@@ -73,6 +77,41 @@ static double f2u(uint64_t *r) { *r = f2mix(*r); return (double)(*r >> 11) * 0x1
 
 /* the rows of an items2 tsv, each array opened (per caller: the workers open their own). n, or -1 */
 static void f2up_add(nt_arr *A, int m);
+/* an up4 irt row's labelled blocks (12-20: the S2 up4 crops were 0.000-0.002 labelled - the 16-try picker over a whole item hardly
+   ever lands on the thin label shells, so those rows trained on nothing; mega ft, r9's trainer, centres every crop on a random 32^3
+   block holding >= 64 target voxels: the same here, 8^3 blocks of the native 9 um target = 32^3 fine) */
+static pthread_mutex_t f2smu = PTHREAD_MUTEX_INITIALIZER;
+static int32_t **F2SB;
+static int64_t *F2SNB;
+static char **F2SK;
+static int F2SN;
+static int f2scan(f2row *r)
+{
+    enum { BS = 8 };
+    int64_t n[3];
+    for (int a = 0; a < 3; a++) n[a] = r->sh[a] / 4;
+    const int64_t nby = (n[1] + BS - 1) / BS, nbx = (n[2] + BS - 1) / BS;
+    uint8_t *u = malloc((size_t)(BS * n[1] * n[2]));
+    int64_t cap = 1024;
+    r->blk = malloc(sizeof *r->blk * 3 * (size_t)cap), r->nb = 0;
+    for (int64_t z0 = 0; z0 + BS <= n[0]; z0 += BS) {
+        if (nt_arr_read(r->tg, (int64_t[]){z0, 0, 0, BS, n[1], n[2]}, NT_D_U8, u)) return free(u), fprintf(stderr, "mega ft2: %s: read: %s\n", r->name, nt_data_error()), -1;
+        for (int64_t by = 0; by < nby; by++)
+            for (int64_t bx = 0; bx < nbx; bx++) {
+                int64_t k = 0;
+                for (int64_t z = 0; z < BS; z++)
+                    for (int64_t y = by * BS; y < (by + 1) * BS && y < n[1]; y++)
+                        for (int64_t x = bx * BS; x < (bx + 1) * BS && x < n[2]; x++) k += u[(z * n[1] + y) * n[2] + x] != 0;
+                if (k < 64) continue;
+                if (r->nb == cap) cap *= 2, r->blk = realloc(r->blk, sizeof *r->blk * 3 * (size_t)cap);
+                r->blk[3 * r->nb] = (int32_t)(4 * z0), r->blk[3 * r->nb + 1] = (int32_t)(4 * by * BS), r->blk[3 * r->nb + 2] = (int32_t)(4 * bx * BS);
+                r->nb++;
+            }
+    }
+    free(u);
+    if (!r->nb) fprintf(stderr, "mega ft2: %s: no labelled 8^3 block (random crops)\n", r->name);
+    return 0;
+}
 static int f2rows(const char *tsv, f2row **out)
 {
     FILE *f = fopen(tsv, "r");
@@ -109,9 +148,24 @@ static int f2rows(const char *tsv, f2row **out)
         nt_arr_shape(r->ct, r->sh);
         if (up4) {
             if (!strcmp(cop, "-")) strcpy(cop, ctp);   /* (the coarse input: the 9 um CT itself, read as it is) */
-            f2up_add(r->ct, 1), f2up_add(r->tg, 2), f2up_add(r->cf, 2), f2up_add(r->fv, 2), f2up_add(r->fh, 2);
+            f2up_add(r->ct, 1), f2up_add(r->co, 0), f2up_add(r->tg, 2), f2up_add(r->cf, 2), f2up_add(r->fv, 2), f2up_add(r->fh, 2);
             for (int a = 0; a < 3; a++) r->sh[a] *= 4;
+            r->up4 = 1;   /* (and native rows' handles below as mode 0: a registry miss aborts) */
+            if (r->irt) {   /* (scanned once per row index, shared by every worker's f2rows) */
+                pthread_mutex_lock(&f2smu);   /* (keyed by the target's path: --items and --val TSVs share the cache) */
+                int si = -1, bad = 0;
+                for (int i = 0; i < F2SN; i++)
+                    if (!strcmp(F2SK[i], tgp)) { si = i; break; }
+                if (si >= 0) r->blk = F2SB[si], r->nb = F2SNB[si];
+                else if (!(bad = f2scan(r))) {
+                    F2SB = realloc(F2SB, sizeof *F2SB * (size_t)(F2SN + 1)), F2SNB = realloc(F2SNB, sizeof *F2SNB * (size_t)(F2SN + 1)), F2SK = realloc(F2SK, sizeof *F2SK * (size_t)(F2SN + 1));
+                    F2SB[F2SN] = r->blk, F2SNB[F2SN] = r->nb, F2SK[F2SN] = strdup(tgp), F2SN++;
+                }
+                pthread_mutex_unlock(&f2smu);
+                if (bad) return fclose(f), -1;
+            }
         }
+        if (!up4) f2up_add(r->ct, 0), f2up_add(r->co, 0), f2up_add(r->tg, 0), f2up_add(r->cf, 0), f2up_add(r->fv, 0), f2up_add(r->fh, 0);
         if (unet2_umb()) umb_load(ctp, &r->umb);
         double wmu, wsd;
         if (wscan_on()) {   /* (mode 1, bankstat: the S1 bank's mapping, x = (u8 - mu) / sd of the source scan) */
@@ -120,7 +174,8 @@ static int f2rows(const char *tsv, f2row **out)
         } else if (scanstat_on()) {   /* (inference normalises by the scan's statistics: the crops alike) */
             scanstat ss;
             if (scanstat_get(r->ct, ctp, &ss)) return fprintf(stderr, "mega ft2: %s: scan statistics failed\n", nm), fclose(f), -1;
-            r->hasn = 1, r->snorm[0] = 0, r->snorm[1] = 255, r->snorm[2] = ss.mu, r->snorm[3] = 1 / ss.sd;
+            if (normmap_on()) normmap(&ss.mu, &ss.sd);   /* (ss: this row's copy) */
+            r->hasn = 1, r->snorm[0] = 0, r->snorm[1] = 255, r->snorm[2] = ss.mu, r->snorm[3] = 1 / ss.sd, r->pth = ss.t;
         }
         long long b[6];
         const int hb = *bx && strcmp(bx, "-") && sscanf(bx, "%lld,%lld,%lld,%lld,%lld,%lld", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6;
@@ -134,11 +189,30 @@ static int f2rows(const char *tsv, f2row **out)
 }
 /* "up4:" rows (a 9.362 um item at 2.4 um, its arrays read 4x): the CT by trilinear (sample centres, (j + 0.5) / 4 - 0.5, edges
    clamped: infer2's SR4 "-"), targets and confidences nearest; the coarse input is the 9 um CT itself */
-#define F2UPN 1024
-static nt_arr *F2UPA[F2UPN];
-static int F2UPM[F2UPN], F2UPC;
-static void f2up_add(nt_arr *A, int m) { if (A && F2UPC < F2UPN) F2UPA[F2UPC] = A, F2UPM[F2UPC++] = m; }
-static int f2up_mode(const nt_arr *A) { for (int i = 0; i < F2UPC; i++) if (F2UPA[i] == A) return F2UPM[i]; return 0; }
+/* (the up4 handles' registry: growable and locked - 12-20: it was a fixed 1024 entries, unlocked; every worker's f2rows opens its own
+   handles, so with 231 up4 rows x 3 handles x (main + 8 workers) the workers' handles were never registered and read natively -
+   the up4 crops of every S2 run read 9 um arrays at 2.4 um coordinates: 0.003 labelled) */
+static nt_arr **F2UPA;
+static int *F2UPM, F2UPC, F2UPCAP;
+static pthread_mutex_t f2upmu = PTHREAD_MUTEX_INITIALIZER;
+static void f2up_add(nt_arr *A, int m)
+{
+    if (!A) return;
+    pthread_mutex_lock(&f2upmu);
+    if (F2UPC == F2UPCAP) F2UPCAP = F2UPCAP ? 2 * F2UPCAP : 4096, F2UPA = realloc(F2UPA, sizeof *F2UPA * (size_t)F2UPCAP), F2UPM = realloc(F2UPM, sizeof *F2UPM * (size_t)F2UPCAP);
+    F2UPA[F2UPC] = A, F2UPM[F2UPC++] = m;
+    pthread_mutex_unlock(&f2upmu);
+}
+static int f2up_mode(const nt_arr *A)
+{
+    pthread_mutex_lock(&f2upmu);
+    int m = -1;
+    for (int i = 0; i < F2UPC; i++)
+        if (F2UPA[i] == A) { m = F2UPM[i]; break; }
+    pthread_mutex_unlock(&f2upmu);
+    if (m < 0) fprintf(stderr, "mega ft2: an array handle missing from the up4 registry (every row's handles are registered, native ones as 0): aborting\n"), abort();
+    return m;
+}
 static int f2read(nt_arr *A, const int64_t lo[3], const int64_t hi[3], uint8_t *out);
 static int f2read_up(nt_arr *A, int m, const int64_t lo[3], const int64_t hi[3], uint8_t *out)
 {
@@ -232,7 +306,21 @@ static int f2make(f2row *R, int nr, double wsum, uint64_t idx, f2crop *o)
     int64_t q[3] = {0, 0, 0}, phi[3];
     uint8_t *pc = malloc((size_t)n);
     uint8_t *pt = malloc((size_t)n);
+    const char *vq = getenv("MEGA_FT2_VQ");   /* (MEGA_FT2_VQ=z,y,x: every crop at that origin - the infer2 tensor check; MEGA_FT2_VDUMP) */
+    long long vqz, vqy, vqx;
+    if (vq && sscanf(vq, "%lld,%lld,%lld", &vqz, &vqy, &vqx) == 3) {
+        q[0] = vqz, q[1] = vqy, q[2] = vqx;
+        for (int a = 0; a < 3; a++) phi[a] = q[a] + P;
+        if (f2read(w->ct, q, phi, pc)) return free(pc), free(pt), -1;
+    } else
     for (int t = 0; t < 16; t++) {   /* (a place with >= 30 % foreground and, irt rows, >= 10 % labelled: irt 0 is no label) */
+        if (w->nb > 0) {   /* (a labelled block, jittered +-P/8: f2scan) */
+            const int32_t *bk = w->blk + 3 * (int64_t)(f2mix(r += 0x9e37) % (uint64_t)w->nb);
+            for (int a = 0; a < 3; a++) {
+                const int64_t o = bk[a] + 16 - P / 2 + (int64_t)(f2mix(r += 0x9e37) % (uint64_t)(P / 4 + 1)) - P / 8;
+                q[a] = o < w->lo[a] ? w->lo[a] : o > w->hi[a] - P ? w->hi[a] - P : o, phi[a] = q[a] + P;
+            }
+        } else
         for (int a = 0; a < 3; a++) q[a] = w->lo[a] + (int64_t)(f2mix(r += 0x9e37) % (uint64_t)(w->hi[a] - w->lo[a] - P + 1)), phi[a] = q[a] + P;
         if (f2read(w->ct, q, phi, pc) || (w->irt && f2read(w->tg, q, phi, pt))) return free(pc), free(pt), -1;
         int64_t nz = 0, nl = 0;
@@ -292,7 +380,9 @@ static int f2make(f2row *R, int nr, double wsum, uint64_t idx, f2crop *o)
             for (int64_t i = 0; i < nn; i++) g.lat[a * nn + i] += (float)o->off[a];
         }
         for (size_t i = 0; i < nb; i += 8) nl += (w->irt ? o->tg[i] != 0 : 1) && (!o->cf || o->cf[i]);
-        o->lab = (double)nl * 8 / (double)nb, o->irt = w->irt, o->seed = sd, o->row = ri, o->g = g;
+        o->lab = (double)nl * 8 / (double)nb, o->irt = w->irt, o->seed = sd, o->row = ri, o->g = g, o->pth = w->pth;
+        if (getenv("MEGA_FT2_LABDBG")) printf("crop %s (nb %lld): geo box %lld..%lld %lld..%lld %lld..%lld, q %lld %lld %lld, labelled %.4f\n", w->name, (long long)w->nb,
+                                              (long long)g.lo[0], (long long)g.hi[0], (long long)g.lo[1], (long long)g.hi[1], (long long)g.lo[2], (long long)g.hi[2], (long long)q[0], (long long)q[1], (long long)q[2], o->lab);
         o->flipped = !aug2_flip_geo(&o->g, aug2_flip_code(&FC, sd));   /* (the output's flip as the lattice's: one program, not 32) */
         return 0;
     }
@@ -321,10 +411,11 @@ static int f2make(f2row *R, int nr, double wsum, uint64_t idx, f2crop *o)
     aug2_hist(o->ct, n, h);
     f2norm(h, o->norm);
     if (w->hasn) memcpy(o->norm, w->snorm, sizeof o->norm);
-    o->irt = w->irt, o->seed = sd, o->row = ri;
+    o->irt = w->irt, o->seed = sd, o->row = ri, o->pth = w->pth;
     int64_t nl = 0;
     for (int64_t i = 0; i < n; i += 8) nl += (w->irt ? o->tg[i] != 0 : 1) && o->va[i] && (!o->cf || o->cf[i]);
     o->lab = (double)nl * 8 / (double)n;
+    if (getenv("MEGA_FT2_LABDBG")) printf("crop %s (nb %lld): q %lld %lld %lld, labelled %.4f\n", w->name, (long long)w->nb, (long long)q[0], (long long)q[1], (long long)q[2], o->lab);
     return 0;
 }
 static void *f2worker(void *arg)
@@ -400,6 +491,16 @@ static nt f2loss(const aug2_cfg *c, const f2crop *k, const aug2_in *in)
     nt x, t, m;
     aug2_apply(c, k->seed, k->g.on ? &k->g : nullptr, P, in, &x, &t, &m);
     if (unet2_umb()) x = umb_input(k->umb, P, x);
+    if (k->pth > 0 && getenv("MEGA_FT2_NEGPAP") && atoi(getenv("MEGA_FT2_NEGPAP"))) {
+        /* (MEGA_FT2_NEGPAP=1, 12-20: a negative label counts only on papyrus - CT at or above the scan's papyrus threshold, on the
+           normalised input x = (u8 - mu) / sd before the net; positives always. The p4n shells' negatives were 41 % air, and the
+           ink head learnt brightness: val .65 = raw CT's .647, papyrus-only .53) */
+        const double xt = ((double)k->pth - k->norm[2]) * k->norm[3];
+        nt xs = nt_reshape(nt_slice(x, (int64_t[]){0, 0, 0, 0, 0}, (int64_t[]){1, 1, P, P, P}), 4, (int64_t[]){1, P, P, P});
+        nt tp = nt_reshape(t, 4, (int64_t[]){1, P, P, P});
+        nt keep = nt_max(nt_cast(nt_ge(xs, nt_const(xt)), NT_F32), nt_cast(nt_gt(tp, nt_const(0.5)), NT_F32));
+        m = nt_mul(m, keep);
+    }
     nt_mega2_out o;
     nt h = unet2_forward(x, &o);
     /* MEGA2_SLAB=S: the loss per z-slab of S planes, each slab's mean weighted by its share (nwc's slice fold makes a slice of h
@@ -481,6 +582,7 @@ static void f2val(int step)
     enum { NB = 4096 };
     const int64_t P = FP, P3 = P * P * P;
     int64_t *h = calloc(4 * NB, sizeof *h);   /* (k 0 ink, k 0 not, k 2 ink, k 2 not) */
+    int64_t *hp = calloc(4 * NB, sizeof *hp);   /* (the same over papyrus voxels only: CT >= the scan's threshold) */
     int64_t *hf = calloc(4 * NB, sizeof *hf);   /* (MEGA_FIBRE: v fibre, v not, h fibre, h not - against the teacher's p > 0.5, papyrus voxels) */
     float *fv = FFWT ? malloc(sizeof(float) * 2 * (size_t)P3) : nullptr;
     int nfv = 0;
@@ -497,9 +599,16 @@ static void f2val(int step)
         if (unet2_umb()) x = umb_input(k->umb, P, x);
         nt_mega2_out o;
         nt hh = unet2_forward(x, &o);
+        const char *vdd = v == 0 ? getenv("MEGA_FT2_VDUMP") : nullptr;
+        float *vxx = vdd ? malloc(sizeof(float) * (size_t)P3) : nullptr;
+        if (vxx) nt_out(x, vxx);
         nt_out(nt_sigmoid(nt_slice(hh, (int64_t[]){0, U2_INK, 0, 0, 0}, (int64_t[]){1, U2_INK + 1, P, P, P})), VX[0]), nt_out(t, VX[1]), nt_out(m, VX[2]);
         if (fv && k->fb) nt_out(nt_sigmoid(nt_add(nt_conv(o.f0, FFWT, (int[]){1, 1, 1}, (int[]){0, 0, 0}, (int[]){1, 1, 1}, 1), FFB)), fv);
         nt_step_end();
+        if (vxx) {
+            wfile(vdd, "x.f32", vxx, sizeof(float) * (size_t)P3), wfile(vdd, "y.f32", VX[0], sizeof(float) * (size_t)P3), free(vxx);
+            printf("mega ft2: val crop 0 dumped to %s (row %d, norm %g %g %g %g, P %lld)\n", vdd, k->row, k->norm[0], k->norm[1], k->norm[2], k->norm[3], (long long)P);
+        }
         if (fv && k->fb) {
             nfv++;
             for (int ch = 0; ch < 2; ch++)
@@ -518,6 +627,7 @@ static void f2val(int step)
                 int b = (int)(VX[0][i] * NB);
                 b = b < 0 ? 0 : b >= NB ? NB - 1 : b;
                 h[(2 * pass + (VX[1][i] > 0.5f ? 0 : 1)) * NB + b]++;
+                if (k->pth > 0 && !k->g.on && k->ct[i] >= k->pth) hp[(2 * pass + (VX[1][i] > 0.5f ? 0 : 1)) * NB + b]++;
             }
         }
     }
@@ -540,6 +650,11 @@ static void f2val(int step)
             }
         free(p), free(nm);
     }
+    int64_t ppos = 0, pall = 0;
+    for (int i = 0; i < NB; i++) ppos += hp[i], pall += hp[i] + hp[NB + i];
+    if (pall) printf("val papyrus at step %d (%lld labelled papyrus voxels, ink %.3f): AUC k 0 %.4f k 2 %.4f\n", step, (long long)pall, (double)ppos / (double)pall,
+                     f2auc(hp, hp + NB, NB), f2auc(hp + 2 * NB, hp + 3 * NB, NB));
+    free(hp);
     printf("val at step %d (%d crops, %lld labelled voxels, ink %.3f): AUC k 0 %.4f k 2 %.4f\n", step, VN, (long long)nall, nall ? (double)npos / (double)nall : 0.0,
            f2auc(h, h + NB, NB), f2auc(h + 2 * NB, h + 3 * NB, NB));
     if (nfv) printf("fibre val at step %d (%d crops; vs the teacher's p > 0.5 on papyrus): AUC vertical %.4f horizontal %.4f\n", step, nfv,
@@ -571,6 +686,7 @@ int cmd_ft2(int argc, char **argv)
         else if (!strcmp(a, "--workers")) nw = atoi(v);
         else if (!strcmp(a, "--seed")) FSEED = strtoull(v, nullptr, 10);
         else if (!strcmp(a, "--geo")) FC.geo_p = (float)atof(v);
+        else if (!strcmp(a, "--flips")) FC.flips = atoi(v);   /* (0: no flips / transposes, for a fit test) */
         else if (!strcmp(a, "--save")) save = atoi(v);
         else if (!strcmp(a, "--gpu-sample")) FGPU = atoi(v);
         else if (!strcmp(a, "--val")) vtsv = v;
@@ -639,7 +755,9 @@ int cmd_ft2(int argc, char **argv)
         if (nt_load_opt(d, &opt)) return fprintf(stderr, "mega ft2: %s: cannot resume\n", d), 1;
         if (unet2_meta_post("mega ft2: resume", 0)) return 1;
     }
-    unet2_set_norm(wscan_on() ? 1 : scanstat_on() ? 2 : 0);   /* (m2.meta.norm 2: scanstat.c's whole-scan v2 sidecars, level-0 boxes; S2 moves to 1, bankstat) */
+    const int nm = wscan_on() ? 1 : scanstat_on() ? normmap_on() ? 3 : 2 : 0;
+    if (opt.t > 0 && unet2_meta_norm() >= 0 && unet2_meta_norm() != nm) return fprintf(stderr, "mega ft2: %s: m2.meta.norm %d, this run %d\n", d, unet2_meta_norm(), nm), 2;
+    unet2_set_norm(nm);   /* (m2.meta.norm 2: scanstat.c's whole-scan v2 sidecars, level-0 boxes; S2 moves to 1, bankstat) */
     unet2_meta_tag();
     atomic_store(&fnext, (long long)opt.t * 2);
     printf("mega ft2: P %lld, %d rows (%s), init %s, %.2fM parameters, lr %.3g -> %.3g (warm-up %d), %d steps from %lld, geo %.2f aug %.2f,%.2f,%.2f,%.2f,%.2f\n",
@@ -659,6 +777,11 @@ int cmd_ft2(int argc, char **argv)
     int ns = 0, lkp = 0, nfib = 0;
     const int lk0 = (int)opt.t;
     const int dry = getenv("MCUDA_DRY") && *getenv("MCUDA_DRY") && strcmp(getenv("MCUDA_DRY"), "0");
+    double kl[3] = {0, 0, 0}, kl0[3] = {0, 0, 0};
+    int kn[3] = {0, 0, 0}, kn0[3] = {0, 0, 0};
+    const int itfirst = (int)opt.t;
+    const double lfl = getenv("MEGA_FT2_LABFLOOR") ? atof(getenv("MEGA_FT2_LABFLOOR")) : 0.006;   /* (about half the up4 mix's expected .012-.064 at P512) */
+    const char *lexp = getenv("MEGA_FT2_LABEXP");   /* (the expected fraction, logged beside the measured: from the TSV's maker) */
     for (int it = (int)opt.t; it < steps; it++) {
         const double tq = f2now();
         f2crop k = f2take();
@@ -673,12 +796,28 @@ int cmd_ft2(int argc, char **argv)
         nfib += k.fb != nullptr;
         free(k.ct), free(k.tg), free(k.va), free(k.cf), free(k.fb), aug2_geo_free(&k.g);
         if (isfinite(lv[0])) sl += lv[0], slab += k.lab, ns++;
+        {   /* (labelled fraction by kind: up4 irt, native irt, prob; MEGA_FT2_LABFLOOR (0.02): an irt kind under it over the run's
+               first 50 steps stops the run - 12-20, the up4 crops had been ~0 labelled for days) */
+            const int kd = R[k.row].irt ? (R[k.row].up4 ? 0 : 1) : 2;
+            kl[kd] += k.lab, kn[kd]++, kl0[kd] += k.lab, kn0[kd]++;
+        }
         if ((it + 1) % 50 == 0) {
             printf("step %d: loss %.4f lr %.3g labelled %.3f | %.0f ms/step (wait %.0f) | rss %.0f MB, %d programs%s\n", it + 1, sl / fmax(ns, 1), opt.lr,
                    slab / fmax(ns, 1), (f2now() - t0) * 20, tw * 20, f2rss(), nwc_jit_get_stats().programs, FFW > 0 ? (snprintf(FFMSG, sizeof FFMSG, " | fibre crops %d", nfib), FFMSG) : "");
             fflush(stdout);
+            printf("  labelled by kind%s%s%s: up4 %.3f (%d crops), native %.3f (%d), prob %.3f (%d)\n", lexp ? " (expected " : "", lexp ? lexp : "", lexp ? ")" : "", kn[0] ? kl[0] / kn[0] : 0.0, kn[0], kn[1] ? kl[1] / kn[1] : 0.0, kn[1],
+                   kn[2] ? kl[2] / kn[2] : 0.0, kn[2]);
+            for (int d = 0; d < 3; d++) kl[d] = 0, kn[d] = 0;
             sl = slab = 0, ns = 0, nfib = 0, tw = 0, t0 = f2now();
         }
+        if (it + 1 == itfirst + 50)
+            for (int d = 0; d < 2; d++)
+                if (kn0[d] && kl0[d] / kn0[d] < lfl) {
+                    printf("mega ft2: STARVED: %s rows' crops %.4f labelled over the first 50 steps (< MEGA_FT2_LABFLOOR %g): stopping\n", d ? "native irt" : "up4 irt", kl0[d] / kn0[d], lfl);
+                    fflush(stdout);
+                    atomic_store(&fstop, 1);
+                    return 4;
+                }
         if (leak && it + 1 == lk0 + leak) lkr = f2rss(), lkp = nwc_jit_get_stats().programs;   /* (after the warm-up steps: every graph seen) */
         if (VN && ((it + 1) % vevery == 0 || it + 1 == steps)) f2val(it + 1);
         if (((it + 1) % save == 0 || it + 1 == steps) && !dry) {   /* (no checkpoint from gpurun's dry pass: the real run would resume from it and train nothing) */

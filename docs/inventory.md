@@ -7,7 +7,7 @@ predictions, and the provenance of each with respect to the reserved regions.
 - Rules: scrollprize.org/prizes, read 2026-12-11.
 - Scan lists and shapes: the vesuvius-challenge-open-data bucket.
 - Models: huggingface.co/scrollprize. Checkpoint configs were read from the files themselves.
-- Transforms: dl.ash2txt.org/community-uploads/forrest/volcomp, mirrored to forlindesk2:/data/mega/transforms.
+- Transforms: dl.ash2txt.org/community-uploads/forrest/volcomp, mirrored to the desk's /data/mega/transforms.
 
 ## 1. Rules that shape the design
 
@@ -128,7 +128,7 @@ predictions, and the provenance of each with respect to the reserved regions.
 | dinovol_ps8_9.6um_101626 / teacher_305k.pt | 480 MB | v3, 'deeper' conv stem [16, 48, 128, 192], 288 wide, 10 blocks, 6 heads, mlp 7.11, 4 registers; 123.4M; dense head (64 + ink 32 + region 128) | 128^3 crops from 192^3, ~8-9.6 um | **every 8-9 um volume incl. all 13 Grand-Prize scans, whole z range** (z_trim 5%) + 2.4 um scans at scale 2 |
 | dinovol_8um_ps192_102126 / teacher_step_640000.pt | 643 MB | v3, 'deeper' stem [32, 64, 128, 256], 480 wide, 10 blocks, 10 heads, mlp 7.2; 165.4M | 192^3 crops from 288^3, ~8-9.6 um | same as 101626: **saw the reserved thirds** |
 
-**Local copies on forlindesk2:**
+**Local copies on the desk:**
 - /data/mega/hf/{dinovol_ps8_9.6um_101626, dinovol_8um_ps192_102126}
 - /vesuvius/ultra/upstream/dinovol_v2_ps8_with_paris4_352500
 
@@ -143,12 +143,12 @@ predictions, and the provenance of each with respect to the reserved regions.
 
 ### Winding surface model v2 (mega's base from 2026-12-15, coordinator / user)
 
-- **Weights:** huggingface scrollprize/winding_surface_model_v2, wsm_v2_ckpt_025000.pt (forlindesk2 /data/mega/wsm2/). Its ema_model:
+- **Weights:** huggingface scrollprize/winding_surface_model_v2, wsm_v2_ckpt_025000.pt (the desk's /data/mega/wsm2/). Its ema_model:
   the dinovol 'deeper' 480-wide backbone (as dinovol_8um above, 68.61M) with qk_norm and Compass RoPE, fine-tuned from
   g256_compassrope_qknorm_step_781000; CleanTrilinearDecoder + heads, 9.86M.
 - **Source pinned:** ScrollPrize/villa **78180bea4f664f1013445639daded9939ec523f7** ("Srf wind model updates", #3017),
   vesuvius/src/vesuvius/neural_tracing/winding_models/atlas_surface/ (model.py AtlasV9Model, configs/atlas_joint_192_v14_pseudo.json)
-  and atlas_winding/atlas_mini_h.py (BACKBONE, standardise), with dinovol_2 at that commit. Read as data; staged on forlindesk2 at
+  and atlas_winding/atlas_mini_h.py (BACKBONE, standardise), with dinovol_2 at that commit. Read as data; staged on the desk at
   /data/mega/wsm2/src78180bea (only those files; no install or setup run).
 - **Input:** standardise(): (v - mean) / max(std, 1) per crop over all voxels, on the u8 scale (training's; infer_volume.py feeds u8 / 255,
   which training never saw). The backbone pads its convs with zeros.
@@ -179,7 +179,7 @@ predictions, and the provenance of each with respect to the reserved regions.
 Teacher provenance is not pursued further; the notes above stay for the write-up. The reserved-region ban on our own training data
 (every box, every derived volume) applies in full.
 
-## 5. Labels and samples on forlindesk2
+## 5. Labels and samples on the desk
 
 **/vesuvius/ultra/labels/ink-segments:** 2D ink labels on published segments (ink-labels + mesh). None from a Grand-Prize scroll.
 
@@ -256,7 +256,7 @@ The rule for using them: 5 and 6 stay held out; 0500P2 is ink9um validation and 
 | Frag6 PHerc51Cr4Fr8 | DLS 3.24 + 7.91 um | ir.png on the 3.24 um surface | yes | validation only |
 | PHerc0343P | ESRF 2.215 um + 4.32 um (TA) | 17-band multispectral (420 nm to 1050 nm; IR bands 700, 730, 780, 850, 940, 1050 x2) jpgs, ~17 MB each, plus PSC tif; front-surface path 2um_front_surface | no: ufsm2 fragir registered the published label canvas, residual p50 12.8 um / p90 27.7 um | train candidate |
 | PHerc0500P2 | ESRF 2.215 um + 4.317 um | 17-band multispectral | no | out (ink9um validation) |
-| PHerc0009B | 4.32 um TA | 17-band multispectral | no | out (no papyrus contrast in ultra; Grand Prize scroll, check reserved first) |
+| PHerc0009B | 4.32 um TA | 17-band multispectral | no | out (no papyrus contrast in ultra; not a Grand Prize scroll: the prize page and reserved.tsv list the same 13 without it, checked 2026-12-20) |
 
 Prior work (read only, never modify: /vesuvius is scroll data): /vesuvius/ufsm/ufsm2/fragir (registration of label canvases
 to CT: faces.py, reg2d.py, warp_label.py, render_mesh.py, verify.py, regmap.py) and /vesuvius/ultra/fragir (*.fill: binary labels

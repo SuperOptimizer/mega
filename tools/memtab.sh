@@ -7,7 +7,7 @@
 # Results 2026-12-15 (5060 Ti): ft 192 10.1 GB with STORE_BF16=100 (0.93 s/step), 256 13.7 GB (1.96), 320 only by offloading
 # ~30 GB/step (74 GB RSS, 6.5), 384 does not fit (18.6 GB: the stem norm backward's 5 full-res buffers); infer 256 4.4 GB,
 # 384 14.7 GB, 512 does not fit.
-cd "$(dirname "$0")/.." || exit 1   # (a mega checkout on forlindesk2 with build/mega)
+cd "$(dirname "$0")/.." || exit 1   # (a mega checkout on the desk with build/mega)
 export NWC_TUNE=cached NWC_SEARCH=cached NWC_MCC=${MCCP:-$HOME/.local/mcc-e65fb69/mcc} NWC_CACHE=/data/nwc-warm NWC_VRAM=15000M NWC_MEM_REPORT=2
 C=/data/mega/hf/ink_3d_dino_guided/ckpt_78k_fullsup.pth L=/data/mega/dl/memtab${L2:+-cf8}
 mkdir -p $L

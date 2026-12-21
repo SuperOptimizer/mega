@@ -1,0 +1,7 @@
+# development set (2026-12-20): published ink segments in the lower two-thirds of two Grand-Prize scrolls, kept out of every training,
+# pretraining, teacher and pseudo-label set. SCROLL SCAN Z0 Y0 X0 Z1 Y1 X1: level-0 voxels, half-open, no margin (build/reserved adds 256).
+PHerc0211	20250821151803	7537	3214	2480	9311	4289	4301
+PHerc1447	20250521151220	11004	2186	2170	14498	4542	5486
+PHerc1447	20250521151220	11006	2162	2149	14499	4590	5550
+PHerc1447	20250521151220	11003	2133	2076	14498	4629	5600
+PHerc1447	20250521151220	11306	2232	2628	14098	3290	5608
