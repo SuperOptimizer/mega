@@ -1,6 +1,6 @@
 /* ======== mega ft2: S2 (docs/plan.md): mega2's ink fine-tune at 2.4 um on items2 rows with aug2 ========
    mega ft2 INIT OUTDIR --items TSV [--p P (256)] [--steps N (20000)] [--lr LR (1e-4)] [--min-lr LR (1e-6)] [--warmup N (500)]
-                [--workers W (4)] [--seed S] [--geo G (0.5)] [--aug I,R,L,V,B (.5,.3,.3,0,.1)] [--save N (2000)]
+                [--workers W (4)] [--seed S] [--det 0|1 (crops in index order, exact losses: A/Bs)] [--geo G (0.5)] [--aug I,R,L,V,B (.5,.3,.3,0,.1)] [--save N (2000)]
    INIT: a `mega distill` checkpoint (d-*.nwc: its m2.* weights; the teachers' and the optimiser's are skipped) or "-" (the init).
    items2 (tsv, a header row "name ..." and '#' lines skipped): name ct coarse tg cf src w enc ("-" for none; coarse "-": the x4 box
    mean of ct; w the row's sampling weight; enc irt | prob, prob when missing; a 9th column box z0,y0,x0,z1,y1,x1 (or "-"): crops only inside it; a 10th, DIR (or "-"), the fibre teacher's DIR/fibre-{v,h}.zarr for
@@ -69,6 +69,9 @@ static f2crop FQB[FQ];
 static int fqn, fqh;
 static atomic_int fstop;
 static atomic_llong fnext;
+static int FDET;           /* --det 1: the crops are taken in index order whatever the workers' speed, and each step's loss is printed exactly: two runs match bit for bit */
+static long long ftaken;   /* (--det: the next index f2take hands out; slot i % FQ holds crop i) */
+static char FFULL[FQ];     /* (--det: 1 a crop, 2 one that failed: skipped) */
 static pthread_mutex_t fmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t fcv = PTHREAD_COND_INITIALIZER, fcv2 = PTHREAD_COND_INITIALIZER;
 
@@ -427,7 +430,18 @@ static void *f2worker(void *arg)
     for (int i = 0; i < nr; i++) ws += R[i].w;
     while (!atomic_load(&fstop)) {
         f2crop c;
-        if (f2make(R, nr, ws, (uint64_t)atomic_fetch_add(&fnext, 1), &c)) { fprintf(stderr, "mega ft2: a crop failed\n"); sleep(1); continue; }
+        const long long ix = atomic_fetch_add(&fnext, 1);
+        const int bad = f2make(R, nr, ws, (uint64_t)ix, &c);
+        if (FDET) {
+            if (bad) fprintf(stderr, "mega ft2: crop %lld failed\n", ix);
+            pthread_mutex_lock(&fmu);
+            while (ix >= ftaken + FQ && !atomic_load(&fstop)) pthread_cond_wait(&fcv2, &fmu);
+            if (ix < ftaken + FQ) FQB[ix % FQ] = c, FFULL[ix % FQ] = bad ? 2 : 1;
+            pthread_cond_broadcast(&fcv);
+            pthread_mutex_unlock(&fmu);
+            continue;
+        }
+        if (bad) { fprintf(stderr, "mega ft2: a crop failed\n"); sleep(1); continue; }
         pthread_mutex_lock(&fmu);
         while (fqn == FQ && !atomic_load(&fstop)) pthread_cond_wait(&fcv2, &fmu);
         FQB[(fqh + fqn++) % FQ] = c;
@@ -436,9 +450,33 @@ static void *f2worker(void *arg)
     }
     return nullptr;
 }
+/* (--det) everything of a crop the step reads */
+static uint64_t f2hash(const f2crop *k)
+{
+    uint64_t h = 1469598103934665603ull;
+    const size_t n = (size_t)(k->d[0] * k->d[1] * k->d[2]);
+    const void *b[] = {k->ct, k->tg, k->cf, k->va, k->norm, k->g.on ? k->g.lat : nullptr};
+    const size_t z[] = {n, n, n, n, sizeof k->norm, k->g.on ? 3 * sizeof *k->g.lat * (size_t)(k->g.nk[0] * k->g.nk[1] * k->g.nk[2]) : 0};
+    for (int i = 0; i < 6; i++)
+        for (size_t j = 0; b[i] && j < z[i]; j += 8) {   /* (a word at a time) */
+            uint64_t v = 0;
+            memcpy(&v, (const uint8_t *)b[i] + j, z[i] - j < 8 ? z[i] - j : 8);
+            h = (h ^ v) * 1099511628211ull, h ^= h >> 32;
+        }
+    return h;
+}
 static f2crop f2take(void)
 {
     pthread_mutex_lock(&fmu);
+    if (FDET) {
+        for (int st = 0; st != 1; pthread_cond_broadcast(&fcv2)) {
+            while (!(st = FFULL[ftaken % FQ])) pthread_cond_wait(&fcv, &fmu);
+            FFULL[ftaken++ % FQ] = 0;
+        }
+        f2crop c = FQB[(ftaken - 1) % FQ];
+        pthread_mutex_unlock(&fmu);
+        return c;
+    }
     while (!fqn) pthread_cond_wait(&fcv, &fmu);
     f2crop c = FQB[fqh];
     fqh = (fqh + 1) % FQ, fqn--;
@@ -664,7 +702,7 @@ static void f2val(int step)
 int cmd_ft2(int argc, char **argv)
 {
     unet2_prec_defaults();
-    if (argc < 4) return fprintf(stderr, "usage: mega ft2 INIT|- OUTDIR --items TSV [--p P] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--workers W] [--seed S] [--geo G] [--aug I,R,L,V,B] [--save N] [--gpu-sample 0|1] [--val TSV] [--val-every N (1000)] [--val-n N (8)] [--leak-check W]\n"), 2;
+    if (argc < 4) return fprintf(stderr, "usage: mega ft2 INIT|- OUTDIR --items TSV [--p P] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--workers W] [--seed S] [--det 0|1] [--geo G] [--aug I,R,L,V,B] [--save N] [--gpu-sample 0|1] [--val TSV] [--val-every N (1000)] [--val-n N (8)] [--leak-check W]\n"), 2;
     const char *init = argv[2], *out = argv[3];
     int steps = 20000, warm = 500, nw = 4, save = 2000, vevery = 1000, vn = 8, leak = 0;
     const char *vtsv = nullptr;
@@ -684,6 +722,7 @@ int cmd_ft2(int argc, char **argv)
         else if (!strcmp(a, "--warmup")) warm = atoi(v);
         else if (!strcmp(a, "--workers")) nw = atoi(v);
         else if (!strcmp(a, "--seed")) FSEED = strtoull(v, nullptr, 10);
+        else if (!strcmp(a, "--det")) FDET = atoi(v);
         else if (!strcmp(a, "--geo")) FC.geo_p = (float)atof(v);
         else if (!strcmp(a, "--save")) save = atoi(v);
         else if (!strcmp(a, "--gpu-sample")) FGPU = atoi(v);
@@ -755,7 +794,7 @@ int cmd_ft2(int argc, char **argv)
     }
     unet2_set_norm(wscan_on() ? 1 : scanstat_on() ? 2 : 0);   /* (m2.meta.norm 2: scanstat.c's whole-scan v2 sidecars, level-0 boxes; S2 moves to 1, bankstat) */
     unet2_meta_tag();
-    atomic_store(&fnext, (long long)opt.t * 2);
+    atomic_store(&fnext, (long long)opt.t * 2), ftaken = (long long)opt.t * 2;
     printf("mega ft2: P %lld, %d rows (%s), init %s, %.2fM parameters, lr %.3g -> %.3g (warm-up %d), %d steps from %lld, geo %.2f aug %.2f,%.2f,%.2f,%.2f,%.2f\n",
            (long long)P, nr, FTSV, init, (double)unet2_count() / 1e6, lr0, lr1, warm, steps, (long long)opt.t, FC.geo_p, FC.int_p, FC.rc_p, FC.il_p, FC.inv_p, FC.blank_p);
     fflush(stdout);
@@ -783,6 +822,7 @@ int cmd_ft2(int argc, char **argv)
         f2crop k = f2take();
         tw += f2now() - tq;
         opt.lr = it < warm ? lr0 * (it + 1) / warm : lr1 + 0.5 * (lr0 - lr1) * (1 + cos(M_PI * (double)(it - warm) / (double)(steps > warm ? steps - warm : 1)));
+        const uint64_t kh = FDET ? f2hash(&k) : 0;
         nt_step_begin();
         nt L = f2graph(&FC, &k);
         nt_grad(L, np, p, g);
@@ -791,6 +831,7 @@ int cmd_ft2(int argc, char **argv)
         nt_step_end();
         nfib += k.fb != nullptr;
         free(k.ct), free(k.tg), free(k.va), free(k.cf), free(k.fb), aug2_geo_free(&k.g);
+        if (FDET) printf("det %d: seed %016llx crop %016llx loss %a\n", it + 1, (unsigned long long)k.seed, (unsigned long long)kh, (double)lv[0]);
         if (isfinite(lv[0])) sl += lv[0], slab += k.lab, ns++;
         {   /* (labelled fraction by kind: up4 irt, native irt, prob; MEGA_FT2_LABFLOOR (0.02): an irt kind under it over the run's
                first 50 steps stops the run - 12-20, the up4 crops had been ~0 labelled for days) */
