@@ -2,7 +2,7 @@
 
    A crop: WSM v2 on its corner tiles of 192^3 (each standardised on its own voxels, computed once however many crops hold it), the sheets
    those and the CT show (sheets.c), the 2D reader on each sheet flattened (17 layers; what is off the sheet mirrored from it), and the
-   reader's ink put back round each sheet's inner face, `out` voxels toward the umbilicus... `in` into the sheet. Nothing outside the crop
+   reader's ink put back round each sheet's inner face, from `out` voxels into the sheet to `in` voxels past the face toward the umbilicus. Nothing outside the crop
    is read for it but the umbilicus's place. Crops meet only in the output, a mean weighted by a Hann window over each sheet's tile.
    The reader's batches never hold two crops' sheets: a stored format's scale is shared by a batch.
 
