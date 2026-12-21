@@ -352,26 +352,28 @@ static void *sheeter(void *v)
             const int64_t T2 = (int64_t)T * T, tv = SHEET_LAYERS * T2;
             q->T = T;
             if (turn) turn_map(tm, T, cs, q->b);
-            q->x = xm(sizeof(float) * (size_t)(q->n * tv)), q->y = xm(sizeof(float) * (size_t)(q->n * T2)), q->has = xm((size_t)q->n);
-            for (int i = 0; i < q->n; i++) {
+            const int nd = r->c.deep ? 3 : 1;
+            q->x = xm(sizeof(float) * (size_t)(q->n * nd * tv)), q->y = xm(sizeof(float) * (size_t)(q->n * nd * T2)), q->has = xm((size_t)(q->n * nd));
+            for (int j = 0; j < q->n * nd; j++) {   /* read j: sheet j / nd, its 17 layers from the j % nd'th depth */
+                const int i = j / nd, l0 = j % nd * r->c.deep;
                 for (int z = 0; z < SHEET_LAYERS && turn; z++) {
-                    const uint8_t *a = q->s[i].img + (int64_t)z * cs * cs;
+                    const uint8_t *a = q->s[i].img + (int64_t)(l0 + z) * cs * cs;
                     uint8_t *d = t + z * T2;
                     for (int64_t k = 0; k < T2; k++) d[k] = (uint8_t)(bil(tm[k].w, a[tm[k].i[0]], a[tm[k].i[1]], a[tm[k].i[2]], a[tm[k].i[3]]) + .5f);
                 }
                 for (int z = 0; z < SHEET_LAYERS && !turn; z++)
                     for (int y = 0; y < T; y++) {
-                        const uint8_t *a = q->s[i].img + ((int64_t)z * cs + from[y]) * cs;
+                        const uint8_t *a = q->s[i].img + ((int64_t)(l0 + z) * cs + from[y]) * cs;
                         uint8_t *d = t + ((int64_t)z * T + y) * T;
                         for (int x = 0; x < T; x++) d[x] = a[from[x]];
                     }
-                float *x = q->x + i * tv;
+                float *x = q->x + j * tv;
                 if (r->fake) {
-                    q->has[i] = 1;
+                    q->has[j] = 1;
                     for (int64_t k = 0; k < tv; k++) x[k] = t[k];
-                } else q->has[i] = ink_prepare_tile(turn ? r->mt : r->m, t, SHEET_LAYERS, T, T, r->dir, 0, 0, x) == 1;
-                if (!q->has[i]) memset(x, 0, sizeof(float) * (size_t)tv);
-                free(q->s[i].img), q->s[i].img = nullptr;
+                } else q->has[j] = ink_prepare_tile(turn ? r->mt : r->m, t, SHEET_LAYERS, T, T, r->dir, 0, 0, x) == 1;
+                if (!q->has[j]) memset(x, 0, sizeof(float) * (size_t)tv);
+                if (j % nd == nd - 1) free(q->s[i].img), q->s[i].img = nullptr;
             }
         }
         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
@@ -435,11 +437,18 @@ static void gpu(run *r)   /* the two nets, on the thread that made them: a crop'
         if (r->s.bad || (!q && !b)) { free(tmp); return; }
         if (q) {
             const int64_t T2 = q->T * q->T, tv = SHEET_LAYERS * T2;
-            const int turn = q->T == r->RTT;
+            const int turn = q->T == r->RTT, nd = r->c.deep ? 3 : 1;
             if (r->fake)
-                for (int64_t i = 0; i < q->n; i++)
+                for (int64_t i = 0; i < q->n * nd; i++)
                     for (int64_t k = 0; k < T2; k++) q->y[i * T2 + k] = (q->x[i * tv + 8 * T2 + k] + q->x[i * tv + 5 * T2 + k]) / 512;
-            else ink_run_tiles(turn ? r->mt : r->m, q->x, q->n, q->y);
+            else ink_run_tiles(turn ? r->mt : r->m, q->x, q->n * nd, q->y);
+            for (int64_t i = 0; nd > 1 && i < q->n; i++) {   /* a sheet's ink: the mean of its reads */
+                const uint8_t *h = q->has + i * nd;
+                const float *a = q->y + i * nd * T2;
+                const int c = h[0] + h[1] + h[2];
+                for (int64_t k = 0; k < T2; k++) q->y[i * T2 + k] = c ? ((h[0] ? a[k] : 0) + (h[1] ? a[T2 + k] : 0) + (h[2] ? a[2 * T2 + k] : 0)) / (float)c : 0;
+                q->has[i] = c > 0;
+            }
             for (int64_t i = 0; turn && i < q->n; i++) turn_back(q->y + i * T2, tmp, (int)q->T, r->c.C, q->b);
             r->tread += now() - t1;
         } else {
@@ -798,9 +807,9 @@ static int config(run *r, const char *zarr, const char *lattice, int64_t step, c
         "{\n  \"format\": \"ink.zarr\",\n  \"value\": \"0 not predicted; v = 1..255: the reader's probability (v - 1) / 254, a weighted mean over crops, not rescaled\",\n"
         "  \"wsm_sha256\": \"%s\",\n  \"reader\": \"ink_9um@reader-v4\",\n  \"reader_sha256\": \"%s\",\n  \"zarr\": \"%s\",\n  \"origin\": [0, 0, 0],\n  \"shape\": [%lld, %lld, %lld],\n"
         "  \"crop\": %lld,\n  \"lattice\": \"%s\",\n  \"step\": %lld,\n  \"crops_only\": \"%s\",\n  \"wsm_tile\": %d,\n  \"wsm_tiles_a_crop\": %d,\n  \"wsm_input\": \"%s\",\n  \"reader_tile\": %lld,\n  \"reader_batch\": %d,\n  \"reader_layers\": \"%s\",\n"
-        "  \"min_area\": %d,\n  \"band_join_normal_cross\": [%d, %d, %d],\n  \"fold\": %g,\n  \"split\": %d,\n  \"turn_to_fibres\": %d,\n  \"turn_from\": [%g, %g],\n  \"turned_tile\": %lld,\n  \"search\": %d,\n  \"ink_out_in\": [%g, %g],\n  \"ink_half_way\": %s,\n  \"codec\": \"zstd\",\n  \"prec\": \"%s\",\n  \"prec_set\": \"%s\",\n  \"umbilicus\": [",
+        "  \"min_area\": %d,\n  \"band_join_normal_cross\": [%d, %d, %d],\n  \"fold\": %g,\n  \"split\": %d,\n  \"deep\": %d,\n  \"turn_to_fibres\": %d,\n  \"turn_from\": [%g, %g],\n  \"turned_tile\": %lld,\n  \"search\": %d,\n  \"ink_out_in\": [%g, %g],\n  \"ink_half_way\": %s,\n  \"codec\": \"zstd\",\n  \"prec\": \"%s\",\n  \"prec_set\": \"%s\",\n  \"umbilicus\": [",
         sw, sr, zarr, (long long)s->sh[0], (long long)s->sh[1], (long long)s->sh[2], (long long)s->T, lattice, (long long)step, sl, WS, s->T == WS ? 1 : r->c.tiles, (const char *[]){"zscore", "villa", "nonzero"}[r->wsmin], (long long)r->RT, r->batch, r->dir == INK_REVERSE ? "from the outer side in" : "flipped (a control)", r->c.minarea, r->c.join, r->c.norm,
-        r->c.cross, r->c.fold, r->c.split, r->turn, r->tdeg, r->tstr, (long long)r->RTT, r->c.search, r->out, r->in, r->cap ? "true" : "false", getenv("NWC_PREC") ? getenv("NWC_PREC") : "", ps);
+        r->c.cross, r->c.fold, r->c.split, r->c.deep, r->turn, r->tdeg, r->tstr, (long long)r->RTT, r->c.search, r->out, r->in, r->cap ? "true" : "false", getenv("NWC_PREC") ? getenv("NWC_PREC") : "", ps);
     for (int i = 0; i < r->numb && u < (1 << 20) - 200; i++) u += (size_t)snprintf(b + u, (1 << 20) - u, "%s[%g, %g, %g]", i ? ", " : "", r->umb[i][0], r->umb[i][1], r->umb[i][2]);
     for (int k = 0; k < 3; k++) {
         u += (size_t)snprintf(b + u, (1 << 20) - u, "],\n  \"grid_%c\": [", "zyx"[k]);
@@ -904,7 +913,10 @@ int cmd_sheetink(int argc, char **argv)
         else if (!strcmp(argv[i], "--turn") && m) r.turn = atoi(argv[++i]) != 0;
         else if (!strcmp(argv[i], "--turn-from") && m && sscanf(argv[i + 1], "%lf,%lf", &r.tdeg, &r.tstr) == 2) i++;
         else if (!strcmp(argv[i], "--split") && m) r.c.split = atoi(argv[++i]) != 0;
-        else if (!strcmp(argv[i], "--wsm-in") && m) {
+        else if (!strcmp(argv[i], "--deep") && m) {
+            r.c.deep = atoi(argv[++i]);
+            if (r.c.deep < 0 || r.c.deep > 8) return fprintf(stderr, "mega sheetink: --deep 0 .. 8\n"), 2;
+        } else if (!strcmp(argv[i], "--wsm-in") && m) {
             const char *w = argv[++i];
             r.wsmin = !strcmp(w, "zscore") ? WSM_ZSCORE : !strcmp(w, "villa") ? WSM_VILLA : !strcmp(w, "nonzero") ? WSM_NONZERO : -1;
             if (r.wsmin < 0) return fprintf(stderr, "mega sheetink: --wsm-in zscore, villa or nonzero\n"), 2;
@@ -926,11 +938,12 @@ int cmd_sheetink(int argc, char **argv)
     const int even = !strcmp(lattice, "even"), body = !strcmp(lattice, "body");
     if (argc < 6 || !umb || (!even && !body && strcmp(lattice, "cubic")))
         return fprintf(stderr, "usage: mega sheetink WSM.pt.zst READER.pth ZARR|URL OUTDIR --umb Y,X|FILE [--z Z0 Z1] [--slab I/N] [--crop 288] [--step 192] [--lattice cubic|even|body] [--only FILE]\n"
-                               "       [--ink OUT,IN] [--cap 0|1] [--tiles 8|4] [--wsm-in villa|zscore|nonzero] [--minarea N] [--band J,N,C] [--fold F] [--split 1|0] [--turn 0|1] [--turn-from DEG,STRENGTH] [--search V] [--batch B] [--rtile T] [--jobs N] [--cache DIR] [--source URL] [--allow-mismatch] [--flip]\n"
+                               "       [--ink OUT,IN] [--cap 0|1] [--tiles 8|4] [--wsm-in villa|zscore|nonzero] [--minarea N] [--band J,N,C] [--fold F] [--split 1|0] [--deep D] [--turn 0|1] [--turn-from DEG,STRENGTH] [--search V] [--batch B] [--rtile T] [--jobs N] [--cache DIR] [--source URL] [--allow-mismatch] [--flip]\n"
                                "  the crops' corners on multiples of --step: all of them; even: those whose three multiples sum to an even number; body: all even or all odd\n"
                                "  --umb FILE: \"z y x\" lines or json with \"control_points\", linear in z. --flip: the reader is shown each sheet's layers the other way round (a control: ink should go)\n"
                                "  --split 1 (default): a folded crop's sheets are found over up to four planes; 0: the crop is dropped. 1 covers more papyrus (PHerc0211: 93 to 97%%)\n"
                                "    and changes unfolded crops not at all. Ink read in folds is not validated, and about 1 folded plane in 7 may be read from the wrong side\n"
+                               "  --deep D: the reader also sees each sheet D voxels in and D out, and the three reads are averaged (its time three times; for a sheet found off its true depth)\n"
                                "  --turn 1: the reader sees a crop's sheets turned to the papyrus's fibres (it reads letters turned some 45 degrees badly); --turn-from: only from that angle and strength up\n"
                                "  --rtile: the reader's tile, the crop's square with its mirror image round it (the crop rounded up to 32)\n"), 2;
     s->T = r.c.C, r.RT = r.RT ? r.RT : (r.c.C + 31) / 32 * 32;

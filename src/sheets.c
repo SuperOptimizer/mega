@@ -519,7 +519,8 @@ static int finish(sheets_work *w, const uint8_t *ct, const frame *f, float *h, u
     }
     if (area < MA || !area) return free(face), free(P), free(N), 0;
     /* the layers, mirrored about the mask's edge outside it */
-    uint8_t *img = xm((size_t)(SHEET_LAYERS * C2)), *mk = xm((size_t)C2);
+    const int L = SHEET_LAYERS + 2 * w->c.deep;
+    uint8_t *img = xm((size_t)(L * C2)), *mk = xm((size_t)C2);
     float *t = w->a;
     nearest(w, m, C, C);
     for (int y = 0; y < C; y++)
@@ -530,8 +531,8 @@ static int finish(sheets_work *w, const uint8_t *ct, const frame *f, float *h, u
             w->st[i] = m[(int64_t)a * C + b] ? a * C + b : w->ny[i] * C + w->nx[i];
         }
     const float hi = (float)(C - 1);
-    for (int q = 0; q < SHEET_LAYERS; q++) {
-        const float d = (float)(SHEET_LAYERS / 2 - q);
+    for (int q = 0; q < L; q++) {
+        const float d = (float)(L / 2 - q);
         for (int64_t i = 0; i < C2; i++)
             if (m[i]) t[i] = tri8(ct, C, fminf(fmaxf(P[i] + N[i] * d, 0), hi), fminf(fmaxf(P[C2 + i] + N[C2 + i] * d, 0), hi), fminf(fmaxf(P[2 * C2 + i] + N[2 * C2 + i] * d, 0), hi));
         uint8_t *o = img + q * C2;
@@ -777,7 +778,7 @@ double sheets_turn(sheets_work *w, const sheet *s, int n, double *strength)
         memcpy(w->m0, s[i].m, (size_t)C2);
         for (int k = 0; k < 3; k++) morph(w->m0, w->m1, C, 0), morph(w->m1, w->m0, C, 0);
         for (int l = 4; l <= 12; l += 4) {
-            const uint8_t *g = s[i].img + l * C2;
+            const uint8_t *g = s[i].img + (w->c.deep + l) * C2;
             for (int64_t k = 0; k < C2; k++) w->a[k] = g[k];
             gauss2(w->a, w->b, C, C, 1.5, 4, w->q1, w->line);
             double e = 0;

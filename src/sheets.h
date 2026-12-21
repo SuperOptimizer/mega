@@ -13,6 +13,7 @@ typedef struct {
     int search;            /* the CT's sheet centre: at most this far from the phase's, voxels */
     int split;             /* 1 (default): a folded crop's sheets over up to four planes, each with the band that lies along it; 0: none of them */
     int snap;              /* 0: the phase's surface as it is */
+    int deep;              /* layers more on both sides of the 17 */
 } sheets_cfg;
 static inline int sheets_uses(const sheets_cfg *c, int i) { return c->tiles != 4 || !((i >> 2 ^ i >> 1 ^ i) & 1); }
 extern const sheets_cfg SHEETS_DEFAULT;
@@ -24,7 +25,7 @@ typedef struct {
     int fr;                /* the plane: 0, or in a folded crop 1.. */
     int k, area;           /* the turn (within the crop), the mask's pixels */
     float con, shift;      /* median of centre minus gap in the CT; median move from the phase's surface to the CT's sheet centre */
-    uint8_t *img;          /* [17][C][C], layer 0 toward the umbilicus, mirrored inward outside the mask */
+    uint8_t *img;          /* [17 + 2 deep][C][C], layer 0 toward the umbilicus, mirrored inward outside the mask */
     uint8_t *m;            /* [C][C] */
     float *f;              /* [C][C]: the inner face along the normal, voxels from the surface */
     float *cap;            /* [2][C][C]: half the way from the inner face to the nearest other sheet's of the crop, voxels, into the sheet and toward
