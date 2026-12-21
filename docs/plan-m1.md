@@ -7,7 +7,7 @@ coordinates; code MIT, weights and data CC BY-NC) and the write-up are all due b
 other scrolls mostly through self-supervised learning. Labels from other scrolls arrive later and must plug in without a redesign.
 The upstream U-Net fine-tune (old arm A) is a baseline only.
 
-**Hardware:** forlindesk2 gpu1 now; gpu0 joins mega once gates run on vast (ad5a); vast RTX PRO 6000 Max-Q bids for the SSL run
+**Hardware:** the desk's gpu1 now; gpu0 joins mega once gates run on vast (ad5a); vast RTX PRO 6000 Max-Q bids for the SSL run
 (interruptible, checkpoints and resume through verditelabs/mega-ckpt; data fetched on the instance from S3 / private HF, ~35-48 GB a
 run, $0/TB hosts preferred). 32 desk cores for data and labels.
 
