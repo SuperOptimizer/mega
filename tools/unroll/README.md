@@ -29,4 +29,6 @@ perfect spiral and unroll it. Python (numpy, scipy; pypardiso, libigl, pyamg for
 - **Tile sync:** edgeshape (what the overlaps disagree by). For phisolve use `uw sync --circ --whole`: phisolve wraps the phase's steps, so the
   whole-turn jumps that `--circ` leaves do not reach it.
 - **Tried, no gain in phisolve:** far rows (farrows, `FAR=`), a trust map (`PHW=`), weaker or capped steps across the sheets (`KR=`, `KC=`),
-  rows holding the sync's turn count over 45 voxels (`KW=`: much worse, those counts are often wrong).
+  rows holding the sync's turn count over 45 voxels (`KW=`: much worse, those counts are often wrong), one-turn rows between
+  neighbouring ridges pooled along the sheets (ctcount, `CNT= WC=`: nothing at a low weight, more drift at a high one).
+- `NAMG=1` builds the multigrid hierarchy once instead of twice: less setup, a few more iterations.
