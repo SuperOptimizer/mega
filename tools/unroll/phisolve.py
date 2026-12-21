@@ -9,7 +9,9 @@ Terms (one sparse least-squares system, IRLS to an L1 / Huber cost):
   V fibres: S constant along the fibre;
   anchor: S = the sync's S, weight 0.02 (the absolute turn count);
   no fold: radial slopes below MINSLOPE get a hinge row (det J > 0 of the radial map).
-Fibre chains are split 80/20 by id: the 20% are held out and only scored. Writes OUTDIR/S.npy (float32 [NZ][NT][NR]), grid.txt,
+Fibre chains are split 80/20 by id: the 20% are held out and only scored. HOLD="C0 C1 .. WIDTH GUARD" (degrees) instead holds out whole
+wedges of theta' (centres C, WIDTH wide, every z and rho): no fibre or ridge row touches a wedge widened by GUARD on either side
+(holdlong.py scores them); the sync's phase stays in. Writes OUTDIR/S.npy (float32 [NZ][NT][NR]), grid.txt,
 report.txt, and ph_phi.npy: the solved phase (S - hand theta'/2pi) as an int16 x128 half-res slab like PHASE.npy (first slice at
 half-res z ZA/2), for phaseview / fview / spiralmap."""
 import sys, os, time, numpy as np
@@ -97,6 +99,13 @@ def interp_rows(q):   # q: [n][3] scan z y x -> (cols [n][8], weights [n][8], sh
                 ti = t0_ + ct; wr = ti >= NT; ti = ti % NT
                 C.append(G[z0 + cz, ti, r0 + cr]); W.append((az if cz else 1 - az) * (at if ct else 1 - at) * (ar if cr else 1 - ar)); S_.append(np.zeros(len(wr)))
     return np.stack(C, 1), np.stack(W, 1), np.stack(S_, 1), t, r
+HOLD = list(map(float, os.environ["HOLD"].split())) if os.environ.get("HOLD") else None
+def in_hold(q0, q1):   # pairs with an end in a held wedge (guard included)
+    out_ = np.zeros(len(q0), bool)
+    for q in (q0, q1):
+        uy, ux = umb(q[:, 0]); t = np.degrees(np.arctan2(q[:, 1] - uy, q[:, 2] - ux) - CUT)
+        for c in HOLD[:-2]: out_ |= np.abs((t - c + 180) % 360 - 180) <= HOLD[-2] / 2 + HOLD[-1]
+    return out_
 frows = []   # (fam, chain id, held-out?) per fibre row
 def chains(fn):
     z = np.load(fn); pts, off = z["pts"], z["off"]
@@ -115,7 +124,7 @@ for fam, fn in (("h", CH), ("v", CV)):
         uy, ux = umb(q[:, 0]); th = np.unwrap(np.arctan2(q[:, 1] - uy, q[:, 2] - ux))
         P0.append(q[:-1]); P1.append(q[1:]); TG.append(HAND * np.diff(th) / (2 * np.pi) if fam == "h" else np.zeros(len(q) - 1)); CID.append(np.full(len(q) - 1, k))
     P0, P1, TG, CID = map(np.concatenate, (P0, P1, TG, CID))
-    held = (CID * 2654435761 % 2**32) % 5 == 0
+    held = in_hold(P0, P1) if HOLD else (CID * 2654435761 % 2**32) % 5 == 0
     c0, w0, s0, _, _ = interp_rows(P0); c1, w1, s1, _, _ = interp_rows(P1)
     fib[fam] = dict(c0=c0, w0=w0, s0=s0, c1=c1, w1=w1, s1=s1, tg=TG, cid=CID, held=held)
     tr = ~held; n = tr.sum(); r = np.arange(nrow, nrow + n)
@@ -127,12 +136,13 @@ if SHEETS:
     zr = np.load(SHEETS); P0, P1 = zr["p0"].astype(np.float64), zr["p1"].astype(np.float64)
     mm = (P0[:, 0] >= ZA) & (P0[:, 0] <= ZB) & (P1[:, 0] >= ZA) & (P1[:, 0] <= ZB)
     P0, P1 = P0[mm], P1[mm]; TG = HAND * zr["dth"][mm].astype(np.float64) / (2 * np.pi); CID = zr["cid"][mm].astype(np.int64)
-    held = (CID * 2654435761 % 2**32) % 5 == 0
+    RW = zr["w"][mm].astype(np.float64) if "w" in zr else np.ones(len(CID))   # per-row weight factor (longrows)
+    held = in_hold(P0, P1) if HOLD else (CID * 2654435761 % 2**32) % 5 == 0
     c0, w0, s0, _, _ = interp_rows(P0); c1, w1, s1, _, _ = interp_rows(P1)
     fib["s"] = dict(c0=c0, w0=w0, s0=s0, c1=c1, w1=w1, s1=s1, tg=TG, cid=CID, held=held)
     WS = float(os.environ.get("WS", "1")); tr = ~held; n = tr.sum(); r = np.arange(nrow, nrow + n)
     rows.append(np.repeat(r, 16)); cols.append(np.concatenate([c1[tr], c0[tr]], 1).ravel()); vals.append(np.concatenate([w1[tr], -w0[tr]], 1).ravel())
-    rhs.append(TG[tr] - (w1[tr] * s1[tr]).sum(1) + (w0[tr] * s0[tr]).sum(1)); wts.append(np.full(n, WS)); kind.append(np.full(n, 7, np.int8)); nrow += n
+    rhs.append(TG[tr] - (w1[tr] * s1[tr]).sum(1) + (w0[tr] * s0[tr]).sum(1)); wts.append(WS * RW[tr]); kind.append(np.full(n, 7, np.int8)); nrow += n
     say(f"ridge sheets: {len(np.unique(CID))} sheets, {len(CID)} pairs ({held.mean():.0%} held out), weight {WS}")
 nfib_end = nrow
 # anchor
@@ -219,9 +229,10 @@ def pcg(M, rhs, x, tol, maxit):
     r = rhs - M @ x; z = precond(r); p = z.copy(); rz = r @ z; n0 = np.linalg.norm(rhs)
     for k in range(maxit):
         q = M @ p; al = rz / (p @ q); x = x + al * p; r = r - al * q
-        if np.linalg.norm(r) < tol * n0: return x, k + 1
+        rn = np.linalg.norm(r) / n0
+        if rn < tol: return x, k + 1
         z = precond(r); rz2 = r @ z; p = z + (rz2 / rz) * p; rz = rz2
-    return x, -maxit
+    say(f"  pcg stopped at relative residual {rn:.1e}"); return x, -maxit
 # CT-ridge snap ("snap the surfaces"): along every ray, the CT's sheet ridges (local maxima of the smoothed profile above Otsu, prominence
 # >= 10) at 1-voxel radial resolution; each ridge's S (linear between rho nodes) is pulled to the nearest lattice value k + OFF (OFF: the
 # ridges' circular-median frac of S), re-snapped every IRLS pass, only ridges already within 0.3 turn of the lattice count

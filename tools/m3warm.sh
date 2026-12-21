@@ -1,5 +1,5 @@
 #!/bin/sh
-# m3warm.sh GPU NGPU G [VRAM] (forlindesk2, from a mega checkout): M3's kernels precompiled on this machine's CPU for the exact step
+# m3warm.sh GPU NGPU G [VRAM] (the desk, from a mega checkout): M3's kernels precompiled on this machine's CPU for the exact step
 # the rented box will run, and pushed to Hugging Face before anything is rented, so the GPU's first minutes are training: megadv
 # built here from mega main's nwc pin with M3's mcc (MCC, 20d5995), then nwc's scripts/precompile.sh runs `megadv train` dry
 # (MCUDA_DRY, as GPU x NGPU: scripts/gpus/GPU.dev; NWC_DEVICES=NGPU; global batch G; NWC_VRAM=VRAM, default the card's less 1 GB)

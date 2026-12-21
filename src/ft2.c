@@ -177,6 +177,7 @@ static int f2rows(const char *tsv, f2row **out)
         } else if (scanstat_on()) {   /* (inference normalises by the scan's statistics: the crops alike) */
             scanstat ss;
             if (scanstat_get(r->ct, ctp, &ss)) return fprintf(stderr, "mega ft2: %s: scan statistics failed\n", nm), fclose(f), -1;
+            if (normmap_on()) normmap(&ss.mu, &ss.sd);   /* (ss: this row's copy) */
             r->hasn = 1, r->snorm[0] = 0, r->snorm[1] = 255, r->snorm[2] = ss.mu, r->snorm[3] = 1 / ss.sd, r->pth = ss.t;
         }
         long long b[6];
@@ -724,6 +725,7 @@ int cmd_ft2(int argc, char **argv)
         else if (!strcmp(a, "--seed")) FSEED = strtoull(v, nullptr, 10);
         else if (!strcmp(a, "--det")) FDET = atoi(v);
         else if (!strcmp(a, "--geo")) FC.geo_p = (float)atof(v);
+        else if (!strcmp(a, "--flips")) FC.flips = atoi(v);   /* (0: no flips / transposes, for a fit test) */
         else if (!strcmp(a, "--save")) save = atoi(v);
         else if (!strcmp(a, "--gpu-sample")) FGPU = atoi(v);
         else if (!strcmp(a, "--val")) vtsv = v;
@@ -792,7 +794,9 @@ int cmd_ft2(int argc, char **argv)
         if (nt_load_opt(d, &opt)) return fprintf(stderr, "mega ft2: %s: cannot resume\n", d), 1;
         if (unet2_meta_post("mega ft2: resume", 0)) return 1;
     }
-    unet2_set_norm(wscan_on() ? 1 : scanstat_on() ? 2 : 0);   /* (m2.meta.norm 2: scanstat.c's whole-scan v2 sidecars, level-0 boxes; S2 moves to 1, bankstat) */
+    const int nm = wscan_on() ? 1 : scanstat_on() ? normmap_on() ? 3 : 2 : 0;
+    if (opt.t > 0 && unet2_meta_norm() >= 0 && unet2_meta_norm() != nm) return fprintf(stderr, "mega ft2: %s: m2.meta.norm %d, this run %d\n", d, unet2_meta_norm(), nm), 2;
+    unet2_set_norm(nm);   /* (m2.meta.norm 2: scanstat.c's whole-scan v2 sidecars, level-0 boxes; S2 moves to 1, bankstat) */
     unet2_meta_tag();
     atomic_store(&fnext, (long long)opt.t * 2), ftaken = (long long)opt.t * 2;
     printf("mega ft2: P %lld, %d rows (%s), init %s, %.2fM parameters, lr %.3g -> %.3g (warm-up %d), %d steps from %lld, geo %.2f aug %.2f,%.2f,%.2f,%.2f,%.2f\n",

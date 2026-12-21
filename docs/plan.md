@@ -1,5 +1,35 @@
 # mega2: the new mega model, one 2.4 µm network for every scan (plan)
 
+## Direction (user, 12-20 evening): r9 at 9 um leads; mega2 is a side effort
+The current model (r9: the 142M ResEnc U-Net at 9.4 um, P192) is the prize entry's main line. mega2 continues only to find out why it does not learn ink. Why:
+- The same 20-row recipe from a base with no ink training (wsm2) reaches frag6 k2 .65 in 3000 steps; mega2's S2 pilots stayed near chance on most items.
+- A 3000-step r9 run takes 0.5-1.1 h on a 5060 Ti; a mega2 P512 run of 1000 steps cost $1.2.
+- The prize volumes are 8.64-9.36 um, so mega2's 2.34 um grid is interpolated there.
+
+**First test, replacing the 2.4 um go/no-go (user, 12-20 night): ink distilled from the 2D models.** Two reasons for the change:
+- The 2.4 um teacher was already tried: armA5 (18 boxes labelled by it) against armA2, its nearest control and not a perfectly clean one, 20000 steps, one seed: frag6 k0 .633 against .628, frag5 .485 against .522.
+- On PHerc0211 (a Grand Prize scroll) r9 shows no letters, rank correlation .17 with the 2D consensus, while the 2D models agree with each other at .78-.91 on the same 9 um scan. So the 3D net is the limit there, not the scan.
+
+Apart from PHerc0139, r9's scroll rows are all 2.4 um scans degraded to 9 um; the new rows are native 9 um scans.
+- **Teachers:** the published reader-v3 and reader-v4 maps. ink_9um shows almost nothing on the same sheets, and argus-v3 is not on the prize's list; neither is used.
+- **Rows:** tools/readersplat.py on 15 segments with legible text (0009B 5, 0814 5, 0841 3, 0306B 1, 0343 1), boxes of 320^3; none on 0211 or 1447. Ink where both readers are over .45 (soft, 2 voxels at the inner face), not ink where both are under .30 near legible ink, disagreement ignored, air and cracks beside labelled sheet not ink. Item weight .65.
+- **Arms:** r9synTod-s8's recipe with and without these rows, seeds 8 and 9, 3000 steps, all four trained afresh on one build.
+- **Go, fixed before any result, all in both seeds:** (1) PHerc0211 rank correlation at least .35 and at least .10 above the same-seed control; (2) letters visible to a reader who does not know the arm; (3) frag6 and frag5 (full items, k 0) no more than .01 below the same-seed control.
+- **Beside it, not in the rule:** the same score on PHerc1447 w058 and w062; panels of every arm, passed or not; which segments the rows came from.
+- **Limit:** the 0211 reference is partly made of the two teachers, so (1) shows that the net copies them on an unseen scroll, not that it is right. The correlation with argus-v3 alone is reported beside it; frag6 and frag5 are the check against real ink.
+
+The earlier rule, kept for a later run with the 2.4 um teacher as an extra source:
+
+**Go/no-go: ink distilled from the 2.4 um scans.** Teacher: ink_3d_dino_guided ckpt_78k_fullsup on the 2.4 um scan of the eight registered pairs (`mega pair`: its probability on the 9 um grid). Student rows: the real 9 um scan of the same place. 48 regions of 256^3, 6 a scroll; frag5, frag6 and the development set out. Registration residual in the evaluation box at each region (48 boxes, one a region): p50 .4-1.4 um, p90 at most 2.2 um in any scroll, against a 9 um voxel.
+
+Fixed on 12-20, before any result of these runs:
+- **Arms:** r9's recipe with and without the teacher rows, seeds 8 and 9; same init, steps, crop, learning rate, inference precision and scoring.
+- **Score:** the full-item harness (never the s2eval subset): surface AUC at k 0, matched on CT brightness and papyrus-edge depth.
+- **Go:** frag6 up by at least .02 over the same-seed control in both seeds, and in neither seed frag5 or the development score down by more than .01.
+- **Development score:** the segments of data/devset.tsv have **no ink labels**. The reference is the consensus of three public 2D models (reader-v4, reader-v3, argus-v3): the mean of their within-papyrus ranks over 8 px cells, positive the top 10%, negative the bottom 50%. It measures agreement with those models, not truth, so it can only veto. The prediction is the mean within 1.5 voxels of the CT's inner face. PHerc0211 in the first pass; PHerc1447 (w058 + w060 + w062, one group) only if frag6 and 0211 pass.
+- **Reported beside it, not in the rule:** raw k0 / k2, p4h and the ink9 items; the rank correlation with the consensus and its shifted-map null; a blind look for letter shapes; the change split by scrolls the teacher trained on (0009B 0139 0500P2 0814 0841) and not (0343P 0846A 1451).
+- The teacher's maps are looked at before any training: on its own training scrolls they may be memorised labels.
+
 ## Context
 **Why change the model.**
 - The current mega ink model (resenc, base r9synTod-s8) works at 8/9 µm. There, ink is 1–2 voxels thick, and coarse tokens risk averaging it away.
@@ -93,6 +123,7 @@ z-scores (distill's dnorm, unet2_norm) remain only behind the old flag, for Phas
 - **Mapping:** x = (u8 − mu) / sd, using the stats of the scan the voxels come from.
   - **Training:** view a uses mu/sd; view c uses mu_d/sd_d.
   - **Inference:** the u8 is sr4's output for a 9 µm scan (sr4 keeps its input's intensity scale), and the stats are that 9 µm scan's own, from the same tool.
+- **Mode 3 (MEGA_NORMMAP=1, 12-20):** s1r was trained on per-view z-scores (voxels > 0), where papyrus sits at mean .757, sd .635 and air near -1; S2 fed it the papyrus z-score (papyrus 0 / 1, air near -3.3). Mode 3 is the same whole-scan papyrus statistics through one fixed affine, x = .635 z + .757 (medians over 124 bank views). `mega ft2` writes m2.meta.norm 3; `mega infer2` follows the checkpoint.
 - **Storage:** the table goes beside each bank index (HF mega-distill d2/bank3/scanstat.tsv, d2/bank2/scanstat.tsv). `mega distill --scanstat TSV` refuses a bank source that has no row. The S2 items and the infer2 harness items get ZARR.wscan.txt sidecars (`bankstat.py --item`) from their source scan's row: native 2.4 µm and real 9 µm items take mu/sd, and items degraded from a 2.4 µm scan take mu_d/sd_d. `mega ft2` uses them under MEGA_WSCAN=1 and refuses an INIT checkpoint of the other mode. `mega infer2` uses them automatically for a checkpoint whose m2.meta.norm is 1.
 - **Teachers:** they keep their own input conventions (wsm_norm, mad_norm). Only the student's input changes.
 - **Records:** every checkpoint records its norm mode (m2.meta), and train and inference must match per model (rule 12-19).

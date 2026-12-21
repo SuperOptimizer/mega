@@ -18,5 +18,9 @@ t 1 -r PHerc0800 29990101000000 0 0 0 10 10 10               # an unknown scan o
 t 0 "" PHercParis4 20260411134726 0 0 0 256 256 256          # not a Grand-Prize scroll
 t 0 "" PHerc0139 20250728140407 15000 0 0 15256 256 256
 t 2 "" PHerc0139 20250728140407 10 0 0 5 256 256             # empty box
+t 1 -r PHerc0211 20250821151803 9500 3300 2500 9900 3700 2900   # within 256 of a development box
+t 0 -r PHerc0211 20250821151803 9600 3300 2500 9900 3700 2900   # beyond it
+t 0 -e PHerc0211 20250821151803 8000 3300 2500 9000 3700 2900   # evaluation may read it
+t 1 -e PHerc0211 20250821151803 19000 0 0 19100 100 100         # ... not the reserved third
 [ $fail = 0 ] && echo "reserved: all checks pass"
 exit $fail

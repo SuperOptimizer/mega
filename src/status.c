@@ -1,4 +1,4 @@
-/* status lines for the forlindesk2 status page (agreed with ad5a, 2026-12-11): one append-only JSONL file a run,
+/* status lines for the desk status page (agreed with ad5a, 2026-12-11): one append-only JSONL file a run,
    $MEGA_STATUS_DIR/RUN.jsonl (default /data/mega/status, falling back to ./status), one object a line, flushed at once.
    Always: t, run, kind, event (start | step | ckpt | probe | end | error); plus host, and nwcq (the scheduler's NWCQ_JOB) when set;
    the caller adds the rest (step, of, loss, sps, mvox_s, lr, gpu_s, vram_gb, ckpt, scores, cfg, msg) as a JSON fragment.

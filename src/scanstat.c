@@ -24,6 +24,16 @@ int wscan_on(void)
     const char *e = getenv("MEGA_WSCAN");
     return e && !strcmp(e, "1");
 }
+int normmap_on(void)
+{
+    const char *e = getenv("MEGA_NORMMAP");
+    return e && !strcmp(e, "1");
+}
+void normmap(double *mu, double *sd)   /* (x = (u - mu) / sd becomes A x + C) */
+{
+    const double A = 0.635, C = 0.757;
+    *mu -= C * *sd / A, *sd /= A;
+}
 int wscan_get(const char *path, double *mu, double *sd)
 {
     char p[PATH_MAX + 32];

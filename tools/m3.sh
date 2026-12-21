@@ -1,7 +1,7 @@
 #!/bin/sh
 # m3.sh: mega M3, the SSL pretraining run, on a training instance: the CMD of nwc's scripts/vast/train.sh (which clones mega at
 # TRAIN_REF with its nwc submodule, gives NWC_MCC and NWC_CKPT_DIR=/root/ckpt, re-runs this after a preemption and, with
-# TRAIN_RESUME_URL, puts the token file at HF_TOKEN_FILE). From forlindesk2's /data/nwc-vast:
+# TRAIN_RESUME_URL, puts the token file at HF_TOKEN_FILE). From the desk's /data/nwc-vast:
 #   TRAIN_RESUME_URL=verditelabs/mega-ckpt TRAIN_JOB=... setsid nohup sh train.sh m3 'sh tools/m3.sh' > m3.log 2>&1 &
 # Steps (each safe to repeat):
 #   1. build/mega and third_party/nwc's megadv with NWC_MCC;
@@ -92,7 +92,7 @@ FSEED=${M3_FEED_SEED:-$(date +%s)}
     echo "m3: feed ended ($?), restarting" >> $RD/feed.log; sleep 5
   done ) &
 FP=$!
-# 5d. multi-instance (M3_H set: DiLoCo-style rounds; tools/m3merge.sh on forlindesk2 makes each round's global weights): this
+# 5d. multi-instance (M3_H set: DiLoCo-style rounds; tools/m3merge.sh on the desk makes each round's global weights): this
 #     instance is one worker (M3_WID, default the hostname). A round: the newest global weights R/NAME/global-NNNNNN.nwc (round g)
 #     patched into this worker's own checkpoint (its optimiser moments kept; a fresh worker starts from them bare), megadv to step
 #     (g + 1) H (--until; the schedules span M3_STEPS, each worker's share of the run), its delta (mega diloco delta: bf16, zstd) up

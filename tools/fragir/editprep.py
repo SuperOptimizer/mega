@@ -2,7 +2,7 @@
 FRAGDIR/edit/: ct.png (the CT face: vol9 sampled along the normal over t = -2..0 on surf.npz's grid, every STEP-th canvas px; percentile
 window), ir.png (the published IR, box-averaged onto the same grid), labels.png (inklabels, same grid), meta.json (grid px um, STEP,
 the canvas size) and edit.html. With --serve [--port P] (default 18732; not 8765, the coordinator dashboard's): serves FRAGDIR/edit on
-127.0.0.1:P (python http.server) for a browser through an ssh tunnel (ssh -L P:localhost:P forlindesk2, then http://localhost:P/edit.html). The editor saves points.json to FRAGDIR/edit
+127.0.0.1:P (python http.server) for a browser through an ssh tunnel (ssh -L P:localhost:P to the desk, then http://localhost:P/edit.html). The editor saves points.json to FRAGDIR/edit
 (PUT, after every change; earlier versions kept as points-TIME.json), which tools/fragir/applywarp.py turns into the warped IR."""
 import json, os, shutil, subprocess, sys
 import numpy as np
@@ -42,5 +42,5 @@ if "--serve" in sys.argv or "--port" in sys.argv:
             s_.send_response(204); s_.end_headers()
         def log_message(s_, f, *a):
             if s_.command == "PUT": super().log_message(f, *a)
-    print(f"serving on 127.0.0.1:{PORT}: ssh -L {PORT}:localhost:{PORT} forlindesk2, then http://localhost:{PORT}/edit.html; points save to {E}/points.json", flush=True)
+    print(f"serving on 127.0.0.1:{PORT}: ssh -L {PORT}:localhost:{PORT} to the desk, then http://localhost:{PORT}/edit.html; points save to {E}/points.json", flush=True)
     http.server.ThreadingHTTPServer(("127.0.0.1", int(PORT)), H).serve_forever()

@@ -64,6 +64,7 @@ labels:afv-qual-raw	excluded	qual's AFV traces before the cut
 labels:atlas15k-allowed	allowed	ATLAS-15k rev fabd0c5 patches with 3DINK_PRIZE_ALLOWED = true
 labels:atlas15k-reserved	excluded	ATLAS-15k patches with 3DINK_PRIZE_ALLOWED = false
 labels:teach1667	allowed	scrollprize/PHerc.1667-iteration-1..5 predictions on PHerc1667 surfaces, lifted to 3D (tools/teach25d.py)
+labels:reader-v34	allowed	the published reader-v3 and reader-v4 maps (community models the prize page names) on segments outside the reserved thirds and the dev set, lifted to 3D (tools/readersplat.py)
 labels:synthetic-ink	allowed	tools/synthink.py: ink signal of allowed sources (its items also list each source's own IDs) painted on allowed hosts' supervised no-ink sheet, footprints from allowed human labels
 labels:s3-fibre	pending	scrollprize's published fibre predictions: the model is not documented; ask before relying on them
 model:atlas-mini-h	excluded	trained on unfiltered ATLAS-15k

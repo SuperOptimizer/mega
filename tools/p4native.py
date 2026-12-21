@@ -4,7 +4,7 @@ Per box: the CT fetched from the open-data bucket (level 0, raw chunks) -> OUT/b
 -> OUT/bN/target.zarr (both zarr v2, chunks 128, blosc zstd); then OUT/items2-p4n.tsv (name ct coarse tg cf src w enc box).
 Never the eval regions: the p4h ink-eval box (z 64512-65024, y 15360-15872, x 15872-16384) and the Paris 4 harness band
 (sslsources zex, z 50000-55000), each grown by the guard; a box within them is skipped. Every box goes through build/reserved -r first.
-Run on forlindesk2 under nice 19 from the mega checkout."""
+Run on the desk under nice 19 from the mega checkout."""
 import os, sys
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

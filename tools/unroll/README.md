@@ -17,4 +17,6 @@ perfect spiral and unroll it. Python (numpy, scipy; pypardiso, libigl, pyamg for
   correct published sheet scores as badly as a wrong phase); synpolar and ribbon are the tests that showed it.
 - frag6layers, frag6trace: sheet count and sheet-by-sheet tracing under a fragment's surface.
 
-denserows' holdout blocks are small and touch solved ones: they test local interpolation, not long-range transfer.
+- **Long range:** holdlong (drift of psi along a sheet against distance, inside wedges a phisolve HOLD fold had no CT rows in),
+  driftwhy, fibresheet (ridge sheets checked against traced fibres). denserows' own holdout blocks are small and touch solved ones: they
+  test local interpolation only.

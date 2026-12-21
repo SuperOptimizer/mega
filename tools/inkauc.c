@@ -1,7 +1,8 @@
 /* inkauc K SURF.bin PREDDIR [SURF.bin PREDDIR ...]: tools/fragscore.py's AUC at slab half-width K without Python (vast images have
    none). SURF.bin: u64 N, f32 pos[N][3], f32 nrm[N][3], u8 ink[N] (surf.npz's arrays). PREDDIR/infer.json (origin, shape) and
    PREDDIR/ink.u8.zst. Per point: max over t in -K..K step 0.5 of the trilinear sample (scipy map_coordinates order 1, mode nearest,
-   u8 output rounded) / 255; pooled AUC over the points inside, ties ranked in input order (fragscore's stable argsort). */
+   u8 output rounded) / 255; pooled AUC over the points inside, ties ranked in input order (fragscore's stable argsort).
+   Env INKAUC_OUT: a file for the points' values (u8, in order; refused when a point lies outside, so it lines up with SURF.bin). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -75,6 +76,11 @@ int main(int argc, char **argv)
         }
         tot += N;
         free(pos), free(nrm), free(ink), free((void *)pr);
+    }
+    const char *of = getenv("INKAUC_OUT");
+    if (of) {
+        FILE *g = ins == tot ? fopen(of, "wb") : nullptr;
+        if (!g || fwrite(sc, 1, ins, g) != ins || fclose(g)) die("points outside, or cannot write", of);
     }
     uint64_t cnt[256] = {0}, off[256]; double n1 = 0;
     for (size_t i = 0; i < ins; i++) cnt[sc[i]]++, n1 += lab[i];

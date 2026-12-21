@@ -17,7 +17,7 @@ the u8 is sr4's output for a 9 um scan (sr4 keeps its input's intensity scale), 
 Cached per scan in /data/mega/scanstat/NAME-coarse.json. OUT.tsv: name level um chunks used reserved t mu sd mu0 sd0 npapyrus mu_d sd_d.
 --item ZARR...: each item's sidecar ZARR.wscan.txt ("wscan 1 MU SD NAME MODE", src/scanstat.c wscan_get: ft2 MEGA_WSCAN=1 and infer2 for a
 m2.meta.norm 1 checkpoint) from its source scan's row: native / real items mu sd, items degraded from a 2.4 um scan mu_d sd_d.
-Run from a mega checkout on forlindesk2 (build/reserved), niced."""
+Run from a mega checkout on the desk (build/reserved), niced."""
 import json, math, os, subprocess, sys, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
