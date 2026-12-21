@@ -704,7 +704,7 @@ int cmd_sheetink(int argc, char **argv)
     const char *cache = nullptr, *source = nullptr, *lattice = "cubic", *list = nullptr, *umb = nullptr;
     int64_t Z0 = 0, Z1 = INT64_MAX, si = 0, sn = 1, step = 192;
     int force = 0;
-    r.c = SHEETS_DEFAULT, r.dir = INK_REVERSE, r.batch = 1, r.nw = 4, r.out = 4, r.in = 1, r.cap = 0;
+    r.c = SHEETS_DEFAULT, r.dir = INK_REVERSE, r.batch = 1, r.nw = 4, r.out = 4, r.in = 4, r.cap = 1;
     for (int i = 6; i < argc; i++) {
         const int m = i + 1 < argc;
         if (!strcmp(argv[i], "--z") && i + 2 < argc) Z0 = atoll(argv[i + 1]), Z1 = atoll(argv[i + 2]), i += 2;

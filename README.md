@@ -35,7 +35,8 @@ details. `make teststream` checks it on the CPU (about 4 minutes).
     MODELS=dir ./sheetink.sh ZARR_OR_URL OUTDIR umbilicus.json 5120 6144 # a z range
 
 Each crop of at most 2.5 mm is worked on alone: WSM v2 on its corners, the papyrus sheets its phase and the CT show, a 2D ink reader
-on each sheet flattened, and that ink put back round the sheet's inner face (`--ink 4,1`: from 4 voxels into the sheet to 1 past the face, toward the umbilicus). Crops meet only in a
+on each sheet flattened, and that ink put back round the sheet's inner face (`--ink 4,4`: from 4 voxels into the sheet to 4
+past the face, toward the umbilicus; nowhere further than half way to the next sheet found in the crop, `--cap 0` lifts that). Crops meet only in a
 weighted mean. Where two crops hold the very same 192^3 WSM tile (close spacings such as `--step` 72 with crops of 264, not the usual
 168 or 192) it is computed once: the net's input is that tile's own voxels, so its output is the same whichever crop asks, and no crop
 sees anything of its neighbour. `make testsheetink` checks both, a crop alone and one reusing its neighbour's tiles: other voxels
