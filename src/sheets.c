@@ -765,6 +765,44 @@ int sheets_crop(sheets_work *w, const int64_t o[3], const uint8_t *ct, const she
     return fold && !any ? SHEETS_FOLDED : SHEETS_OK;
 }
 
+/* The papyrus's turn against a crop's tiles: the angle b in (-pi/4, pi/4] by which its fibres, two families at right angles, stand off the tile's
+   axes, over all the crop's sheets. Gradient directions of layers 4, 8 and 12 folded four ways, a pixel's weight its squared gradient up to 9
+   times its layer's mean; *strength: how far they agree, 0 to 1; CT only, inside the masks less 6 pixels */
+double sheets_turn(sheets_work *w, const sheet *s, int n, double *strength)
+{
+    const int C = w->c.C;
+    const int64_t C2 = (int64_t)C * C;
+    double zr = 0, zi = 0, all = 0;
+    for (int i = 0; i < n; i++) {
+        memcpy(w->m0, s[i].m, (size_t)C2);
+        for (int k = 0; k < 3; k++) morph(w->m0, w->m1, C, 0), morph(w->m1, w->m0, C, 0);
+        for (int l = 4; l <= 12; l += 4) {
+            const uint8_t *g = s[i].img + l * C2;
+            for (int64_t k = 0; k < C2; k++) w->a[k] = g[k];
+            gauss2(w->a, w->b, C, C, 1.5, 4, w->q1, w->line);
+            double e = 0;
+            int64_t c = 0;
+            for (int pass = 0; pass < 2; pass++) {
+                const double top = c ? 9 * e / (double)c : 0;
+                double r = 0, q = 0, v = 0;
+                for (int y = 1; y < C - 1; y++)
+                    for (int x = 1; x < C - 1; x++) {
+                        const int64_t k = (int64_t)y * C + x;
+                        if (!w->m0[k]) continue;
+                        const double gx = (double)(w->b[k + 1] - w->b[k - 1]) / 2, gy = (double)(w->b[k + C] - w->b[k - C]) / 2, u = gx * gx + gy * gy;
+                        if (!pass) { e += u, c++; continue; }
+                        if (!(u > 1e-9)) continue;
+                        const double a = gx * gx - gy * gy, b = 2 * gx * gy, f = fmin(u, top) / (u * u);
+                        r += f * (a * a - b * b), q += f * 2 * a * b, v += fmin(u, top);
+                    }
+                if (pass && e > 0) zr += r * (double)c / e, zi += q * (double)c / e, all += v * (double)c / e;
+            }
+        }
+    }
+    *strength = all > 0 ? hypot(zr, zi) / all : 0;
+    return zr == 0 && zi == 0 ? 0 : atan2(zi, zr) / 4;
+}
+
 /* ---- mega sheets: the crops of a list, their WSM tiles files; what the Python wrote (an .npz a crop) ---- */
 static uint32_t crc32z(const void *b, size_t n)
 {
@@ -830,7 +868,7 @@ typedef struct {
     int64_t (*o)[3], n, next, done;   /* done: crops written; a thread stays within WIN of it */
     tilerow *t;
     int64_t nt;
-    struct { sheet *s; int n, why, ready; double coh, ali; } *r;
+    struct { sheet *s; int n, why, ready; double coh, ali, turn, str; } *r;
     double umb[2], cpu;
     int fail;
 } srun;
@@ -902,7 +940,7 @@ static void *sworker(void *v)
             t[i] = (sheets_tile){(const int16_t *)b, b + 2 * H3, b + 3 * H3};
         }
         sheet *s = nullptr;
-        double coh = 0, ali = 0;
+        double coh = 0, ali = 0, str = 0, turn = 0;
         int why = SHEETS_NOFIELD;
         if (!bad) {
             pthread_mutex_lock(&r->rd);
@@ -913,11 +951,12 @@ static void *sworker(void *v)
         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t0);
         if (!bad && !miss) why = sheets_crop(w, o, ct, t, r->umb, &s, &n, &coh, &ali);
         sheets_caps(s, n, C);
+        if (n) turn = sheets_turn(w, s, n, &str);
         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t1);
         if (n && geo(r, o, s, n)) bad = 1, fprintf(stderr, "mega sheets: cannot write a crop's geometry\n");
         pthread_mutex_lock(&r->mu);
         r->cpu += (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec);
-        r->r[q].s = s, r->r[q].n = n, r->r[q].why = why, r->r[q].coh = coh, r->r[q].ali = ali, r->r[q].ready = 1, r->fail |= bad;
+        r->r[q].s = s, r->r[q].n = n, r->r[q].why = why, r->r[q].coh = coh, r->r[q].ali = ali, r->r[q].turn = turn, r->r[q].str = str, r->r[q].ready = 1, r->fail |= bad;
         pthread_cond_broadcast(&r->cv);
         pthread_mutex_unlock(&r->mu);
     }
@@ -993,8 +1032,8 @@ int cmd_sheets(int argc, char **argv)
         for (int i = 0; i < r.r[q].n; i++) {
             const sheet *s = r.r[q].s + i;
             fwrite(s->img, 1, (size_t)SHEET_LAYERS * (size_t)C * (size_t)C, ti);
-            fprintf(ix, "%lld\t%lld\t%lld\t%lld\t%d\t%d\t%.1f\t%.2f\tok_coh_%.2f_ali_%.2f\n", (long long)ns++, (long long)r.o[q][0], (long long)r.o[q][1], (long long)r.o[q][2],
-                    s->k + 1000 * s->fr, s->area, (double)s->con, (double)s->shift, r.r[q].coh, r.r[q].ali);
+            fprintf(ix, "%lld\t%lld\t%lld\t%lld\t%d\t%d\t%.1f\t%.2f\tok_coh_%.2f_ali_%.2f\t%.1f\t%.3f\n", (long long)ns++, (long long)r.o[q][0], (long long)r.o[q][1], (long long)r.o[q][2],
+                    s->k + 1000 * s->fr, s->area, (double)s->con, (double)s->shift, r.r[q].coh, r.r[q].ali, r.r[q].turn * 180 / 3.14159265358979, r.r[q].str);
         }
         st[r.r[q].why]++;
         sheets_free(r.r[q].s, r.r[q].n);

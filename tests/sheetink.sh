@@ -99,6 +99,9 @@ for C, G in ((224, 96), (192, 128)):
     o = (96, 192, 176); hv = D + "/hurt.zarr"; volume(hv, (*o, C)); l = D + "/one.txt"; open(l, "w").write("%d %d %d\n" % o)
     run(v, d + "1", *A, "--only", l); run(hv, d + "2", *A, "--only", l); a, b = files(d + "1"), files(d + "2")
     n = [rep(d + k)["sheets"] for k in "12"]
+    X = [*A, "--only", l, "--turn", "1"]; run(v, d + "r1", *X); run(hv, d + "r2", *X); r1, r2 = files(d + "r1"), files(d + "r2")
+    check(t + " turned to the fibres: the same voxels, other ink, nothing from outside the crop", r1 == r2 != a and rep(d + "r1")["voxels_predicted"] == rep(d + "1")["voxels_predicted"])
+    run(v, d + "r3", *A, "--only", l, "--turn", "1", "--turn-from", "46,0"); check(t + " a crop under the limits is read as without --turn: the same bytes", files(d + "r3") == a)
     if C == 224:   # an umbilicus file as the challenge publishes them, out of order here; one of another scan's voxels
         P = [[300, uy + 9, ux - 4], [0, uy, ux], [120, uy + 3, ux]]; J = D + "/umb.json"; T = D + "/umb.txt"; F = D + "/far.json"
         pts = lambda P: dict(control_points=[dict(x=x, y=y, z=z, score=100) for z, y, x in P], metadata=dict(z_grid_spacing=0, total_points=len(P), volume="ct.zarr", voxelsize_um=9.362))
