@@ -142,7 +142,7 @@ static int wr_cmp(const char *what, const float *a, const float *r, int64_t n)
 }
 static int cmd_wsmref(int argc, char **argv)
 {
-    if (argc < 4) return fprintf(stderr, "usage: mega wsmref CKPT DIR\n"), 2;
+    if (argc < 4) return fprintf(stderr, "usage: mega wsmref CKPT DIR [nonzero]\n"), 2;
     char p[1100];
     snprintf(p, sizeof p, "%s/ct.u8", argv[3]);
     FILE *f = fopen(p, "rb");
@@ -157,7 +157,10 @@ static int cmd_wsmref(int argc, char **argv)
     mega_set_base(argv[2]);
     float *x = malloc(sizeof *x * (size_t)N), *tok = malloc(sizeof *tok * (size_t)(T * 480)), *feat = malloc(sizeof *feat * (size_t)(32 * N));
     float *band = malloc(sizeof *band * (size_t)N);
-    wsm_norm(u, N, x);
+    float *fg0 = malloc(sizeof *fg0 * (size_t)N);
+    uint8_t *f96 = malloc((size_t)(N / 8));
+    wsm_tile_in(u, S, argc > 4 && !strcmp(argv[4], "nonzero") ? WSM_NONZERO : WSM_ZSCORE, x, fg0, f96);
+    free(fg0), free(f96);
     nt_step_begin();
     nt h[RESENC_MAXH];
     resenc_forward(&RESENC_DINO_GUIDED, nt_input(NT_F32, 5, (int64_t[]){1, 1, S, S, S}, x), h);
