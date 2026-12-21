@@ -15,14 +15,16 @@
 #include <unistd.h>
 #include "mega.h"
 #include "resenc.h"
+#include "wsmblk.h"
 extern nt WSM_HINT;   /* resenc.c */
 enum { S = 192, H = 96, H3 = H * H * H, S3 = S * S * S, NQ = 6 };
 enum { K_EMPTY, K_TRUTH, K_V3, K_TURN, K_DRIFT, K_SHEET, NK };
 static const char *const KN[NK] = {"empty", "truth", "v3", "turn-off", "drift", "wrong-sheet"};
 typedef struct { char dir[1024]; nt_arr *ct, *tn, *sh, *sk, *id; int64_t n; float off; int nt3; int64_t (*o3)[3]; int *id3; } blk;
-typedef struct { uint8_t *u; float *x, *fg, *hint, *t, *m, *b3, *mb; float pen[2]; int kind, nh; double s; _Atomic int full; } win;
 static blk *BL[2];
-static int NB[2], NOHINT;
+static int NB[2], NOHINT, ONE = -1;   /* ONE: the block to draw from (-1: any) */
+static int make(win *w, int q, uint64_t seed, int kind);
+static void walloc(win *w);
 static double SLO = 0.7, SHI = 1.4;
 static uint64_t SEED = 1;
 
@@ -106,6 +108,15 @@ static int at3(const tile3 *t, const int64_t o[3], const double p[3], float *ph,
     return 1;
 }
 /* a tile's hand and offset against the truth where both are on papyrus: phase = hand x turn + off (median) */
+int wsmblk_load(const char *list, int q) { return load_blocks(list, q); }
+int wsmblk_make(win *w, int q, uint64_t seed, double lo, double hi, int one)
+{
+    SLO = lo, SHI = hi, NOHINT = 1, ONE = one;
+    return make(w, q, seed, K_EMPTY);
+}
+int wsmblk_n(int q) { return NB[q]; }
+const char *wsmblk_dir(int q, int i) { return BL[q][i].dir; }
+void wsmblk_alloc(win *w) { walloc(w); }
 static int cmpf(const void *a, const void *b) { const float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
 static int fit3(const float *v, const float *t, const float *m, const float *in, float *hand, float *off)
 {
@@ -124,7 +135,8 @@ static int fit3(const float *v, const float *t, const float *m, const float *in,
 static int make(win *w, int q, uint64_t seed, int kind)
 {
     uint64_t r = seed;
-    const blk *b = &BL[q][(int)(ru(&r) * NB[q])];
+    const int bi = (int)(ru(&r) * NB[q]);
+    const blk *b = &BL[q][ONE >= 0 ? ONE : bi];
     const double s = w->s = SLO * pow(SHI / SLO, ru(&r)), st = 1 / s, ext = S * st;
     int64_t lo[3], e = (int64_t)ceil(ext) + 3;
     double o[3];
@@ -186,10 +198,13 @@ static int make(win *w, int q, uint64_t seed, int kind)
         for (int a = 0; a < 3; a++) c[a] = (int64_t)fmin(fmax(rint(bp[i][a]) - (double)lo[a], 0), (double)e - 1);
         const int64_t j = (c[0] * e + c[1]) * e + c[2];
         w->m[i] = sh[j] && !sk[j] && tn[j] > -32000, w->t[i] = w->m[i] > 0 ? tn[j] / 1024 + b->off + 64 * rintf((id[j] - b->off - tn[j] / 1024) / 64) : 0;   /* (block.json's turn_offset; an older block has none and wraps every 64 turns: id, the whole turn, says which) */
+        /* (tw: the turn in the air too, where the block has one; the 64-turn wrap undone from papyrus only, so not in an old block's air) */
+        w->tw[i] = tn[j] <= -32000 || (sk[j] && sh[j]) ? NAN : w->m[i] > 0 ? w->t[i] : tn[j] / 1024 + b->off;
         npap += w->m[i] > 0, mt += w->t[i];
     }
     mt /= (double)(npap ? npap : 1);
     for (int i = 0; i < H3; i++) if (w->m[i] > 0) w->t[i] -= (float)mt;
+    for (int i = 0; i < H3; i++) w->tw[i] -= (float)mt;
     free(ct), free(sh), free(sk), free(tn), free(id), free(ix), free(fx);
     memset(w->b3, 0, sizeof(float) * H3), memset(w->mb, 0, sizeof(float) * H3), memset(w->hint, 0, sizeof(float) * 4 * H3);
     /* v3's tile nearest the window's middle: its band there */
@@ -281,8 +296,8 @@ static int make(win *w, int q, uint64_t seed, int kind)
 static void walloc(win *w)
 {
     w->u = malloc(S3), w->x = malloc(sizeof(float) * S3), w->fg = malloc(sizeof(float) * S3), w->hint = malloc(sizeof(float) * 4 * H3);
-    float **q[] = {&w->t, &w->m, &w->b3, &w->mb};
-    for (int i = 0; i < 4; i++) *q[i] = malloc(sizeof(float) * H3);
+    float **q[] = {&w->t, &w->m, &w->b3, &w->mb, &w->tw};
+    for (int i = 0; i < 5; i++) *q[i] = malloc(sizeof(float) * H3);
 }
 static win WQ[NQ];
 static _Atomic long long NEXT, DONE;   /* windows begun; windows used */

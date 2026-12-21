@@ -55,6 +55,7 @@ void feed_degrade(float *v, int64_t n, uint64_t *rng, uint8_t *out, float *tmp);
 int cmd_distill(int argc, char **argv);   /* src/distill.c */
 int cmd_ft2(int argc, char **argv);       /* src/ft2.c */
 int cmd_wsmtrain(int argc, char **argv);   /* src/wsmtrain.c: WSM v3 on synthetic blocks, with hints */
+int cmd_wsmlink(int argc, char **argv);   /* src/wsmlink.c: a head on WSM v3 that points along the sheet */
 int cmd_wsmc(int argc, char **argv);       /* src/wsmc.c: WSM v3 with hints from the tiles beside */
 void wsm_ckpt2(const char *f);             /* mega.c: a .nwc over the checkpoint wsm_tile_run loads */
 int cmd_ft2test(int argc, char **argv);   /* src/ft2.c: the fixed source box against the box as it is */

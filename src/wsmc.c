@@ -65,11 +65,37 @@ static double fit(const float *q, const float *v, const float *w, float *hand, f
     free(r);
     return (double)far / k;
 }
+/* the neighbours whose direction, read against t's own answer, goes against the others' (by shared cells): not listened to. A misread direction turns a
+   whole hint over, and looks as sure as a right one (3 of 432 pairs on synthetic blocks, at correlations of .73-.96) */
+static uint8_t *DEAF;
+static int NDEAF, NSPLIT;
+static void vote(const tl *t)
+{
+    double w[2] = {0};
+    int8_t *sg = calloc((size_t)N, 1);
+    if (!DEAF) DEAF = malloc((size_t)N);
+    memset(DEAF, 0, (size_t)N);
+    for (int k = 0; k < N; k++) {
+        const tl *o = &T[k];
+        if (!o->on || !o->done || !beside(t, o) || (o->comp != t->comp && t->comp >= 0)) continue;
+        double n = 0, a = 0, b = 0, ab = 0;
+        SHARED(t, o) if (o->b[j] >= 128 && t->b[i] >= 128) n++, a += t->a[i], b += o->p[j], ab += (double)t->a[i] * o->p[j];
+        if (n < 300) continue;
+        sg[k] = ab - a * b / n >= 0 ? 1 : -1, w[sg[k] > 0] += n;
+    }
+    if (w[0] > 0 && w[1] > 0) {
+        NSPLIT++;
+        for (int k = 0; k < N; k++) if (sg[k] && (sg[k] > 0) != (w[1] >= w[0])) DEAF[k] = 1, NDEAF++;
+    }
+    free(sg);
+}
 static void told(const tl *t, int solved, float *v, float *w)   /* what t's neighbours say in it (the surest where two do) */
 {
     memset(v, 0, sizeof(float) * H3), memset(w, 0, sizeof(float) * H3);
+    if (solved) vote(t);
     for (int k = 0; k < N; k++) {
         const tl *o = &T[k];
+        if (solved && DEAF[k]) continue;
         if (!o->on || !beside(t, o) || (solved && !o->done) || (o->done && o->comp != t->comp && t->comp >= 0)) continue;
         SHARED(t, o) if (o->b[j] >= 128 && o->f[j] && (float)o->b[j] / 255 > w[i]) v[i] = (solved ? o->p : o->a)[j], w[i] = (float)o->b[j] / 255;
     }
@@ -215,6 +241,7 @@ int cmd_wsmc(int argc, char **argv)
     }
     if (put(argv[7], "p1", 0)) return 1;
     printf("mega wsmc: %d tiles of %d, %d parts; answers over 1/4 turn from their hint: %.1f%% of its cells; %.1f s\n", non, N, comp, 100 * sf / (nf ? nf : 1), now() - t0);
+    printf("mega wsmc: neighbours split on a tile's direction at %d tiles, %d of them not listened to\n", NSPLIT, NDEAF);
     for (int r = 0; r < ref; r++)
         for (int c = 0; c < 2; c++)
             for (int k = 0; k < N; k++) {
