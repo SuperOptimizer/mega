@@ -4,7 +4,8 @@
    A block: DIR/{ct,turn,sheet,skip} (zarr; turn i16 x 1024, whole at a sheet's middle), DIR/block.json, DIR/v3 = mega wsm --i16's tiles of it.
    A window of 192^3 is a crop at a random scale s (--scale LO,HI: s 1.4 = sheets 1.4 x as thick), flipped and transposed.
    Loss: r = phase - hand x turn on papyrus, r less its mean, and r's differences 6 and 16 cells of 96^3 apart, all sqrt(r^2 + .05^2); the
-   hand (which way the phase grows) is free on a window without a hint, the hint's with one. v3's own band is kept by a small loss. */
+   hand (which way the phase grows) differs from tile to tile in v3 and is the net's to choose. A hinted window is first run without its hint
+   (no gradient), and the hint and the loss take the hand of that answer, as mega wsmc does. v3's own band is kept by a small loss. */
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -260,7 +261,7 @@ static int make(win *w, int q, uint64_t seed, int kind)
             }
         }
     }
-    const float hand = rn(&r) & 1 ? 1.f : -1.f;
+    const float hand = 1;   /* (rehand turns it to the net's own) */
     double n = 0, mh = 0;
     for (int i = 0; i < H3; i++) if (hm[i] > 0) n++, mh += hv[i];
     w->nh = (int)n, w->kind = kind, w->pen[0] = w->pen[1] = 0;
@@ -360,6 +361,28 @@ static void judge(const float *ph, const win *w, double out[4])
         if (sd < best) best = sd, out[0] = 100 * q / fmax(n, 1), out[1] = 100 * f / fmax(n, 1), out[2] = na > 0 ? 100 * ra / na : NAN, out[3] = sd;
     }
 }
+/* turns w's hint and loss to the hand the net gives the window when it is told nothing; the hand is measured on the hinted cells, as in use */
+static void rehand(win *w)
+{
+    if (w->kind == K_EMPTY || NOHINT) return;
+    static float *z, *ph;
+    if (!z) z = calloc(4 * H3, sizeof(float)), ph = malloc(sizeof(float) * H3);
+    float *h = w->hint;
+    w->hint = z;
+    nt_step_begin();
+    nt p, lb, bd;
+    (void)graph(w, &p, &lb, &bd);
+    nt_out(p, ph);
+    nt_step_end();
+    w->hint = h;
+    double n = 0, a = 0, b = 0, ab = 0;
+    for (int i = 0; i < H3; i++) if (h[3 * H3 + i] > 0) { const double v = h[2 * H3 + i]; n++, a += ph[i], b += v, ab += ph[i] * v; }
+    if (ab - a * b / fmax(n, 1) < 0) {
+        for (int i = H3; i < 3 * H3; i++) h[i] = -h[i];
+        const float q = w->pen[0];
+        w->pen[0] = w->pen[1], w->pen[1] = q;
+    }
+}
 static int VN = 0;
 static win *VW;
 static int NP, NG[2];
@@ -371,6 +394,7 @@ static int validate(int step)
     double s[NK][5] = {0}, c[3][5] = {0};
     int n[NK] = {0}, nc[3] = {0};
     for (int v = 0; v < VN; v++) {
+        rehand(&VW[v]);
         nt_step_begin();
         nt p, lb, bd, lp = graph(&VW[v], &p, &lb, &bd);
         nt_out(p, ph), nt_out(lp, l), nt_out(lb, l + 1);
@@ -489,6 +513,7 @@ int cmd_wsmtrain(int argc, char **argv)
         const double k = st < warm ? (st + 1.0) / warm : 0.05 + 0.95 * 0.5 * (1 + cos(M_PI * (st - warm) / (double)(steps > warm ? steps - warm : 1)));
         opt[0].lr = lr * k, opt[1].lr = lr3 * k;
         float l[2], gn[6] = {0}, spr = 0;
+        rehand(w);
         nt_step_begin();
         nt ph, lb, bd, lp = graph(w, &ph, &lb, &bd), L = nt_add(lp, nt_muls(lb, wb));
         nt all[2048], ga[2048];

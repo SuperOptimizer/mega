@@ -87,6 +87,14 @@ static int hint(const float *v, const float *w, float *h)
     }
     return 1;
 }
+/* v in the hand t's own unhinted answer has (HAND: the turn made), as in training: the net is never asked to turn its answer over */
+static float HAND;
+static void turned(const tl *t, float *v, const float *w)
+{
+    float of;
+    if (fit(t->a, v, w, &HAND, &of) < 0) HAND = 1;
+    for (int i = 0; i < H3; i++) v[i] *= HAND;
+}
 static int put(const char *out, const char *sub, int alone)
 {
     char d[1100], nm[64];
@@ -189,10 +197,11 @@ int cmd_wsmc(int argc, char **argv)
         t->comp = comp;
         told(t, 1, v, w);
         float hd = 1, of = 0;
-        if (hint(v, w, h)) {
+        if (turned(t, v, w), hint(v, w, h)) {
             if (run(t, h, q) < 0) return 1;
             const double r = fit(q, v, w, &hd, &of);
             sf += r, nf++;
+            hd *= HAND, of *= HAND;   /* back to the common frame */
         } else memcpy(q, t->a, sizeof(float) * H3);
         for (int i = 0; i < H3; i++) t->p[i] = hd * q[i] + of;
         t->done = 1;
@@ -212,10 +221,12 @@ int cmd_wsmc(int argc, char **argv)
                 tl *t = &T[k];
                 if (!t->on || ((t->g[0] + t->g[1] + t->g[2]) & 1) != c) continue;
                 told(t, 1, v, w);
+                turned(t, v, w);
                 if (!hint(v, w, h)) continue;
                 if (run(t, h, q) < 0) return 1;
                 float hd, of;
                 if (fit(q, v, w, &hd, &of) < 0) continue;
+                hd *= HAND, of *= HAND;
                 for (int i = 0; i < H3; i++) t->p[i] = hd * q[i] + of;
             }
     if (ref && put(argv[7], "p2", 0)) return 1;
