@@ -38,6 +38,7 @@ int infer_stream(int argc, char **argv);   /* src/stream.c: mega infer --stream 
    loaded on the first) */
 void teacher_run(const char *ckpt, const float *x, int64_t T, float *out);
 /* mega.c: WSM v2 on a tile, in three steps (mega wsm, mega sheetink) */
+enum { WSM_ZSCORE, WSM_VILLA, WSM_NONZERO };   /* how a tile is standardised: as v2 was trained; as villa's first infer_volume.py fed it; as v3 was trained */
 int wsm_tile_in(const uint8_t *u, int64_t S, int vin, float *x, float *fg, uint8_t *f96);
 int wsm_tile_run(const char *ckpt, int64_t S, const float *x, const float *fg, float *bp, float *p96, float *d96, float *q96, float cs[2]);
 void wsm_tile_out(int64_t S, const float *bp, float *p96, const float *d96, const float cs[2], uint8_t *b96, int16_t *p16);

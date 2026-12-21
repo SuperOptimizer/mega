@@ -84,6 +84,7 @@ typedef struct run {
     int keep;           /* --sheets 1: the crops' sheets kept in OUTDIR/sheets with their ink, read in both layer orders */
     int64_t nkeep;
     FILE *kix, *kr, *kf;
+    int wsmin;          /* how WSM's tiles are standardised (wsm_tile_in) */
     int cap;            /* neither past half way to the crop's next sheet */
     double (*umb)[3];   /* z y x, z rising */
     int numb;
@@ -229,7 +230,7 @@ static void *feeder(void *v)
             for (int64_t z = 0; z < WS; z++)
                 for (int64_t y = 0; y < WS; y++)
                     memcpy(u + (z * WS + y) * WS, q->ct + ((c[0] - q->o[0] + z) * T + c[1] - q->o[1] + y) * T + c[2] - q->o[2], WS);
-            const int any = wsm_tile_in(u, WS, 1, b->x, b->fg, t->fg);
+            const int any = wsm_tile_in(u, WS, r->wsmin, b->x, b->fg, t->fg);
             if (!any) memset(t->ph, 0, 2 * WH3), memset(t->bd, 0, WH3), memset(t->fg, 0, WH3);
             pthread_mutex_lock(&r->mu);
             if (any) b->t = t, b->st = 1;
@@ -831,9 +832,9 @@ static int config(run *r, const char *zarr, const char *lattice, int64_t step, c
     size_t u = (size_t)snprintf(b, 1 << 20,
         "{\n  \"format\": \"ink.zarr\",\n  \"value\": \"0 not predicted; v = 1..255: the reader's probability (v - 1) / 254, a weighted mean over crops, not rescaled\",\n"
         "  \"wsm_sha256\": \"%s\",\n  \"reader\": \"ink_9um@reader-v4\",\n  \"reader_sha256\": \"%s\",\n  \"zarr\": \"%s\",\n  \"origin\": [0, 0, 0],\n  \"shape\": [%lld, %lld, %lld],\n"
-        "  \"crop\": %lld,\n  \"lattice\": \"%s\",\n  \"step\": %lld,\n  \"crops_only\": \"%s\",\n  \"wsm_tile\": %d,\n  \"wsm_tiles_a_crop\": %d,\n  \"reader_tile\": %lld,\n  \"reader_batch\": %d,\n  \"reader_layers\": \"%s\",\n"
+        "  \"crop\": %lld,\n  \"lattice\": \"%s\",\n  \"step\": %lld,\n  \"crops_only\": \"%s\",\n  \"wsm_tile\": %d,\n  \"wsm_tiles_a_crop\": %d,\n  \"wsm_input\": \"%s\",\n  \"reader_tile\": %lld,\n  \"reader_batch\": %d,\n  \"reader_layers\": \"%s\",\n"
         "  \"min_area\": %d,\n  \"band_join_normal_cross\": [%d, %d, %d],\n  \"fold\": %g,\n  \"split\": %d,\n  \"turn_to_fibres\": %d,\n  \"turn_from\": [%g, %g],\n  \"turned_tile\": %lld,\n  \"search\": %d,\n  \"ink_out_in\": [%g, %g],\n  \"ink_half_way\": %s,\n  \"codec\": \"zstd\",\n  \"prec\": \"%s\",\n  \"prec_set\": \"%s\",\n  \"umbilicus\": [",
-        sw, sr, zarr, (long long)s->sh[0], (long long)s->sh[1], (long long)s->sh[2], (long long)s->T, lattice, (long long)step, sl, WS, s->T == WS ? 1 : r->c.tiles, (long long)r->RT, r->batch, r->dir == INK_REVERSE ? "from the outer side in" : "flipped (a control)", r->c.minarea, r->c.join, r->c.norm,
+        sw, sr, zarr, (long long)s->sh[0], (long long)s->sh[1], (long long)s->sh[2], (long long)s->T, lattice, (long long)step, sl, WS, s->T == WS ? 1 : r->c.tiles, (const char *[]){"zscore", "villa", "nonzero"}[r->wsmin], (long long)r->RT, r->batch, r->dir == INK_REVERSE ? "from the outer side in" : "flipped (a control)", r->c.minarea, r->c.join, r->c.norm,
         r->c.cross, r->c.fold, r->c.split, r->turn, r->tdeg, r->tstr, (long long)r->RTT, r->c.search, r->out, r->in, r->cap ? "true" : "false", getenv("NWC_PREC") ? getenv("NWC_PREC") : "", ps);
     for (int i = 0; i < r->numb && u < (1 << 20) - 200; i++) u += (size_t)snprintf(b + u, (1 << 20) - u, "%s[%g, %g, %g]", i ? ", " : "", r->umb[i][0], r->umb[i][1], r->umb[i][2]);
     for (int k = 0; k < 3; k++) {
@@ -924,7 +925,7 @@ int cmd_sheetink(int argc, char **argv)
     const char *cache = nullptr, *source = nullptr, *lattice = "cubic", *list = nullptr, *umb = nullptr;
     int64_t Z0 = 0, Z1 = INT64_MAX, si = 0, sn = 1, step = 192;
     int force = 0;
-    r.c = SHEETS_DEFAULT, r.dir = INK_REVERSE, r.batch = 1, r.nw = 4, r.out = 4, r.in = 4, r.cap = 1;
+    r.c = SHEETS_DEFAULT, r.dir = INK_REVERSE, r.batch = 1, r.nw = 4, r.out = 4, r.in = 4, r.cap = 1, r.wsmin = WSM_VILLA;
     for (int i = 6; i < argc; i++) {
         const int m = i + 1 < argc;
         if (!strcmp(argv[i], "--z") && i + 2 < argc) Z0 = atoll(argv[i + 1]), Z1 = atoll(argv[i + 2]), i += 2;
@@ -939,7 +940,11 @@ int cmd_sheetink(int argc, char **argv)
         else if (!strcmp(argv[i], "--turn-from") && m && sscanf(argv[i + 1], "%lf,%lf", &r.tdeg, &r.tstr) == 2) i++;
         else if (!strcmp(argv[i], "--sheets") && m) r.keep = atoi(argv[++i]) != 0;
         else if (!strcmp(argv[i], "--split") && m) r.c.split = atoi(argv[++i]) != 0;
-        else if (!strcmp(argv[i], "--tiles") && m) r.c.tiles = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--wsm-in") && m) {
+            const char *w = argv[++i];
+            r.wsmin = !strcmp(w, "zscore") ? WSM_ZSCORE : !strcmp(w, "villa") ? WSM_VILLA : !strcmp(w, "nonzero") ? WSM_NONZERO : -1;
+            if (r.wsmin < 0) return fprintf(stderr, "mega sheetink: --wsm-in zscore, villa or nonzero\n"), 2;
+        } else if (!strcmp(argv[i], "--tiles") && m) r.c.tiles = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--minarea") && m) r.c.minarea = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fold") && m) r.c.fold = atof(argv[++i]);
         else if (!strcmp(argv[i], "--search") && m) r.c.search = atoi(argv[++i]);
@@ -957,7 +962,7 @@ int cmd_sheetink(int argc, char **argv)
     const int even = !strcmp(lattice, "even"), body = !strcmp(lattice, "body");
     if (argc < 6 || !umb || (!even && !body && strcmp(lattice, "cubic")))
         return fprintf(stderr, "usage: mega sheetink WSM.pt.zst READER.pth ZARR|URL OUTDIR --umb Y,X|FILE [--z Z0 Z1] [--slab I/N] [--crop 288] [--step 192] [--lattice cubic|even|body] [--only FILE]\n"
-                               "       [--ink OUT,IN] [--cap 0|1] [--tiles 8|4] [--minarea N] [--band J,N,C] [--fold F] [--split 1|0] [--sheets 0|1] [--turn 0|1] [--turn-from DEG,STRENGTH] [--search V] [--batch B] [--rtile T] [--jobs N] [--cache DIR] [--source URL] [--allow-mismatch] [--flip]\n"
+                               "       [--ink OUT,IN] [--cap 0|1] [--tiles 8|4] [--wsm-in villa|zscore|nonzero] [--minarea N] [--band J,N,C] [--fold F] [--split 1|0] [--sheets 0|1] [--turn 0|1] [--turn-from DEG,STRENGTH] [--search V] [--batch B] [--rtile T] [--jobs N] [--cache DIR] [--source URL] [--allow-mismatch] [--flip]\n"
                                "  the crops' corners on multiples of --step: all of them; even: those whose three multiples sum to an even number; body: all even or all odd\n"
                                "  --umb FILE: \"z y x\" lines or json with \"control_points\", linear in z. --flip: the reader is shown each sheet's layers the other way round (a control: ink should go)\n"
                                "  --split 1 (default): a folded crop's sheets are found over up to four planes; 0: the crop is dropped. 1 covers more papyrus (PHerc0211: 93 to 97%%)\n"
