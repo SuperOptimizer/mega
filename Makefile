@@ -50,8 +50,11 @@ FORCE:
 
 test: $(B)/reserved
 	sh tests/reserved.sh
-teststream: $(B)/mega   # mega infer --stream (3 min, CPU)
-	sh tests/stream.sh $(B)/mega
+# mega infer --stream (CPU, 5 min); mega-streamtest: mega with the bad timings and the switches that turn the safeguards off (src/stream.c)
+teststream: $(B)/mega $(B)/mega-streamtest
+	sh tests/stream.sh $(B)/mega $(B)/mega-streamtest
+$(B)/mega-streamtest: $(B)/mega
+	$(MCC) $(CFLAGS) -DSTREAM_TEST -DMEGA_SHA='"test"' -DNWC_SHA='"test"' -o $@ src/mega.c $(SRC) $(NWCLIB) $(LIBS)
 
 -include $(B)/*.d
 .PHONY: all test teststream FORCE

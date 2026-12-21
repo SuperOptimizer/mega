@@ -46,6 +46,19 @@
 #endif
 
 static int sync_disk(int fd) { return (int)syscall(306, fd); }   /* (syncfs on x86-64: mcc's libc names neither) */
+/* a URL's chunk. A window is read only when every chunk under it is READY (in the cache) or ABSENT (the server's word for it), and they
+   must still be when it has been read (on_read): a chunk missed any other way would read as zeros, which the net takes for no ink */
+enum { NONE, LOADING, READY, ABSENT, FAILED, REMOVED };
+static const char *const CST[] = {"never asked for", "still loading", "ready", "absent", "failed", "removed"};
+/* build/mega-streamtest only (-DSTREAM_TEST, tests/stream.sh): the timing that broke the first version, and its safeguards off.
+   MEGA_TEST_ROW=R: row R takes its chunks only after row R + 1 has (or 3 s), and row R + 1's download starts 1 s after row R's windows
+   are asked for. MEGA_TEST_UNORDERED: rows take their chunks in any order. MEGA_TEST_UNCHECKED: chunk states not checked.
+   MEGA_TEST_EARLYDROP: chunks removed a row too soon */
+#ifdef STREAM_TEST
+static int tst(const char *e) { return getenv(e) != nullptr; }
+#else
+static int tst(const char *e) { (void)e; return 0; }
+#endif
 enum { FT = 4, AHEAD = 10 };   /* a URL: rows of windows fetched at once (a curl each), rows ahead of the one being blended */
 enum { BZ = 8, BYX = 64, C = 128, B3 = BZ * BYX * BYX, NTH = 16 };
 static int64_t mn(int64_t a, int64_t b) { return a < b ? a : b; }
@@ -85,9 +98,10 @@ typedef struct {
     uint8_t *fdone;                     /* rows fetched, in any order; frow: all below it */
     pthread_cond_t fcv;
     int64_t frow, crow;                 /* rows fetched; the row being blended */
-    uint8_t *have, *gone;               /* chunks on disk [cz cy cx]; [cz cy] removed */
+    uint8_t *st, *gone;                 /* the chunks' states [cz cy cx]; [cz cy] removed */
     int64_t dbytes, dpeak, nget, bget;
-    int fquit, fon;
+    int fquit, ttook;
+    _Atomic int64_t asked;              /* the last row a reader asked for */
     double twait;
 } strm;
 
@@ -332,6 +346,15 @@ static void on_blend(void *arg, int nth, const float *g, const float *y, int64_t
 }
 
 /* ---- a URL: the chunks of the rows of windows ahead, by one curl a row ---- */
+static void set_state(strm *s, const char *key, int v)
+{
+    long long z, y, x;
+    char a, b;
+    if (!s->st || sscanf(key, "%lld%c%lld%c%lld", &z, &a, &y, &b, &x) != 5) return;   /* (.zarray) */
+    pthread_mutex_lock(&s->mu);
+    s->st[(z * s->cnc[1] + y) * s->cnc[2] + x] = (uint8_t)v;
+    pthread_mutex_unlock(&s->mu);
+}
 static int curl_get(strm *s, int id, char **keys, int64_t n, int64_t *left)   /* n keys; the ones not settled moved to the front, *left of them; -1: curl not run */
 {
     char cfg[1200], cmd[2600], ln[2600];
@@ -357,14 +380,14 @@ static int curl_get(strm *s, int id, char **keys, int64_t n, int64_t *left)   /*
             snprintf(p, sizeof p, "%s/%s", s->cache, keys[i]);
             for (char *q = p + strlen(s->cache) + 1; (q = strchr(q, '/')); q++) *q = 0, mkdir(p, 0777), *q = '/';
             if (!stat(fn, &st) && !rename(fn, p)) {
-                done[i] = 1;
+                done[i] = 1, set_state(s, keys[i], READY);
                 pthread_mutex_lock(&s->mu);
                 s->bget += st.st_size, s->nget++, s->dbytes += st.st_size, s->dpeak = mx(s->dpeak, s->dbytes);
                 pthread_mutex_unlock(&s->mu);
             }
         } else {
             unlink(fn);
-            if (!ex && s->absent && code == s->absent) done[i] = 1;
+            if (!ex && s->absent && code == s->absent) done[i] = 1, set_state(s, keys[i], ABSENT);
         }
     }
     pclose(f);
@@ -385,7 +408,7 @@ static int fetch_keys(strm *s, int id, char **k, int64_t n)
         if (curl_get(s, id, k, n, &n)) return -1;
     }
     if (n) fprintf(stderr, "mega infer: %s: %lld chunks could not be fetched (first %s)\n", s->url, (long long)n, k[0]);
-    for (int64_t i = 0; i < n; i++) free(k[i]);
+    for (int64_t i = 0; i < n; i++) set_state(s, k[i], FAILED), free(k[i]);
     return n ? -1 : 0;
 }
 static char *ckey(const strm *s, int64_t z, int64_t y, int64_t x)
@@ -405,10 +428,10 @@ static char **take(strm *s, const int64_t (*o)[3], int64_t nb, const int64_t n[3
         for (int64_t z = a[0]; z <= b[0]; z++)
             for (int64_t y = a[1]; y <= b[1]; y++)
                 for (int64_t x = a[2]; x <= b[2]; x++) {
-                    uint8_t *h = &s->have[(z * s->cnc[1] + y) * s->cnc[2] + x];
+                    uint8_t *h = &s->st[(z * s->cnc[1] + y) * s->cnc[2] + x];
                     if (*h) continue;
                     if (m == cap) ks = realloc(ks, sizeof *ks * (size_t)(cap = cap ? 2 * cap : 1024));
-                    *h = 1, ks[m++] = ckey(s, z, y, x);
+                    *h = LOADING, ks[m++] = ckey(s, z, y, x);
                 }
     }
     *mm = m;
@@ -426,13 +449,21 @@ static void *fetch_main(void *arg)
         const int64_t r = s->fnext++;
         while (r < nr && !s->fquit && !s->bad && r > s->crow + AHEAD) pthread_cond_wait(&s->fcv, &s->mu);
         /* (the chunks taken in row order: one taken by a later row first would be missing from the earlier row when that counts as here) */
-        while (r < nr && !s->fquit && !s->bad && s->ftake != r) pthread_cond_wait(&s->fcv, &s->mu);
+        const char *te = tst("MEGA_TEST_ROW") ? getenv("MEGA_TEST_ROW") : nullptr;
+        const int64_t tr = te ? atoll(te) : -2;
+        if (r == tr) for (int t = 0; t < 300 && !s->ttook; t++) pthread_mutex_unlock(&s->mu), usleep(10000), pthread_mutex_lock(&s->mu);
+        while (r < nr && !s->fquit && !s->bad && s->ftake != r && !tst("MEGA_TEST_UNORDERED")) pthread_cond_wait(&s->fcv, &s->mu);
         const int q = r >= nr || s->fquit || s->bad;
         int64_t m = 0;
         char **ks = q ? nullptr : take(s, (int64_t[][3]){{s->pos[0][s->iz0 + r / s->ng[1]], s->pos[1][r % s->ng[1]], 0}}, 1, (int64_t[]){s->T, s->T, s->sh[2]}, &m);
+        if (r == tr + 1) s->ttook = 1;
         if (!q) s->ftake = r + 1, pthread_cond_broadcast(&s->fcv);
         pthread_mutex_unlock(&s->mu);
         if (q) break;
+        if (r == tr + 1) {
+            while (!s->fquit && !s->bad && s->asked < tr) usleep(10000);
+            sleep(1);
+        }
         const int e = m ? fetch_keys(s, id, ks, m) : 0;
         free(ks);
         pthread_mutex_lock(&s->mu);
@@ -444,29 +475,49 @@ static void *fetch_main(void *arg)
     }
     return nullptr;
 }
-static int on_read(void *arg, int64_t w)   /* a reader is about to read window w */
+static int on_read(void *arg, int64_t w, int after)   /* a reader is about to read window w (after: has read it); nonzero: stop */
 {
     strm *s = arg;
-    if (!s->http) return s->bad;
+    if (!s->http || s->bad) return s->bad;
     const double t0 = now();
     pthread_mutex_lock(&s->mu);
     const int64_t r = w / s->ng[2];
-    /* (rows with nothing to blend do not reach on_blend: the readers' own progress moves the fetcher on, their buffers bound it) */
-    if (r > s->crow) s->crow = r, pthread_cond_broadcast(&s->fcv);
-    while (s->frow <= r && !s->bad) pthread_cond_wait(&s->fcv, &s->mu);
-    s->twait += now() - t0;
+    if (!after) {
+        /* (rows with nothing to blend do not reach on_blend: the readers' own progress moves the fetcher on, their buffers bound it) */
+        if (r > s->crow) s->crow = r, pthread_cond_broadcast(&s->fcv);
+        if (r > s->asked) s->asked = r;
+        while (s->frow <= r && !s->bad) pthread_cond_wait(&s->fcv, &s->mu);
+        s->twait += now() - t0;
+    }
+    int64_t a[3], b[3];
+    for (int k = 0; k < 3; k++) a[k] = s->wl[w][k] / s->cch[k], b[k] = (s->wl[w][k] + s->T - 1) / s->cch[k];
+    for (int64_t z = a[0]; z <= b[0] && !s->bad && !tst("MEGA_TEST_UNCHECKED"); z++)
+        for (int64_t y = a[1]; y <= b[1]; y++)
+            for (int64_t x = a[2]; x <= b[2]; x++) {
+                const int v = s->st[(z * s->cnc[1] + y) * s->cnc[2] + x];
+                if (v == READY || v == ABSENT || s->bad) continue;
+                fprintf(stderr, "mega infer: BUG: chunk %lld/%lld/%lld is %s %s window %lld was read: stopped, or it would count as no papyrus\n", (long long)z, (long long)y, (long long)x,
+                        CST[v], after ? "after" : "when", (long long)w);
+                s->bad = 1, pthread_cond_broadcast(&s->fcv);
+            }
     pthread_mutex_unlock(&s->mu);
     return s->bad;
 }
 static void drop_chunks(strm *s, int64_t A, int64_t B, int64_t Y)
 {
+    if (tst("MEGA_TEST_EARLYDROP") && Y < INT64_MAX) Y += s->T;
     for (int64_t z = 0; z < s->cnc[0] && z * s->cch[0] < B; z++)
         for (int64_t y = 0; y < s->cnc[1]; y++) {
             const int64_t ze = (z + 1) * s->cch[0];
             if (s->gone[z * s->cnc[1] + y] || !(ze <= A || (ze <= B && (y + 1) * s->cch[1] <= Y))) continue;
             s->gone[z * s->cnc[1] + y] = 1;
             for (int64_t x = 0; x < s->cnc[2]; x++) {
-                if (!s->have[(z * s->cnc[1] + y) * s->cnc[2] + x]) continue;
+                uint8_t *h = &s->st[(z * s->cnc[1] + y) * s->cnc[2] + x];
+                pthread_mutex_lock(&s->mu);
+                const int was = *h;
+                if (was) *h = REMOVED;   /* (before the file goes) */
+                pthread_mutex_unlock(&s->mu);
+                if (was != READY) continue;
                 char p[1300], *k = ckey(s, z, y, x);
                 struct stat st;
                 snprintf(p, sizeof p, "%s/%s", s->cache, k), free(k);
@@ -514,7 +565,7 @@ static void http_forget(strm *s)   /* the cache as if empty (a new pass) */
     for (int64_t z = 0; z < s->cnc[0]; z++)
         for (int64_t y = 0; y < s->cnc[1]; y++)
             for (int64_t x = 0; x < s->cnc[2]; x++) {
-                uint8_t *h = &s->have[(z * s->cnc[1] + y) * s->cnc[2] + x];
+                uint8_t *h = &s->st[(z * s->cnc[1] + y) * s->cnc[2] + x];
                 if (!*h) continue;
                 char p[1300], *k = ckey(s, z, y, x);
                 snprintf(p, sizeof p, "%s/%s", s->cache, k), free(k);
@@ -541,7 +592,7 @@ static int64_t pass(strm *s, const char *ckpt, nt_arr *a, int64_t c0, int64_t c1
     s->front = malloc(sizeof *s->front * (size_t)s->nby);
     for (int64_t i = 0; i < s->nby; i++) s->front[i] = s->z0 / BZ;
     s->stg = calloc((size_t)NC, sizeof *s->stg), s->cov = calloc((size_t)NC, sizeof *s->cov), s->cvc = calloc((size_t)NC, 1);
-    s->frow = 0, s->crow = 0, s->fquit = 0, s->fnext = 0, s->ftake = 0;
+    s->frow = 0, s->crow = 0, s->fquit = 0, s->fnext = 0, s->ftake = 0, s->ttook = 0, s->asked = 0;
     if (s->http) {
         http_forget(s);
         s->fdone = calloc((size_t)(nl * s->ng[1]), 1);
@@ -669,7 +720,7 @@ int infer_stream(int argc, char **argv)
     if (s.http) {
         nt_arr_chunks(a, s.cch);
         for (int k = 0; k < 3; k++) s.cnc[k] = (s.sh[k] + s.cch[k] - 1) / s.cch[k];
-        s.have = calloc((size_t)(s.cnc[0] * s.cnc[1]), (size_t)s.cnc[2]), s.gone = calloc((size_t)s.cnc[0], (size_t)s.cnc[1]);
+        s.st = calloc((size_t)(s.cnc[0] * s.cnc[1]), (size_t)s.cnc[2]), s.gone = calloc((size_t)s.cnc[0], (size_t)s.cnc[1]);
     }
     for (int k = 0; k < 3; k++) {   /* (teacher_core's placement, over the whole array) */
         const int64_t n = s.sh[k];

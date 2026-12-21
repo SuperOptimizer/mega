@@ -137,12 +137,13 @@ static void read_window(reader *r, int64_t w, wbuf *b)
         crop[0] = r->o[0] + r->pos[0][iz], crop[1] = r->o[1] + r->pos[1][iy], crop[2] = r->o[2] + r->pos[2][ix];
     }
     b->w = w, b->skip = 0, b->err = 0;
-    if (TCH && TCH->read(TCH->arg, w)) { b->err = 1; return; }
+    if (TCH && TCH->read(TCH->arg, w, 0)) { b->err = 1; return; }
     if (nt_arr_read(r->a, crop, NT_D_U8, b->u)) {
         fprintf(stderr, "mega: read: %s\n", nt_data_error());
         b->err = 1;
         return;
     }
+    if (TCH && TCH->read(TCH->arg, w, 1)) { b->err = 1; return; }
     int64_t nz = 0;
     for (int64_t i = 0; i < T3; i++) nz += b->u[i] != 0;
     if (nz < T3 / 200) { b->skip = 1; return; }   /* outside the scan's mask (zeros): no papyrus to read */

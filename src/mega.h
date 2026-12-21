@@ -22,11 +22,11 @@ extern const uint8_t *INFER_LUT;
    the field divided out first; the old checkpoints' harness stays per window by default) */
 
 int qmatch_lut(nt_arr *a, const int64_t o[3], const int64_t n[3], const char *ref, uint8_t lut[256]);
-/* infer.c: the windows wl in order for src/stream.c: read(arg, w) before window w is read (nonzero: stop), blend with each window's
+/* infer.c: the windows wl in order for src/stream.c: read(arg, w, 0) before window w is read and (.., 1) after (nonzero: stop), blend with each window's
    importance g and logits y (T^3; dry: no net, y meaningless) at z y x, in order, on one thread at a time; *bad set by the caller stops it */
 typedef struct {
     void (*blend)(void *arg, int nth, const float *g, const float *y, int64_t z, int64_t yy, int64_t x);
-    int (*read)(void *arg, int64_t w);
+    int (*read)(void *arg, int64_t w, int after);
     const _Atomic int *bad;
     int dry;
     void *arg;

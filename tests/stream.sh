@@ -4,13 +4,14 @@
 #   sh tests/stream.sh [build/mega]
 set -u
 M=$(realpath "${1:-build/mega}")
+X=$(realpath "${2:-build/mega-streamtest}")   # (mega with -DSTREAM_TEST: make teststream)
 export MCUDA_BACKEND=cpu
 D=$(mktemp -d "${TMPDIR:-/tmp}/megastream.XXXXXX") || exit 1
 
 trap 'rm -rf "$D"' EXIT
-python3 -I - "$M" "$D" "${CKPT:-}" <<'PY'
+python3 -I - "$M" "$D" "${CKPT:-}" "$X" <<'PY'
 import sys, os, json, subprocess, random, time, threading, http.server, functools, signal, shutil
-M, D, CK = sys.argv[1:4]
+M, D, CK, X = sys.argv[1:5]
 random.seed(5)
 fails = []
 def check(name, ok, why=""):
@@ -41,7 +42,7 @@ def volume(p, sh, ch, sep):          # a noisy cylinder in zeros; chunks all 0 n
                     os.makedirs(os.path.dirname(f), exist_ok=True)
                     open(f, "wb").write(b)
 def unz(f): return subprocess.run(["zstd", "-dc", f], check=True, stdout=subprocess.PIPE).stdout
-def run(ck, z, o, *a, fake=True, ok=True, env={}):
+def run(ck, z, o, *a, fake=True, ok=True, env={}, M=M):
     e = dict(os.environ, **env)
     if fake: e["MEGA_INFER_FAKE"] = "1"
     r = subprocess.run([M, "infer", ck, z, o, *a], env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -123,6 +124,27 @@ for i, (sh, ch, sep, T) in enumerate([([517, 390, 333], 128, "/", 64), ([420, 30
     check(t + " over HTTP with 503s = in memory, cache emptied", ink(d + "ht", sh) == ref and not left, str(left[:3]))
     run(ck, u, d + "hn", "--stream", "--tile", T, env={"MEGA_SCANNORM": "1", "MEGA_SCANSTAT_DIR": d + "hn"})
     check(t + " over HTTP with whole-scan statistics = in memory", ink(d + "hn", sh) == n_)
+    # a row counted as here while a chunk of it, taken by the next row, still loads: R, the first row to need a chunk that row R + 1 needs too
+    N, ny = lambda a: set(range(a//ch, (a+int(T)-1)//ch + 1)), len(g[1])
+    rows = [{(a, b) for a in N(g[0][q//ny]) for b in N(g[1][q % ny])} for q in range(len(g[0])*ny)]
+    papyrus = lambda c_: any(os.path.exists("%s/%d%s%d%s%d" % (z, *c_[:1], sep, c_[1], sep, k)) for k in range(-(-sh[2]//ch)))
+    seen, R = set(), None
+    for q in range(len(rows)-1):
+        if q > ny and any(papyrus(c_) for c_ in (rows[q] & rows[q+1]) - seen): R = q; break
+        seen |= rows[q]
+    late = {"MEGA_TEST_ROW": str(R)}
+    run(ck, u, d + "l0", "--stream", "--tile", T, env=late, M=X)
+    check(t + " a late chunk (row %s) is waited for" % R, ink(d + "l0", sh) == ref)
+    r = run(ck, u, d + "l1", "--stream", "--tile", T, env=dict(late, MEGA_TEST_UNORDERED="1", MEGA_TEST_UNCHECKED="1"), M=X)
+    check(t + " ... and without the order and the check it reads as zeros (the test sees the bug)", r.returncode == 0 and ink(d + "l1", sh) != ref)
+    r = run(ck, u, d + "l2", "--stream", "--tile", T, env=dict(late, MEGA_TEST_UNORDERED="1"), M=X, ok=False)
+    check(t + " ... and without the order the check stops the run", r.returncode != 0 and b"still loading" in r.stdout)
+    run(ck, u, d + "l2", "--stream", "--tile", T)
+    check(t + " ... which a restart then finishes right", ink(d + "l2", sh) == ref and maps(d + "l2") == [w, c, l])
+    r = run(ck, u, d + "l3", "--stream", "--tile", T, env={"MEGA_TEST_EARLYDROP": "1"}, M=X, ok=False)
+    check(t + " a chunk removed too soon stops the run", r.returncode != 0 and b" is removed " in r.stdout, r.stdout.decode()[-300:])
+    r = run(ck, u, d + "l4", "--stream", "--tile", T, env=dict(late, MEGA_TEST_UNORDERED="1", MEGA_TEST_UNCHECKED="1", MEGA_TEST_EARLYDROP="1"))
+    check(t + " the release build has none of these switches", ink(d + "l4", sh) == ref)
     # a server that dies on the way: the run fails, no zeros written for what it could not read; then goes on
     H.dead = False; H.n = 0; o = d + "hd"; stop = 60
     get = H.do_GET
@@ -133,7 +155,7 @@ for i, (sh, ch, sep, T) in enumerate([([517, 390, 333], 128, "/", 64), ([420, 30
     r = run(ck, u, o, "--stream", "--tile", T, ok=False, env={"MEGA_FETCH_TRIES": "3"})
     H.do_GET = get; H.dead = False
     r2 = run(ck, u, o, "--stream", "--tile", T)
-    check(t + " a dying server fails the run, a restart finishes it", r.returncode != 0 and r2.returncode == 0 and ink(o, sh) == ref and maps(o) == [w, c, l])
+    check(t + " a dying server fails the run, a restart finishes it", r.returncode != 0 and b"could not be fetched" in r.stdout and r2.returncode == 0 and ink(o, sh) == ref and maps(o) == [w, c, l])
     srv.shutdown()
     run(ck, z, d + "vc", "--stream", "--tile", T, "--volcomp", "1")
     check(t + " volcomp output reads back", run(ck, d + "vc/ink.zarr", d + "vc2", "--stream", "--tile", T).returncode == 0 and maps(d + "vc") == [w, c, l])
