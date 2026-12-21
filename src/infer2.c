@@ -519,6 +519,7 @@ int cmd_infer2(int argc, char **argv)
             if (wscan_get(zp, &MU2, &SD2)) return 1;
             printf("ZARR.wscan.txt mu %.2f sd %.2f\n", MU2, SD2);
         }
+        if (unet2_meta_norm() == 3) normmap(&MU2, &SD2), printf("mega infer2: the checkpoint is m2.meta.norm 3 (the papyrus z-score mapped to S1's range)\n");
         printf("mega infer2: whole-scan normalisation%s: sr4 in mu %.2f sd %.2f, out %.4g / %.4g; mega2 papyrus (> %d) mu %.2f sd %.2f; nets loaded + prepass %.1f s\n",
                FLD ? " + field" : "", ss.mu0, ss.sd0, OM, OSD, ss.t, MU2, SD2, now() - t0);
         fflush(stdout);
@@ -535,6 +536,7 @@ int cmd_infer2(int argc, char **argv)
         unet2_meta_pre();
         if (nt_load(ck)) return fprintf(stderr, "mega infer2: %s: cannot load\n", ck), 1;
         if (unet2_meta_post("mega infer2", 0)) return 3;
+        if (unet2_meta_norm() == 3 && !SCN) return fprintf(stderr, "mega infer2: the checkpoint is m2.meta.norm 3 (whole-scan): MEGA_SCANNORM=0 does not apply\n"), 3;
         if (unet2_meta_norm() == 1 && !WS) {
             if (!SCN) return fprintf(stderr, "mega infer2: the checkpoint is m2.meta.norm 1 (whole-scan): MEGA_SCANNORM=0 does not apply\n"), 3;
             WS = 1;
@@ -678,7 +680,7 @@ int cmd_infer2(int argc, char **argv)
                                     unet2_meta_pre();
                                     if (nt_load(ck)) return fprintf(stderr, "mega infer2: %s: cannot load\n", ck), 1;
                                     if (unet2_meta_post("mega infer2", 0)) return 3;
-                                    if (unet2_meta_norm() == 1) return fprintf(stderr, "mega infer2: the checkpoint is m2.meta.norm 1 (whole-scan): MEGA_SCANNORM=0 does not apply\n"), 3;
+                                    if (unet2_meta_norm() == 3 || unet2_meta_norm() == 1) return fprintf(stderr, "mega infer2: the checkpoint is m2.meta.norm 1 / 3 (whole-scan): MEGA_SCANNORM=0 does not apply\n"), 3;
                                     loaded = 1;
                                     printf("mega infer2: %d sr4 parameters, %.2fM mega2 parameters; first tile + window %.1f s (load + compile)\n", SP.n,
                                            (double)unet2_count() / 1e6, now() - t0);

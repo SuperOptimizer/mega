@@ -69,6 +69,10 @@ int scanstat_get(nt_arr *a, const char *path, scanstat *s);
    from a 2.4 um scan its M1-degraded mu_d sd_d). mega2's input x = (u8 - MU) / SD. 0 read, -1 none / bad (printed). MEGA_WSCAN=1: ft2 uses it */
 int wscan_get(const char *path, double *mu, double *sd);
 int wscan_on(void);
+/* whole-scan normalisation, mode 3 (12-20; m2.meta.norm 3; ft2 with MEGA_NORMMAP=1, infer2 by the checkpoint): the scan's papyrus
+   z-score through one fixed affine, x = .635 z + .757 - where papyrus sat in S1's per-view z-score (medians over 124 bank views) */
+int normmap_on(void);
+void normmap(double *mu, double *sd);
 int cmd_wscan(int argc, char **argv);
 float scanstat_field(const scanstat *s, int64_t sh0, double z, double y, double x);
 void scanstat_unfield_u8(const scanstat *s, int64_t sh0, const int64_t o[3], const int64_t n[3], uint8_t *u);
