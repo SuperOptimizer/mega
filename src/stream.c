@@ -45,7 +45,6 @@
 #define NWC_SHA ""
 #endif
 
-static int sync_disk(int fd) { return (int)syscall(306, fd); }   /* (syncfs on x86-64: mcc's libc names neither) */
 /* a URL's chunk. A window is read only when every chunk under it is READY (in the cache) or ABSENT (the server's word for it), and they
    must still be when it has been read (on_read): a chunk missed any other way would read as zeros, which the net takes for no ink */
 enum { NONE, LOADING, READY, ABSENT, FAILED, REMOVED };
@@ -103,6 +102,12 @@ typedef struct {
     int fquit, ttook;
     _Atomic int64_t asked;              /* the last row a reader asked for */
     double twait;
+    const uint8_t *lcv;                 /* the layers' thread: the pass's coverage codes, layers finished to lto */
+    int64_t lto;
+    int lquit;
+    pthread_t lth;
+    pthread_cond_t lcond;
+    double tsync;
 } strm;
 
 /* ---- workers: fn(i, arg) for i in [0, n), taken in turn ---- */
@@ -133,6 +138,70 @@ static int put_file(const char *path, const void *b, size_t n)
     const int ok = fwrite(b, 1, n, f) == n;
     if ((fclose(f) != 0) || !ok || rename(tmp, path)) return fprintf(stderr, "mega infer: writing %s failed: %s\n", path, strerror(errno)), unlink(tmp), -1;
     return 0;
+}
+
+/* ---- finished chunk layers, made to last and then marked, by a thread of their own: a layer counts once its chunks and their directories are on
+   the disk. Only what this run wrote is synced (not the file system: that waits for everybody's writes, minutes on a busy disk), and the net
+   never waits for it ---- */
+static void sync_path(strm *s, const char *p, int dir)
+{
+    const int fd = open(p, dir ? O_RDONLY | O_DIRECTORY : O_RDONLY);
+    if (fd < 0 || fsync(fd)) s->bad = 1, fprintf(stderr, "mega: syncing %s failed: %s\n", p, strerror(errno));
+    if (fd >= 0) close(fd);
+}
+typedef struct { strm *s; int64_t cz; } lsjob;
+static void sync_row(int64_t cy, void *arg)   /* a row's chunks, then their directory */
+{
+    const lsjob *j = arg;
+    strm *s = j->s;
+    const uint8_t *c = s->lcv + ((j->cz - s->z0 / C) * s->nc[1] + cy) * s->nc[2];
+    char p[1300];
+    int n = 0;
+    for (int64_t cx = 0; cx < s->nc[2] && !s->bad; cx++)
+        if (c[cx] == 2 || c[cx] == 3) snprintf(p, sizeof p, "%s/ink.zarr/%lld/%lld/%lld", s->dir, (long long)j->cz, (long long)cy, (long long)cx), sync_path(s, p, 0), n++;
+    if (n) snprintf(p, sizeof p, "%s/ink.zarr/%lld/%lld", s->dir, (long long)j->cz, (long long)cy), sync_path(s, p, 1);
+}
+static void *layers_main(void *arg)
+{
+    strm *s = arg;
+    const int64_t ln = s->nc[1] * s->nc[2];
+    for (int64_t k = s->z0 / C;; k++) {
+        pthread_mutex_lock(&s->mu);
+        while (s->lto <= k && !s->lquit) pthread_cond_wait(&s->lcond, &s->mu);
+        const int go = s->lto > k && !s->bad;
+        pthread_mutex_unlock(&s->mu);
+        if (!go) return nullptr;
+        const double t0 = now();
+        const uint8_t *c = s->lcv + (k - s->z0 / C) * ln, one[1] = {1};
+        int any = 0;
+        for (int64_t i = 0; i < ln; i++) any |= c[i] == 2 || c[i] == 3;
+        if (any) {
+            char p[1300];
+            lsjob j = {s, k};
+            par(s->nc[1], 4, sync_row, &j);
+            snprintf(p, sizeof p, "%s/ink.zarr/%lld", s->dir, (long long)k), sync_path(s, p, 1);
+            snprintf(p, sizeof p, "%s/ink.zarr", s->dir), sync_path(s, p, 1), sync_path(s, s->dir, 1);
+        }
+        if (!s->bad && (pwrite(s->fcov, c, (size_t)ln, k * ln) != ln || fsync(s->fcov) || fsync(s->fwin) || pwrite(s->flay, one, 1, k) != 1 || fsync(s->flay)))
+            s->bad = 1, fprintf(stderr, "mega: writing %s failed: %s\n", s->dir, strerror(errno));
+        s->tsync += now() - t0;
+        if (s->bad) return nullptr;
+    }
+}
+int layers_start(strm *s, const uint8_t *cvc)
+{
+    s->lcv = cvc, s->lto = s->z0 / C, s->lquit = 0;
+    pthread_cond_init(&s->lcond, nullptr);
+    return pthread_create(&s->lth, nullptr, layers_main, s);
+}
+void layers_done(strm *s, int64_t k)
+{
+    pthread_mutex_lock(&s->mu), s->lto = k, pthread_cond_signal(&s->lcond), pthread_mutex_unlock(&s->mu);
+}
+void layers_end(strm *s)
+{
+    pthread_mutex_lock(&s->mu), s->lquit = 1, pthread_cond_signal(&s->lcond), pthread_mutex_unlock(&s->mu);
+    pthread_join(s->lth, nullptr);
 }
 
 /* ---- a window's logits added into the blocks ---- */
@@ -305,15 +374,7 @@ static void retire(strm *s, int nth, int64_t iz, int64_t iy)
             }
             int64_t k = s->ldone;
             while (k * C < s->z1 && zend_block(s, k) <= f) k++;
-            if (k > s->ldone && !s->bad) {
-                const uint8_t one[1] = {1};
-                if (pwrite(s->fcov, s->cvc + (s->ldone - s->z0 / C) * ln, (size_t)((k - s->ldone) * ln), s->ldone * ln) != (k - s->ldone) * ln) s->bad = 1;
-                if (sync_disk(s->fcov)) s->bad = 1;   /* (the chunks on the disk before the layer counts as finished) */
-                for (; s->ldone < k && !s->bad; s->ldone++)
-                    if (pwrite(s->flay, one, 1, s->ldone) != 1) s->bad = 1;
-                fsync(s->flay);
-                if (s->bad) fprintf(stderr, "mega infer: writing %s failed: %s\n", s->dir, strerror(errno));
-            }
+            if (k > s->ldone && !s->bad) layers_done(s, k), s->ldone = k;
         }
     }
     free(to), free(cys);
@@ -705,8 +766,10 @@ static int64_t pass(strm *s, const char *ckpt, nt_arr *a, int64_t c0, int64_t c1
            (long long)s->ng[1], (long long)s->ng[2]);
     fflush(stdout);
     const tc_hooks h = {on_blend, on_read, &s->bad, s->dry, s};
+    if (!s->dry && layers_start(s, s->cvc)) return -1;
     int64_t nw = teacher_stream(ckpt, a, s->wl, NW, s->T, &h);
     if (nw >= 0 && !s->bad) retire(s, NTH, s->iz1, 0);
+    if (!s->dry) layers_end(s);
     if (s->http) {
         pthread_mutex_lock(&s->mu), s->fquit = 1, pthread_cond_broadcast(&s->fcv), pthread_mutex_unlock(&s->mu);
         for (int t = 0; t < FT; t++) pthread_join(s->fth[t], nullptr);
@@ -896,9 +959,9 @@ int infer_stream(int argc, char **argv)
     char b[4096], p[1300];
     const char *ev[] = {"NWC_ACT", "NWC_PREC_SET", "NWC_CONV_FP", "NWC_STORE_BF", "NWC_GRAPHOPT", "NWC_BACKEND", "NWC_VRAM"};
     int m = snprintf(b, sizeof b, "{\"z\": [%lld, %lld], \"layers_kept\": %lld, \"windows\": %lld, \"windows_run\": %lld, \"windows_skipped\": %lld, \"skipped_fraction\": %.4f, \"s\": %.1f, "
-                     "\"finish_s\": %.1f, \"chunks_written\": %lld, \"bytes_written\": %lld, \"sums_peak_gb\": %.2f, \"u8_peak_gb\": %.2f, \"rss_peak_gb\": %.2f, "
+                     "\"finish_s\": %.1f, \"sync_s\": %.1f, \"chunks_written\": %lld, \"bytes_written\": %lld, \"sums_peak_gb\": %.2f, \"u8_peak_gb\": %.2f, \"rss_peak_gb\": %.2f, "
                      "\"fetched_chunks\": %lld, \"fetched_gb\": %.2f, \"cache_peak_gb\": %.2f, \"fetch_wait_s\": %.1f, \"mega\": \"%s\", \"nwc\": \"%s\", \"env\": {",
-                     (long long)(c0 * C), (long long)mn(c1 * C, s.sh[0]), (long long)was, (long long)NW, (long long)nw, (long long)(NW - nw), NW ? (double)(NW - nw) / (double)NW : 0.0, t, s.tret,
+                     (long long)(c0 * C), (long long)mn(c1 * C, s.sh[0]), (long long)was, (long long)NW, (long long)nw, (long long)(NW - nw), NW ? (double)(NW - nw) / (double)NW : 0.0, t, s.tret, s.tsync,
                      (long long)s.nwrit, (long long)s.bout, (double)s.pblk * B3 * 4 / 1e9, (double)s.pstg * C * C * C / 1e9, (double)ru.ru_maxrss / 1e6, (long long)s.nget, (double)s.bget / 1e9,
                      (double)s.dpeak / 1e9, s.twait, MEGA_SHA, NWC_SHA);
     int nv = 0;
