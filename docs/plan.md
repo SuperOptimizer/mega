@@ -6,6 +6,19 @@ The current model (r9: the 142M ResEnc U-Net at 9.4 um, P192) is the prize entry
 - A 3000-step r9 run takes 0.5-1.1 h on a 5060 Ti; a mega2 P512 run of 1000 steps cost $1.2.
 - The prize volumes are 8.64-9.36 um, so mega2's 2.34 um grid is interpolated there.
 
+**First test, replacing the 2.4 um go/no-go (user, 12-20 night): ink distilled from the 2D models.** Two reasons for the change:
+- The 2.4 um teacher was already tried: armA5 (18 boxes labelled by it) against armA2, its nearest control and not a perfectly clean one, 20000 steps, one seed: frag6 k0 .633 against .628, frag5 .485 against .522.
+- On PHerc0211 (a Grand Prize scroll) r9 shows no letters, rank correlation .17 with the 2D consensus, while the 2D models agree with each other at .78-.91 on the same 9 um scan. So the 3D net is the limit there, not the scan.
+
+Apart from PHerc0139, r9's scroll rows are all 2.4 um scans degraded to 9 um; the new rows are native 9 um scans.
+- **Teachers:** the published reader-v3 and reader-v4 maps. ink_9um shows almost nothing on the same sheets, and argus-v3 is not on the prize's list; neither is used.
+- **Rows:** tools/readersplat.py on 15 segments with legible text (0009B 5, 0814 5, 0841 3, 0306B 1, 0343 1), boxes of 320^3; none on 0211 or 1447. Ink where both readers are over .45 (soft, 2 voxels at the inner face), not ink where both are under .30 near legible ink, disagreement ignored, air and cracks beside labelled sheet not ink. Item weight .65.
+- **Arms:** r9synTod-s8's recipe with and without these rows, seeds 8 and 9, 3000 steps, all four trained afresh on one build.
+- **Go, fixed before any result, all in both seeds:** (1) PHerc0211 rank correlation at least .35 and at least .10 above the same-seed control; (2) letters visible to a reader who does not know the arm; (3) frag6 and frag5 (full items, k 0) no more than .01 below the same-seed control.
+- **Limit:** the 0211 reference is partly made of the two teachers, so (1) shows that the net copies them on an unseen scroll, not that it is right. The correlation with argus-v3 alone is reported beside it; frag6 and frag5 are the check against real ink.
+
+The earlier rule, kept for a later run with the 2.4 um teacher as an extra source:
+
 **Go/no-go: ink distilled from the 2.4 um scans.** Teacher: ink_3d_dino_guided ckpt_78k_fullsup on the 2.4 um scan of the eight registered pairs (`mega pair`: its probability on the 9 um grid). Student rows: the real 9 um scan of the same place. 48 regions of 256^3, 6 a scroll; frag5, frag6 and the development set out. Registration residual in the evaluation box at each region (48 boxes, one a region): p50 .4-1.4 um, p90 at most 2.2 um in any scroll, against a 9 um voxel.
 
 Fixed on 12-20, before any result of these runs:
