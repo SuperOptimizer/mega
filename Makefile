@@ -56,8 +56,11 @@ teststream: $(B)/mega $(B)/mega-streamtest
 # mega sheetink (CPU, 3 min)
 testsheetink: $(B)/mega
 	sh tests/sheetink.sh $(B)/mega
+# mega wsm --list's checks (CPU, seconds)
+testwsmlist: $(B)/mega
+	sh tests/wsmlist.sh $(B)/mega
 $(B)/mega-streamtest: $(B)/mega
 	$(MCC) $(CFLAGS) -DSTREAM_TEST -DMEGA_SHA='"test"' -DNWC_SHA='"test"' -o $@ src/mega.c $(SRC) $(NWCLIB) $(LIBS)
 
 -include $(B)/*.d
-.PHONY: all test teststream testsheetink FORCE
+.PHONY: all test teststream testsheetink testwsmlist FORCE

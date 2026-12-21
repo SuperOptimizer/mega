@@ -371,7 +371,7 @@ static void *wt_write(void *v)
    (5 x f32: the 2^3 mean of Q over nonzero CT). OUTDIR/tiles-zA-B.tsv: idx gz gy gx oz oy ox (box voxels). The input is
    standardise()d on the u8 scale (training's); --villa-in: on u8 / 255 as villa's infer_volume.py feeds it (std under 1 there, so
    only the mean comes off). --list FILE: only the tiles whose origins ("Z Y X" a line, box voxels) it lists; each must lie on the box's
-   tile grid. --i16: the phase as i16, turns x 2048, clamped to +-15.9 turns. */
+   tile grid, else nothing is run. --i16: the phase as i16, turns x 2048, clamped to +-15.9 turns. */
 static int cmd_wsm(int argc, char **argv)
 {
     if (argc < 8)
@@ -412,7 +412,6 @@ static int cmd_wsm(int argc, char **argv)
         if (!crop || !f || fread(crop, 1, N, f) != N) return fprintf(stderr, "mega wsm: cannot read %zu bytes of %s\n", N, argv[3]), 1;
         fclose(f);
     }
-    mkdir(argv[7], 0755);
     int64_t og[3][256], no[3];
     for (int a = 0; a < 3; a++) {   /* _axis_origins(0, n, S, st) */
         no[a] = 0;
@@ -423,6 +422,19 @@ static int cmd_wsm(int argc, char **argv)
             if (last < n[a] && last > og[a][no[a] - 1] && no[a] < 256) og[a][no[a]++] = last;
         }
     }
+    int64_t nbad = 0, bad = 0;   /* a listed tile off the grid would never be run: refused, not dropped */
+    for (int64_t i = 0; i < nl; i++) {
+        int on = 0;
+        for (int a = 0; a < 3; a++)
+            for (int64_t k = 0; k < no[a]; k++) on += og[a][k] == list[i][a];
+        if (on != 3 && !nbad++) bad = i;
+    }
+    if (nbad)
+        return fprintf(stderr, "mega wsm: --list: %lld of %lld tiles are not on the box's tile grid (every %lld voxels, at most 256 an axis, the last flush with the box's end), the first %lld %lld %lld: nothing run\n",
+                       (long long)nbad, (long long)nl, (long long)st, (long long)list[bad][0], (long long)list[bad][1], (long long)list[bad][2]), 2;
+    for (int a = 0; a < 3 && !list; a++)
+        if (og[a][no[a] - 1] + S < n[a]) return fprintf(stderr, "mega wsm: more than 256 tiles along axis %d: take a smaller box\n", a), 2;
+    mkdir(argv[7], 0755);
     if (zb > no[0]) zb = no[0];
     char p[1200];
     snprintf(p, sizeof p, "%s/tiles-z%03lld-%03lld.tsv", argv[7], (long long)za, (long long)zb);
