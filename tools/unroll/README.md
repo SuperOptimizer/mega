@@ -20,3 +20,13 @@ perfect spiral and unroll it. Python (numpy, scipy; pypardiso, libigl, pyamg for
 - **Long range:** holdlong (drift of psi along a sheet against distance, inside wedges a phisolve HOLD fold had no CT rows in),
   driftwhy, fibresheet (ridge sheets checked against traced fibres). denserows' own holdout blocks are small and touch solved ones: they
   test local interpolation only.
+- **Drift along fibres:** geodrift (how far, in voxels, phi's own sheet ends up from a traced fibre: **the score to use**), turncount (turns
+  kept across the sheets), fibredrift and driftby (drift in the solve's own turns: a solve that flattens phi across the sheets scores well
+  there for nothing, so never without turncount), driftshape (where the drift sits), trackstrip (the CT along random fibres: are the tracks
+  right?).
+- **Sheet directions:** ctnormals (structure tensor on phisolve's grid), normcheck (do they follow the fibres?); phisolve `NORM= WN= KT=`. A
+  heavy WN flattens phi: noise in a direction costs less where S is flat.
+- **Tile sync:** edgeshape (what the overlaps disagree by). For phisolve use `uw sync --circ --whole`: phisolve wraps the phase's steps, so the
+  whole-turn jumps that `--circ` leaves do not reach it.
+- **Tried, no gain in phisolve:** far rows (farrows, `FAR=`), a trust map (`PHW=`), weaker or capped steps across the sheets (`KR=`, `KC=`),
+  rows holding the sync's turn count over 45 voxels (`KW=`: much worse, those counts are often wrong).
