@@ -1,0 +1,100 @@
+# scroll	segment	labels	scan: the 99 segments Reader v3 (github DomRusso2/reader-v3, train_config.json) was trained on; reader-v4's corpus is the same
+PHerc0139	pherc0139-w016	hand label	public_2p4_level2_zmean4
+PHerc0139	pherc0139-w035	hand label	public_2p4_level2_zmean4
+PHerc0139	pherc0139-w039	hand label	public_2p4_level2_zmean4
+PHerc0139	pherc0139-w040	hand label	public_2p4_level2_zmean4
+PHerc0139	pherc0139-w041	hand label	public_2p4_level2_zmean4
+PHerc0139	pherc0139-w043	hand label	public_2p4_level2_zmean4
+PHerc0139	pherc0139-w017	pseudo-label	public_2p4_level2_zmean4
+PHerc0139	pherc0139-w028	pseudo-label	public_2p4_level2_zmean4
+PHerc0139	pherc0139-w029	pseudo-label	public_2p4_level2_zmean4
+PHerc1667	pherc1667-w013	hand label	public_2p4_level2_zmean4
+PHerc1667	pherc1667-w018	hand label	public_2p4_level2_zmean4
+PHerc1667	pherc1667-w023	hand label	public_2p4_level2_zmean4
+PHerc1667	pherc1667-w031	hand label	public_2p4_level2_zmean4
+PHerc1667	pherc1667-w028	pseudo-label	public_2p4_level2_zmean4
+PHerc1667	pherc1667-w029	pseudo-label	public_2p4_level2_zmean4
+PHercParis4	phercparis4-w00	hand label	public_2p4_level2_zmean4
+PHercParis4	phercparis4-w01	hand label	public_2p4_level2_zmean4
+PHercParis4	phercparis4-w02	hand label	public_2p4_level2_zmean4
+PHercParis4	phercparis4-w03	hand label	public_2p4_level2_zmean4
+PHercParis4	phercparis4-w05	hand label	public_2p4_level2_zmean4
+PHercParis4	phercparis4-w06	hand label	public_2p4_level2_zmean4
+PHercParis4	phercparis4-w07	hand label	public_2p4_level2_zmean4
+PHercParis4	phercparis4-w09	hand label	public_2p4_level2_zmean4
+PHerc0814	pherc0814-46527	pseudo-label	public_2p4_level2_zmean4
+PHerc0139	w035	hand label	native_9p362_level0
+PHerc0139	w039	hand label	native_9p362_level0
+PHerc0139	w040	hand label	native_9p362_level0
+PHerc0139	w041	hand label	native_9p362_level0
+PHerc0139	w044	hand label	native_9p362_level0
+PHerc0009B	20250510172804	published label set, native scan	native_8p64_116kev
+PHerc0009B	20250511200236	published label set, native scan	native_8p64_116kev
+PHerc0009B	20250919064353	published label set, native scan	native_8p64_116kev
+PHerc0009B	20250919123506	published label set, native scan	native_8p64_116kev
+PHerc0009B	20250919124722	published label set, native scan	native_8p64_116kev
+PHerc0009B	20250919124917	published label set, native scan	native_8p64_116kev
+PHerc0009B	20250919125302	published label set, native scan	native_8p64_116kev
+PHerc0009B	20250919125605	published label set, native scan	native_8p64_116kev
+PHerc0009B	20250919130642	published label set, native scan	native_8p64_116kev
+PHerc0009B	20250919131352	published label set, native scan	native_8p64_116kev
+PHerc0009B	20250919131642	published label set, native scan	native_8p64_116kev
+PHerc0009B	20250919132115	published label set, native scan	native_8p64_116kev
+PHerc0009B	20250919135433	published label set, native scan	native_8p64_116kev
+PHerc0009B	20250919135915	published label set, native scan	native_8p64_116kev
+PHerc0139	20250108000000-w025_2025010863	published label set, native scan	native_v2_0139
+PHerc0139	20250108000001-w026_2025010854	published label set, native scan	native_v2_0139
+PHerc0139	20250108000002-w027_2025010845	published label set, native scan	native_v2_0139
+PHerc0139	20250108000003-w028_2025010836	published label set, native scan	native_v2_0139
+PHerc0139	20250108000005-w030_2025010818	published label set, native scan	native_v2_0139
+PHerc0139	20250223000000-w059_2025022312	published label set, native scan	native_v2_0139
+PHerc0139	20251226000000-w055_2025122611	published label set, native scan	native_v2_0139
+PHerc0139	20260112000000-w043_2026011217	published label set, native scan	native_v2_0139
+PHerc0139	20260115000001-w056_2026011514	published label set, native scan	native_v2_0139
+PHerc0139	20260126000000-w045_2026012619	published label set, native scan	native_v2_0139
+PHerc0139	20260127000000-w057_2026012713	published label set, native scan	native_v2_0139
+PHerc0139	20260130000000-w031_2026013019	published label set, native scan	native_v2_0139
+PHerc0139	20260203000000-w032_2026020303	published label set, native scan	native_v2_0139
+PHerc0139	20260206000000-w042_2026020613	published label set, native scan	native_v2_0139
+PHerc0139	20260206000002-w054_2026020617	published label set, native scan	native_v2_0139
+PHerc0139	20260210000000-w058_2026021020	published label set, native scan	native_v2_0139
+PHerc0139	20260219000000-w033_2026021913	published label set, native scan	native_v2_0139
+PHerc0139	20260219000001-w048_2026021912	published label set, native scan	native_v2_0139
+PHerc0139	20260227000000-w052_2026022705	published label set, native scan	native_v2_0139
+PHerc0139	20260302000001-w050_2026030220	published label set, native scan	native_v2_0139
+PHerc0814	20250925161630-auto_grown_20250925161630	published label set, native scan	native_v2_0814
+PHerc0814	20250925182632-auto_grown_20250925182632	published label set, native scan	native_v2_0814
+PHerc0814	20250925204843-auto_grown_20250925204843	published label set, native scan	native_v2_0814
+PHerc0814	20250925212701-auto_grown_20250925212701	published label set, native scan	native_v2_0814
+PHerc0814	20250925222237-auto_grown_20250925222237	published label set, native scan	native_v2_0814
+PHerc0814	20250926051122-auto_grown_20250926051122	published label set, native scan	native_v2_0814
+PHerc0814	20250926165636-auto_trace_20250926165636	published label set, native scan	native_v2_0814
+PHerc0814	20250926203608-auto_grown_20250926203608	published label set, native scan	native_v2_0814
+PHerc0500P2	20250609204953-z_dbg_gen_00612	published label set, native scan	native_v2_0500P2
+PHerc0500P2	20250611132918-z_dbg_gen_00302_inp_hr	published label set, native scan	native_v2_0500P2
+PHerc0500P2	20250611133823-z_dbg_gen_00130_inp_hr	published label set, native scan	native_v2_0500P2
+PHerc0500P2	20250611134135-z_dbg_gen_00331_inp_hr	published label set, native scan	native_v2_0500P2
+PHerc0500P2	20250611153340-z_dbg_gen_00275	published label set, native scan	native_v2_0500P2
+PHerc0500P2	20250611153346-z_dbg_gen_00286_inp_hr	published label set, native scan	native_v2_0500P2
+PHerc0500P2	20250611153347-z_dbg_gen_00105_inp_hr	published label set, native scan	native_v2_0500P2
+PHerc0500P2	20250611154256-z_dbg_gen_00354_inp_hr	published label set, native scan	native_v2_0500P2
+PHerc0500P2	20250611161023-z_dbg_gen_00205_inp_hr	published label set, native scan	native_v2_0500P2
+PHerc0500P2	20250611161415-z_dbg_gen_00411_inp_hr	published label set, native scan	native_v2_0500P2
+PHerc0500P2	20250611170257-z_dbg_gen_00308_inp_hr	published label set, native scan	native_v2_0500P2
+PHerc0500P2	20250611171318-z_dbg_gen_00440_inp_hr	published label set, native scan	native_v2_0500P2
+PHerc0500P2	20250611171745-z_dbg_gen_00225_inp_hr	published label set, native scan	native_v2_0500P2
+PHerc0500P2	20250611172135-z_dbg_gen_00346_inp_hr	published label set, native scan	native_v2_0500P2
+PHerc0500P2	20250611173014-z_dbg_gen_00506_inp_hr	published label set, native scan	native_v2_0500P2
+PHerc0500P2	20250628074500-500P2_front	published label set, native scan	native_v2_0500P2
+PHerc0500P2	20250716055227-z_dbg_gen_00260_inp_hr	published label set, native scan	native_v2_0500P2
+PHerc0500P2	20250716055228-z_dbg_gen_00333_inp_hr	published label set, native scan	native_v2_0500P2
+PHerc0343P	20250511003658-tifxyz	published label set, native scan	native_v2_0343P
+PHerc0343P	20250902170435--5_b2	published label set, native scan	native_v2_0343P
+PHerc0343P	20250902170441--4_b2	published label set, native scan	native_v2_0343P
+PHerc0343P	20250902170447--3_b2	published label set, native scan	native_v2_0343P
+PHerc0343P	20250902171202--2_b2	published label set, native scan	native_v2_0343P
+PHerc0343P	20250902171204--1_b2	published label set, native scan	native_v2_0343P
+PHerc0172	20250917143559-w062_20250917143559205_fl	published label set, native scan	native_v2_0172
+PHerc0172	20250926112011-w078_20250926112011918_fl	published label set, native scan	native_v2_0172
+PHerc0172	20250926113336-w079_20250926113336891_fl	published label set, native scan	native_v2_0172
+PHerc0172	20250926114310-w080_20250926114310705_fl	published label set, native scan	native_v2_0172

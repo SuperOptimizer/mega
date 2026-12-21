@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,7 +42,7 @@
 #endif
 
 enum { WS = SHEET_TILE, WH = SHEET_HALF, WS3 = WS * WS * WS, WH3 = WH * WH * WH };
-enum { NTB = 3, MAXW = 32 };                      /* WSM tiles between the reading thread and the GPU; sheet threads at most */
+enum { NTB = 3, MAXW = 32, MAXH = 6 };            /* WSM tiles between the reading thread and the GPU; sheet threads, the write-back's helpers at most */
 enum { SZ = 8, SY = 16, S3N = SZ * SY * SY };     /* the sums' blocks */
 enum { CK_NONE, CK_RUN, CK_EMPTY, CK_NOFIELD, CK_NOBAND, CK_FOLDED, CK_NOTASKED };
 enum { FREE, FULL, SHEETS, READING, READ };       /* a crop in flight: free, its CT in, its sheets found, on the GPU, its ink read */
@@ -67,7 +68,7 @@ typedef struct {
     tile *t;
     float *x, *fg, *bp, *p96, *d96, cs[2];
 } tbuf;
-typedef struct {
+typedef struct run {
     strm s;             /* the grid (pos, ng), the pass, the fetcher; T the crop's side */
     sheets_cfg c;
     nt_arr *a;
@@ -75,7 +76,8 @@ typedef struct {
     ink_model *m;
     int64_t RT;         /* the reader's tile side */
     int dir, batch, nw, nc, fake;
-    double out, in;     /* voxels written beyond the inner face toward the umbilicus, and into the sheet */
+    double out, in;     /* voxels written from the inner face into the sheet, and toward the umbilicus */
+    int cap;            /* neither past half way to the crop's next sheet */
     double (*umb)[3];   /* z y x, z rising */
     int numb;
     uint8_t *want;      /* [ng]: a grid place a crop is asked for at */
@@ -91,13 +93,27 @@ typedef struct {
     tile **hash;
     /* the sums: tab[bz - z0 / SZ][by * nbx + bx]: [S3N] of w p, then [S3N] of w */
     float ***tab;
-    int64_t by, bx, *front, nblk, pblk;
+    int64_t by, bx, *front, pblk;
+    float **fre;        /* finished blocks, used again */
+    int64_t nfre, cfre;
+    pthread_mutex_t fm;
     uint8_t **stg, *cvc;
-    int64_t nstg, pstg, chunks, bytes, voxels;
+    atomic_llong nblk, nstg, chunks, bytes, voxels;
+    int64_t pstg;
+    /* the write-back's helpers: each() */
+    pthread_mutex_t pm;
+    pthread_cond_t pcv, pdone;
+    void (*pf)(struct run *, int64_t);
+    int64_t pn;
+    atomic_llong pnext;
+    int pbusy, pquit, nh;
+    const crop *pq;     /* put()'s crop, its sheets' rows' reach in z; retire()'s bounds */
+    int16_t *zr;
+    int64_t rA, rB, rY;
     int64_t ldone, wdone, stage;
     /* what was done */
     int64_t ntile, nshared, ntempty, ncrop[7], nsheet, ntkeep, ptkeep;
-    double twsm, tread, tsheet, tidle, tblend;
+    double twsm, tread, tsheet, tidle, tblend, tretire;
 } run;
 static void die(const char *m) { fprintf(stderr, "mega sheetink: %s\n", m), exit(1); }
 static void *xm(size_t n)
@@ -291,6 +307,7 @@ static void *sheeter(void *v)
             double u[2], coh, ali;
             umbilicus(r, (double)q->o[0] + cs / 2., u);
             const int why = sheets_crop(wk, q->o, q->ct, st, u, &q->s, &q->n, &coh, &ali);
+            if (r->cap) sheets_caps(q->s, q->n, cs);
             q->why = (int[]){CK_RUN, CK_EMPTY, CK_NOFIELD, CK_NOBAND, CK_FOLDED}[why];
             q->x = xm(sizeof(float) * (size_t)(q->n * tv)), q->y = xm(sizeof(float) * (size_t)(q->n * T2)), q->has = xm((size_t)q->n);
             for (int i = 0; i < q->n; i++) {
@@ -327,7 +344,9 @@ static void fake_wsm(const run *r, tbuf *b)
 {
     double k = 0;
     for (int i = 0; i < WS3; i += 97) k += (double)b->x[i];
-    k = 3 * sin(k);
+    double c[2];
+    umbilicus(r, (double)b->t->o[0] + WH, c);
+    k = 3 * sin(k) + rint(hypot((double)b->t->o[1] + WH - c[0], (double)b->t->o[2] + WH - c[1]) / 14);   /* (a phase is kept within 16 turns) */
     for (int z = 0; z < WH; z++)
         for (int y = 0; y < WH; y++)
             for (int x = 0; x < WH; x++) {
@@ -386,44 +405,120 @@ static void gpu(run *r)   /* the two nets, on the thread that made them: a crop'
 }
 
 /* ---- the output ---- */
-static float *block(run *r, int64_t z, int64_t y, int64_t x)
+/* f(r, 0 .. n - 1), shared with the helpers; every call done on return. One caller, the blender */
+static void *helper(void *v)
+{
+    run *r = v;
+    pthread_mutex_lock(&r->pm);
+    for (;;) {
+        while (!r->pquit && !(r->pf && r->pnext < r->pn)) pthread_cond_wait(&r->pcv, &r->pm);
+        if (r->pquit) break;
+        r->pbusy++;
+        pthread_mutex_unlock(&r->pm);
+        for (int64_t i; (i = r->pnext++) < r->pn;) r->pf(r, i);
+        pthread_mutex_lock(&r->pm);
+        if (!--r->pbusy) pthread_cond_signal(&r->pdone);
+    }
+    pthread_mutex_unlock(&r->pm);
+    return nullptr;
+}
+static void each(run *r, void (*f)(run *, int64_t), int64_t n)
+{
+    pthread_mutex_lock(&r->pm), r->pnext = 0, r->pn = n, r->pf = f, pthread_cond_broadcast(&r->pcv), pthread_mutex_unlock(&r->pm);
+    for (int64_t i; (i = r->pnext++) < n;) f(r, i);
+    pthread_mutex_lock(&r->pm);
+    while (r->pbusy) pthread_cond_wait(&r->pdone, &r->pm);
+    r->pf = nullptr;
+    pthread_mutex_unlock(&r->pm);
+}
+static float *block(run *r, int64_t z, int64_t y, int64_t x)   /* (one thread at a time has a z's blocks) */
 {
     float ***t = &r->tab[z / SZ - r->s.z0 / SZ];
-    if (!*t) *t = calloc((size_t)(r->by * r->bx), sizeof **t);
+    if (!*t && !(*t = calloc((size_t)(r->by * r->bx), sizeof **t))) die("out of memory");
     float **p = &(*t)[y / SY * r->bx + x / SY];
     if (!*p) {
-        if (!(*p = calloc(2 * S3N, sizeof(float)))) die("out of memory");
-        r->nblk++, r->pblk = mx(r->pblk, r->nblk);
+        pthread_mutex_lock(&r->fm);
+        if (r->nfre) *p = r->fre[--r->nfre];
+        pthread_mutex_unlock(&r->fm);
+        if (*p) memset(*p, 0, 2 * S3N * sizeof(float));
+        else if (!(*p = calloc(2 * S3N, sizeof(float)))) die("out of memory");
+        r->nblk++;
     }
     return *p;
 }
-/* a crop's ink round its sheets' inner faces, inside the crop */
-static void put(run *r, const crop *q)
+static void block_done(run *r, float *p)
 {
+    r->nblk--;
+    pthread_mutex_lock(&r->fm);
+    if (r->nfre == r->cfre && !(r->fre = realloc(r->fre, sizeof *r->fre * (size_t)(r->cfre = 2 * r->cfre + 4096)))) die("out of memory");
+    r->fre[r->nfre++] = p;
+    pthread_mutex_unlock(&r->fm);
+}
+/* A crop's ink round its sheets' inner faces, inside the crop. A sum's bytes hang on the order of its terms (sheet, distance from the face,
+   pixel), so the helpers share a crop by the voxels they write, ZT layers each, and each goes through the terms in that order */
+enum { ZT = 2 * SZ };
+static void reach(run *r, int64_t i)   /* the layers of the crop each row of sheet i may write to */
+{
+    const int cs = r->c.C;
+    const int64_t C2 = (int64_t)cs * cs;
+    const sheet *e = r->pq->s + i;
+    const float far = (float)fmax(fabs(r->out), fabs(r->in)) + .5f;
+    for (int y = 0; y < cs; y++) {
+        float lo = 1e9f, hi = -1e9f;
+        for (int64_t k = (int64_t)y * cs; k < (int64_t)(y + 1) * cs; k++) {
+            if (!e->m[k]) continue;
+            const float p = e->P[k] + e->N[k] * e->f[k], d = fabsf(e->N[k]) * far;
+            lo = fminf(lo, p - d), hi = fmaxf(hi, p + d);
+        }
+        r->zr[(i * cs + y) * 2] = (int16_t)fminf(fmaxf(lo - 2, -1), 2.f * (float)cs), r->zr[(i * cs + y) * 2 + 1] = (int16_t)fminf(fmaxf(hi + 2, -1), 2.f * (float)cs);
+    }
+}
+static void put_layers(run *r, int64_t n)
+{
+    const crop *q = r->pq;
     const strm *s = &r->s;
     const int cs = r->c.C, o0 = (int)(r->RT - cs) / 2, nd = (int)lrint((r->out + r->in) * 2) + 1;
-    const int64_t C2 = (int64_t)cs * cs, T2 = r->RT * r->RT;
+    const int64_t C2 = (int64_t)cs * cs, T2 = r->RT * r->RT, za = (q->o[0] / ZT + n) * ZT, z0 = mx(mx(za, q->o[0]), s->z0) - q->o[0], z1 = mn(mn(za + ZT, q->o[0] + cs), s->z1) - q->o[0];
+    if (z0 >= z1) return;
+    int v[3][2 * SHEET_TILE];
     for (int i = 0; i < q->n; i++) {
         const sheet *e = q->s + i;
+        const int16_t *zr = r->zr + (int64_t)i * cs * 2;
         for (int d = 0; d < nd; d++) {
             const float dd = (float)(d * .5 - r->out);
-            for (int64_t k = 0; k < C2; k++) {
-                if (!e->m[k]) continue;
-                const float h = e->f[k] + dd;
-                int64_t c[3];
-                int ok = 1;
+            for (int y = 0; y < cs; y++) {
+                if (zr[2 * y] >= z1 || zr[2 * y + 1] < z0) continue;
+                const int64_t k0 = (int64_t)y * cs;
                 for (int a = 0; a < 3; a++) {
-                    const int64_t v = (int64_t)floorf(e->P[a * C2 + k] - e->N[a * C2 + k] * -h + .5f);
-                    ok &= v >= 0 && v < cs, c[a] = q->o[a] + v;
+                    const float *P = e->P + a * C2 + k0, *N = e->N + a * C2 + k0, *f = e->f + k0;
+                    for (int x = 0; x < cs; x++) {
+                        const float h = f[x] + dd;
+                        v[a][x] = (int)floorf(P[x] - N[x] * -h + .5f);
+                    }
                 }
-                if (!ok || c[0] < s->z0 || c[0] >= s->z1) continue;
-                float *b = block(r, c[0], c[1], c[2]);
-                const int64_t j = ((c[0] % SZ) * SY + c[1] % SY) * SY + c[2] % SY;
-                const float p = q->has[i] ? q->y[i * T2 + (k / cs + o0) * r->RT + k % cs + o0] : 0;
-                b[j] += r->hann[k] * p, b[S3N + j] += r->hann[k];
+                const float *Y = q->y + i * T2 + (y + o0) * r->RT + o0;
+                for (int x = 0; x < cs; x++) {
+                    const int64_t k = k0 + x;
+                    if (v[0][x] < z0 || v[0][x] >= z1 || !e->m[k] || (e->cap && (dd < -e->cap[k] || dd > e->cap[C2 + k]))) continue;
+                    if (v[1][x] < 0 || v[1][x] >= cs || v[2][x] < 0 || v[2][x] >= cs) continue;
+                    const int64_t c[3] = {q->o[0] + v[0][x], q->o[1] + v[1][x], q->o[2] + v[2][x]};
+                    float *b = block(r, c[0], c[1], c[2]);
+                    const int64_t j = ((c[0] % SZ) * SY + c[1] % SY) * SY + c[2] % SY;
+                    const float p = q->has[i] ? Y[x] : 0;
+                    b[j] += r->hann[k] * p, b[S3N + j] += r->hann[k];
+                }
             }
         }
     }
+}
+static void put(run *r, const crop *q)
+{
+    if (!q->n) return;
+    const int cs = r->c.C;
+    r->pq = q, r->zr = xm(sizeof *r->zr * 2 * (size_t)(q->n * cs));
+    each(r, reach, q->n);
+    each(r, put_layers, (q->o[0] + cs - 1) / ZT - q->o[0] / ZT + 1);
+    free(r->zr), r->pblk = mx(r->pblk, r->nblk);
 }
 static void write_chunk(run *r, int64_t cz, int64_t cy, int64_t cx)
 {
@@ -441,18 +536,15 @@ static void write_chunk(run *r, int64_t cz, int64_t cy, int64_t cx)
     void *z = xm(cap);
     const size_t n = ZSTD_compress(z, cap, u, C * C * C, 3);
     if (ZSTD_isError(n) || put_file(p, z, n)) s->bad = 1;
-    r->cvc[i] = 2, r->chunks++, r->bytes += (int64_t)n;
+    r->cvc[i] = 2, r->chunks++, r->bytes += (long long)n;
     free(z), free(u), r->stg[i] = nullptr, r->nstg--;
 }
-/* the crops before grid row (iz, iy) are all in: what they alone reach is final (iz = iz1: everything) */
-static void retire(run *r, int64_t iz, int64_t iy)
+static void retire_row(run *r, int64_t cy)   /* a row of chunks' finished sums, made bytes */
 {
     strm *s = &r->s;
-    const int end = iz >= s->iz1;
-    const int64_t A = end ? s->z1 : mn(s->pos[0][iz], s->z1), B = end || iz + 1 >= s->iz1 ? s->z1 : mn(s->pos[0][iz + 1], s->z1), Y = end ? INT64_MAX : s->pos[1][iy];
-    int64_t f = INT64_MAX;
-    for (int64_t by = 0; by < r->by; by++) {
-        const int64_t l = (by + 1) * SY <= Y ? B : A, to = mx(r->front[by], l >= s->z1 ? (s->z1 + SZ - 1) / SZ : l / SZ), cy = by * SY / C;
+    int64_t vox = 0;
+    for (int64_t by = cy * C / SY; by < mn((cy + 1) * C / SY, r->by); by++) {
+        const int64_t l = (by + 1) * SY <= r->rY ? r->rB : r->rA, to = mx(r->front[by], l >= s->z1 ? (s->z1 + SZ - 1) / SZ : l / SZ);
         for (int64_t bz = r->front[by]; bz < to; bz++) {
             float **t = r->tab[bz - s->z0 / SZ];
             if (!t) continue;
@@ -462,25 +554,42 @@ static void retire(run *r, int64_t iz, int64_t iy)
                 const int64_t cz = bz * SZ / C, cx = bx * SY / C, i = ((cz - s->z0 / C) * s->nc[1] + cy) * s->nc[2] + cx;
                 if (!r->stg[i]) {
                     if (!(r->stg[i] = calloc(C * C, C))) die("out of memory");
-                    r->nstg++, r->pstg = mx(r->pstg, r->nstg);
+                    r->nstg++;
                 }
                 for (int64_t k = 0; k < S3N; k++) {
                     if (!(p[S3N + k] > 0)) continue;
                     const float v = fminf(fmaxf(p[k] / p[S3N + k], 0), 1);
-                    r->stg[i][((bz * SZ % C + k / (SY * SY)) * C + by * SY % C + k / SY % SY) * C + bx * SY % C + k % SY] = (uint8_t)(1 + lrintf(254 * v)), r->voxels++;
+                    r->stg[i][((bz * SZ % C + k / (SY * SY)) * C + by * SY % C + k / SY % SY) * C + bx * SY % C + k % SY] = (uint8_t)(1 + lrintf(254 * v)), vox++;
                 }
-                free(p), t[by * r->bx + bx] = nullptr, r->nblk--;
+                t[by * r->bx + bx] = nullptr, block_done(r, p);
             }
         }
-        r->front[by] = to, f = mn(f, to);
+        r->front[by] = to;
     }
+    r->voxels += vox;
+}
+static void write_col(run *r, int64_t i)   /* the chunks no block is still to come for */
+{
+    strm *s = &r->s;
+    const int64_t cy = i / s->nc[2];
+    int64_t g = INT64_MAX;
+    for (int64_t by = cy * C / SY; by < mn((cy + 1) * C / SY, r->by); by++) g = mn(g, r->front[by]);
+    for (int64_t cz = s->z0 / C; cz * C < s->z1 && mn((cz + 1) * C, s->z1) <= g * SZ; cz++) write_chunk(r, cz, cy, i % s->nc[2]);
+}
+/* the crops before grid row (iz, iy) are all in: what they alone reach is final (iz = iz1: everything) */
+static void retire(run *r, int64_t iz, int64_t iy)
+{
+    strm *s = &r->s;
+    const int end = iz >= s->iz1;
+    const int64_t A = end ? s->z1 : mn(s->pos[0][iz], s->z1), B = end || iz + 1 >= s->iz1 ? s->z1 : mn(s->pos[0][iz + 1], s->z1), Y = end ? INT64_MAX : s->pos[1][iy];
+    const double t0 = now();
+    int64_t f = INT64_MAX;
+    r->rA = A, r->rB = B, r->rY = Y;
+    each(r, retire_row, s->nc[1]);
+    r->pstg = mx(r->pstg, r->nstg);
+    for (int64_t by = 0; by < r->by; by++) f = mn(f, r->front[by]);
+    each(r, write_col, s->nc[1] * s->nc[2]);
     for (int64_t bz = s->z0 / SZ; bz < f; bz++) free(r->tab[bz - s->z0 / SZ]), r->tab[bz - s->z0 / SZ] = nullptr;
-    for (int64_t cy = 0; cy < s->nc[1]; cy++) {   /* the chunks no block is still to come for */
-        int64_t g = INT64_MAX;
-        for (int64_t by = cy * C / SY; by < mn((cy + 1) * C / SY, r->by); by++) g = mn(g, r->front[by]);
-        for (int64_t cz = s->z0 / C; cz * C < s->z1 && mn((cz + 1) * C, s->z1) <= g * SZ; cz++)
-            for (int64_t cx = 0; cx < s->nc[2]; cx++) write_chunk(r, cz, cy, cx);
-    }
     const int64_t ly = s->ng[1] * s->ng[2], ln = s->nc[1] * s->nc[2];
     for (; r->wdone < (end ? s->iz1 : iz); r->wdone++)
         if (pwrite(s->fwin, r->stat + (r->wdone - s->iz0) * ly, (size_t)ly, r->wdone * ly) != ly) s->bad = 1;
@@ -489,6 +598,7 @@ static void retire(run *r, int64_t iz, int64_t iy)
     if (k > r->ldone && !s->bad) layers_done(s, k), r->ldone = k;   /* (made to last, then marked, by its own thread) */
     if (s->bad) fprintf(stderr, "mega sheetink: writing %s failed: %s\n", s->dir, strerror(errno));
     if (s->http) drop_chunks(s, A, B, Y);
+    r->tretire += now() - t0;
 }
 static void *blender(void *v)
 {
@@ -539,6 +649,18 @@ static void *blender(void *v)
     if (!s->bad) retire(r, s->iz1, 0);
     return nullptr;
 }
+static int64_t say_crops(void *arg, char *b, size_t n)
+{
+    run *r = arg;
+    pthread_mutex_lock(&r->mu);
+    int64_t c = 0;
+    for (int i = 0; i < 7; i++) c += r->ncrop[i];
+    const int64_t v = c + r->ntile + r->nsheet + r->chunks;
+    snprintf(b, n, "%lld crops done (%lld run, %lld empty), %lld tiles, %lld sheets, %lld chunks written", (long long)c, (long long)r->ncrop[CK_RUN], (long long)r->ncrop[CK_EMPTY],
+             (long long)r->ntile, (long long)r->nsheet, (long long)r->chunks);
+    pthread_mutex_unlock(&r->mu);
+    return v;
+}
 static int pass(run *r, int64_t c0, int64_t c1)   /* the unfinished chunk layers [c0, c1) */
 {
     strm *s = &r->s;
@@ -573,14 +695,22 @@ static int pass(run *r, int64_t c0, int64_t c1)   /* the unfinished chunk layers
     printf("mega sheetink: z %lld .. %lld: %lld crops of %lld in %lld layers\n", (long long)s->z0, (long long)s->z1, (long long)want, (long long)s->T, (long long)nl);
     fflush(stdout);
     if (layers_start(s, r->cvc)) return -1;
-    pthread_t th[MAXW + 3];
+    pthread_t th[MAXW + 3], hp[MAXH];
     int n = 0;
+    r->pquit = 0;
+    for (int i = 0; i < r->nh; i++)
+        if (pthread_create(&hp[i], nullptr, helper, r)) return -1;
     if (pthread_create(&th[n++], nullptr, feeder, r) || pthread_create(&th[n++], nullptr, tileout, r) || pthread_create(&th[n++], nullptr, blender, r)) return -1;
     for (int i = 0; i < r->nw; i++)
         if (pthread_create(&th[n++], nullptr, sheeter, r)) return -1;
+    beat bt;
+    beat_start(&bt, s, "mega sheetink", say_crops, r);
     gpu(r);
     for (int i = 0; i < n; i++) pthread_join(th[i], nullptr);
+    pthread_mutex_lock(&r->pm), r->pquit = 1, pthread_cond_broadcast(&r->pcv), pthread_mutex_unlock(&r->pm);
+    for (int i = 0; i < r->nh; i++) pthread_join(hp[i], nullptr);
     layers_end(s);
+    beat_stop(&bt);
     if (s->http) {
         pthread_mutex_lock(&s->mu), s->fquit = 1, pthread_cond_broadcast(&s->fcv), pthread_mutex_unlock(&s->mu);
         for (int t = 0; t < FT; t++) pthread_join(s->fth[t], nullptr);
@@ -607,16 +737,19 @@ static int same_or_put(const char *path, const char *b)
 static int config(run *r, const char *zarr, const char *lattice, int64_t step, const char *list)
 {
     strm *s = &r->s;
-    char sw[65] = "fake", sr[65] = "fake", sl[65] = "", p[1300], *b = xm(1 << 20);
+    char sw[65] = "fake", sr[65] = "fake", sl[65] = "", sp[65] = "", ps[400] = "", p[1300], *b = xm(1 << 20);
     if (!r->fake && (sha256(r->wsm, sw) || sha256(r->rdr, sr))) return fprintf(stderr, "mega sheetink: a checkpoint cannot be read\n"), 1;
+    const char *pf = getenv("NWC_PREC_SET"), *pn = pf ? strrchr(pf, '/') : nullptr;
+    if (pf && *pf && !r->fake && sha256(pf, sp)) return fprintf(stderr, "mega sheetink: %s cannot be read\n", pf), 1;
+    if (pf && *pf) snprintf(ps, sizeof ps, "%s sha256 %s", pn ? pn + 1 : pf, sp);   /* (by its bytes: a run may go on in another checkout) */
     if (list && sha256(list, sl)) return fprintf(stderr, "mega sheetink: %s cannot be read\n", list), 1;
     size_t u = (size_t)snprintf(b, 1 << 20,
         "{\n  \"format\": \"ink.zarr\",\n  \"value\": \"0 not predicted; v = 1..255: the reader's probability (v - 1) / 254, a weighted mean over crops, not rescaled\",\n"
         "  \"wsm_sha256\": \"%s\",\n  \"reader\": \"ink_9um@reader-v4\",\n  \"reader_sha256\": \"%s\",\n  \"zarr\": \"%s\",\n  \"origin\": [0, 0, 0],\n  \"shape\": [%lld, %lld, %lld],\n"
         "  \"crop\": %lld,\n  \"lattice\": \"%s\",\n  \"step\": %lld,\n  \"crops_only\": \"%s\",\n  \"wsm_tile\": %d,\n  \"wsm_tiles_a_crop\": %d,\n  \"reader_tile\": %lld,\n  \"reader_batch\": %d,\n  \"reader_layers\": \"%s\",\n"
-        "  \"min_area\": %d,\n  \"band_join_normal_cross\": [%d, %d, %d],\n  \"fold\": %g,\n  \"search\": %d,\n  \"ink_out_in\": [%g, %g],\n  \"codec\": \"zstd\",\n  \"prec\": \"%s\",\n  \"prec_set\": \"%s\",\n  \"umbilicus\": [",
+        "  \"min_area\": %d,\n  \"band_join_normal_cross\": [%d, %d, %d],\n  \"fold\": %g,\n  \"search\": %d,\n  \"ink_out_in\": [%g, %g],\n  \"ink_half_way\": %s,\n  \"codec\": \"zstd\",\n  \"prec\": \"%s\",\n  \"prec_set\": \"%s\",\n  \"umbilicus\": [",
         sw, sr, zarr, (long long)s->sh[0], (long long)s->sh[1], (long long)s->sh[2], (long long)s->T, lattice, (long long)step, sl, WS, s->T == WS ? 1 : r->c.tiles, (long long)r->RT, r->batch, r->dir == INK_REVERSE ? "from the outer side in" : "flipped (a control)", r->c.minarea, r->c.join, r->c.norm,
-        r->c.cross, r->c.fold, r->c.search, r->out, r->in, getenv("NWC_PREC") ? getenv("NWC_PREC") : "", getenv("NWC_PREC_SET") ? getenv("NWC_PREC_SET") : "");
+        r->c.cross, r->c.fold, r->c.search, r->out, r->in, r->cap ? "true" : "false", getenv("NWC_PREC") ? getenv("NWC_PREC") : "", ps);
     for (int i = 0; i < r->numb && u < (1 << 20) - 200; i++) u += (size_t)snprintf(b + u, (1 << 20) - u, "%s[%g, %g, %g]", i ? ", " : "", r->umb[i][0], r->umb[i][1], r->umb[i][2]);
     for (int k = 0; k < 3; k++) {
         u += (size_t)snprintf(b + u, (1 << 20) - u, "],\n  \"grid_%c\": [", "zyx"[k]);
@@ -680,6 +813,25 @@ static int umb_open(run *r, const char *a)
         if (r->umb[i][0] <= r->umb[i - 1][0]) return 1;
     return !r->numb || !n;
 }
+/* a file's points against the scan: refused outside it (another scan's or level's voxels); what a hand slips on is said */
+static int umb_check(const run *r)
+{
+    const int64_t *sh = r->s.sh;
+    double gap = 0, far = 0, gz = 0, fz = 0;
+    for (int i = 0; i < r->numb; i++) {
+        const double *a = r->umb[i];
+        for (int k = 0; k < 3; k++)
+            if (a[k] < 0 || a[k] >= (double)sh[k]) return fprintf(stderr, "mega sheetink: --umb: the point z %g y %g x %g is outside the scan (%lld %lld %lld): another level's or scan's voxels?\n", a[0], a[1], a[2], (long long)sh[0], (long long)sh[1], (long long)sh[2]), 1;
+        if (!i) continue;
+        const double *b = r->umb[i - 1], d = hypot(a[1] - b[1], a[2] - b[2]);
+        if (a[0] - b[0] > gap) gap = a[0] - b[0], gz = b[0];
+        if (d > far) far = d, fz = b[0];
+        const double *c = r->umb[i + 1 < r->numb ? i + 1 : i], e = hypot(a[1] - c[1], a[2] - c[2]);
+        if (d > 1000 && e > 1000 && hypot(c[1] - b[1], c[2] - b[2]) < d / 4) fprintf(stderr, "mega sheetink: --umb: warning: the point at z %g stands %.0f voxels off both its neighbours: a slip?\n", a[0], fmin(d, e));
+    }
+    printf("mega sheetink: umbilicus: %d points, z %g .. %g of %lld (flat beyond), the widest gap %g from z %g, the largest step across %.0f from z %g\n", r->numb, r->umb[0][0], r->umb[r->numb - 1][0], (long long)sh[0], gap, gz, far, fz);
+    return 0;
+}
 int cmd_sheetink(int argc, char **argv)
 {
     static run r;
@@ -687,7 +839,7 @@ int cmd_sheetink(int argc, char **argv)
     const char *cache = nullptr, *source = nullptr, *lattice = "cubic", *list = nullptr, *umb = nullptr;
     int64_t Z0 = 0, Z1 = INT64_MAX, si = 0, sn = 1, step = 192;
     int force = 0;
-    r.c = SHEETS_DEFAULT, r.dir = INK_REVERSE, r.batch = 1, r.nw = 4, r.out = 4, r.in = 1;
+    r.c = SHEETS_DEFAULT, r.dir = INK_REVERSE, r.batch = 1, r.nw = 4, r.out = 4, r.in = 4, r.cap = 1;
     for (int i = 6; i < argc; i++) {
         const int m = i + 1 < argc;
         if (!strcmp(argv[i], "--z") && i + 2 < argc) Z0 = atoll(argv[i + 1]), Z1 = atoll(argv[i + 2]), i += 2;
@@ -697,6 +849,7 @@ int cmd_sheetink(int argc, char **argv)
         else if (!strcmp(argv[i], "--step") && m) step = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--lattice") && m) lattice = argv[++i];
         else if (!strcmp(argv[i], "--only") && m) list = argv[++i];
+        else if (!strcmp(argv[i], "--cap") && m) r.cap = atoi(argv[++i]) != 0;
         else if (!strcmp(argv[i], "--tiles") && m) r.c.tiles = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--minarea") && m) r.c.minarea = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fold") && m) r.c.fold = atof(argv[++i]);
@@ -715,7 +868,7 @@ int cmd_sheetink(int argc, char **argv)
     const int even = !strcmp(lattice, "even"), body = !strcmp(lattice, "body");
     if (argc < 6 || !umb || (!even && !body && strcmp(lattice, "cubic")))
         return fprintf(stderr, "usage: mega sheetink WSM.pt.zst READER.pth ZARR|URL OUTDIR --umb Y,X|FILE [--z Z0 Z1] [--slab I/N] [--crop 288] [--step 192] [--lattice cubic|even|body] [--only FILE]\n"
-                               "       [--ink OUT,IN] [--tiles 8|4] [--minarea N] [--band J,N,C] [--fold F] [--search V] [--batch B] [--rtile T] [--jobs N] [--cache DIR] [--source URL] [--allow-mismatch] [--flip]\n"
+                               "       [--ink OUT,IN] [--cap 0|1] [--tiles 8|4] [--minarea N] [--band J,N,C] [--fold F] [--search V] [--batch B] [--rtile T] [--jobs N] [--cache DIR] [--source URL] [--allow-mismatch] [--flip]\n"
                                "  the crops' corners on multiples of --step: all of them; even: those whose three multiples sum to an even number; body: all even or all odd\n"
                                "  --umb FILE: \"z y x\" lines or json with \"control_points\", linear in z. --flip: the reader is shown each sheet's layers the other way round (a control: ink should go)\n"
                                "  --rtile: the reader's tile, the crop's square with its mirror image round it (the crop rounded up to 32)\n"), 2;
@@ -738,6 +891,8 @@ int cmd_sheetink(int argc, char **argv)
     if (!(r.a = nt_arr_open(in))) return fprintf(stderr, "mega sheetink: %s: %s\n", in, nt_data_error()), 1;
     if (!getenv("NT_ZARR_CACHE_MB")) nt_arr_cache(r.a, 3LL << 30);
     nt_arr_shape(r.a, s->sh);
+    double yx[2];
+    if (sscanf(umb, "%lf,%lf", &yx[0], &yx[1]) != 2 && umb_check(&r)) return 1;
     if (s->http) {
         nt_arr_chunks(r.a, s->cch);
         for (int k = 0; k < 3; k++) s->cnc[k] = (s->sh[k] + s->cch[k] - 1) / s->cch[k];
@@ -783,6 +938,7 @@ int cmd_sheetink(int argc, char **argv)
     if (c0 >= c1) return fprintf(stderr, "mega sheetink: slab %lld/%lld is empty\n", (long long)si, (long long)sn), 2;
     if (!s->http && !list && check_copy(r.a, zarr, source, s->sh, mx(0, c0 * C - s->T), mn(s->sh[0], c1 * C + s->T), force)) return 1;
     /* the nets: WSM's first step makes and loads its parameters, then the reader's are added */
+    r.nh = (int)mn(r.nw / 3, MAXH), pthread_mutex_init(&r.pm, nullptr), pthread_mutex_init(&r.fm, nullptr), pthread_cond_init(&r.pcv, nullptr), pthread_cond_init(&r.pdone, nullptr);
     r.nc = r.nw + 4, r.q = calloc((size_t)r.nc, sizeof *r.q);
     for (int i = 0; i < r.nc; i++) r.q[i].ct = xm((size_t)(s->T * s->T * s->T));
     for (int i = 0; i < NTB; i++) {
@@ -830,10 +986,10 @@ int cmd_sheetink(int argc, char **argv)
     char b[4096], p[1300];
     const int64_t nr = r.ncrop[CK_RUN];
     snprintf(b, sizeof b, "{\"z\": [%lld, %lld], \"layers_kept\": %lld, \"s\": %.1f, \"crops_run\": %lld, \"empty\": %lld, \"no_field\": %lld, \"no_band\": %lld, \"folded\": %lld, \"wsm_tiles\": %lld, \"tiles_shared\": %lld, "
-             "\"tiles_empty\": %lld, \"sheets\": %lld, \"wsm_s\": %.1f, \"reader_s\": %.1f, \"gpu_idle_s\": %.1f, \"sheet_core_s\": %.1f, \"blend_s\": %.1f, \"chunks_written\": %lld, \"bytes_written\": %lld, "
+             "\"tiles_empty\": %lld, \"sheets\": %lld, \"wsm_s\": %.1f, \"reader_s\": %.1f, \"gpu_idle_s\": %.1f, \"sheet_core_s\": %.1f, \"blend_s\": %.1f, \"blend_write_s\": %.1f, \"chunks_written\": %lld, \"bytes_written\": %lld, "
              "\"voxels_predicted\": %lld, \"sums_peak_gb\": %.2f, \"u8_peak_gb\": %.2f, \"tiles_peak_gb\": %.2f, \"rss_peak_gb\": %.2f, \"fetched_gb\": %.2f, \"fetch_wait_s\": %.1f, \"mega\": \"%s\", \"nwc\": \"%s\"}\n",
              (long long)(c0 * C), (long long)mn(c1 * C, s->sh[0]), (long long)was, t, (long long)nr, (long long)r.ncrop[CK_EMPTY], (long long)r.ncrop[CK_NOFIELD], (long long)r.ncrop[CK_NOBAND],
-             (long long)r.ncrop[CK_FOLDED], (long long)r.ntile, (long long)r.nshared, (long long)r.ntempty, (long long)r.nsheet, r.twsm, r.tread, r.tidle, r.tsheet, r.tblend, (long long)r.chunks,
+             (long long)r.ncrop[CK_FOLDED], (long long)r.ntile, (long long)r.nshared, (long long)r.ntempty, (long long)r.nsheet, r.twsm, r.tread, r.tidle, r.tsheet, r.tblend, r.tretire, (long long)r.chunks,
              (long long)r.bytes, (long long)r.voxels, (double)r.pblk * S3N * 8 / 1e9, (double)r.pstg * C * C * C / 1e9, (double)r.ptkeep * 4 * WH3 / 1e9, (double)ru.ru_maxrss / 1e6,
              (double)s->bget / 1e9, s->twait, MEGA_SHA, NWC_SHA);
     snprintf(p, sizeof p, "%s/run-%lld-%lld%s.json", s->dir, (long long)(c0 * C), (long long)mn(c1 * C, s->sh[0]), was ? "-resumed" : "");

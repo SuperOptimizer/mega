@@ -25,8 +25,11 @@ typedef struct {
     uint8_t *img;          /* [17][C][C], layer 0 toward the umbilicus, mirrored inward outside the mask */
     uint8_t *m;            /* [C][C] */
     float *f;              /* [C][C]: the inner face along the normal, voxels from the surface */
+    float *cap;            /* [2][C][C]: half the way from the inner face to the nearest other sheet's of the crop, voxels, into the sheet and toward
+                              the umbilicus; SHEET_NOCAP where none is found (sheets_caps) */
     float *P, *N;          /* [3][C][C] z y x: the surface (crop voxels), the unit normal toward the umbilicus */
 } sheet;
+enum { SHEET_NOCAP = 99 };
 enum { SHEETS_OK, SHEETS_EMPTY, SHEETS_NOFIELD, SHEETS_NOBAND, SHEETS_FOLDED };
 extern const char *const SHEETS_WHY[];
 typedef struct sheets_work sheets_work;
@@ -36,6 +39,7 @@ void sheets_work_free(sheets_work *w);
    (y, x) at the crop's middle: SHEETS_OK and *out, *n sheets (free with sheets_free), else why not. coh, ali: the band's agreement in
    phase, the normal's share */
 int sheets_crop(sheets_work *w, const int64_t o[3], const uint8_t *ct, const sheets_tile t[8], const double umb[2], sheet **out, int *n, double *coh, double *ali);
+void sheets_caps(sheet *s, int n, int C);   /* every s[i].cap; sheets_crop leaves them nullptr */
 void sheets_free(sheet *s, int n);
 int cmd_sheets(int argc, char **argv);
 #endif

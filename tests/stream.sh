@@ -109,7 +109,7 @@ for i, (sh, ch, sep, T) in enumerate([([517, 390, 333], 128, "/", 64), ([420, 30
     check(t + " killed %d times, then = whole" % kills, kills > 0 and pr.returncode == 0 and ink(o, sh) == ref and maps(o) == [w, c, l])
     # http: errors now and then; then a server that stops
     class H(http.server.SimpleHTTPRequestHandler):
-        n = 0; dead = False; lists = True
+        n = 0; dead = False; lists = True; freeze = 0
         def log_message(self, *a): pass
         def do_GET(self):
             if self.path.startswith("/?list-type=2"):          # (S3's listing, 40 a page)
@@ -124,6 +124,9 @@ for i, (sh, ch, sep, T) in enumerate([([517, 390, 333], 128, "/", 64), ([420, 30
             H.n += 1
             if random.random() < 0.1: time.sleep(0.3)      # (chunks land out of order)
             if H.dead or (H.n % 7 == 3 and not self.path.endswith(".zarray") and "999999" not in self.path): return self.send_error(503)
+            if H.freeze > 0 and not self.path.endswith(".zarray") and os.path.isfile(D + self.path):   # (half of it, then nothing and no end)
+                H.freeze -= 1; b = open(D + self.path, "rb").read()
+                self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b[:len(b)//2]); self.wfile.flush(); time.sleep(3600)
             super().do_GET()
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(H, directory=D))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -131,6 +134,8 @@ for i, (sh, ch, sep, T) in enumerate([([517, 390, 333], 128, "/", 64), ([420, 30
     run(ck, u, d + "ht", "--stream", "--tile", T)
     left = [f for r, _, fs in os.walk(d + "ht/ct-cache-0-1") for f in fs if f not in (".zarray", "url.txt") and not f.startswith("curl")]
     check(t + " over HTTP with 503s = in memory, cache emptied", ink(d + "ht", sh) == ref and not left, str(left[:3]))
+    H.freeze = 3; r = run(ck, u, d + "hf", "--stream", "--tile", T, env={"MEGA_FETCH_STALL": "4", "MEGA_BEAT": "1"})
+    check(t + " downloads that freeze half way are asked for again", H.freeze == 0 and r.returncode == 0 and b"stood still" in r.stdout and b"WARNING: nothing has moved" in r.stdout and b"stalls " in r.stdout and ink(d + "hf", sh) == ref, str((H.freeze, r.returncode, r.stdout[-300:])))
     run(ck, u, d + "hn", "--stream", "--tile", T, env={"MEGA_SCANNORM": "1", "MEGA_SCANSTAT_DIR": d + "hn"})
     check(t + " over HTTP with whole-scan statistics = in memory", ink(d + "hn", sh) == n_)
     # a row counted as here while a chunk of it, taken by the next row, still loads: R, the first row to need a chunk that row R + 1 needs too

@@ -132,3 +132,15 @@ model as an example, so WSM may be covered. But it isn't named.
 - mega ft leaves out excluded items and pairs (refuses an excluded base), warns at start and end on pending ones ("not for a
   submission"), and appends every verdict to OUTDIR/allow.txt: the run's training-data record for the submission.
 - The reserved geometry stays in data/reserved.tsv / build/reserved, run where items are built.
+
+## What the two nets of `sheetink.sh` were trained on, as far as it is public (2026-12-21)
+
+We trained neither: both are used as published.
+
+- **reader-v4** (domenicor046/reader-v4, MIT): Reader v3's corpus with the labels thinned to centrelines (its README). That corpus is in
+  reader-v3's train_config.json: 99 segments of PHerc 0139, 1667, 0814, 0009B, 0343P, 0500P2, 0172 and PHercParis4, listed in
+  data/reader-v4-segments.tsv. None is of a Grand Prize scroll, so none can lie in a reserved region. A segment's coordinates are its
+  tifxyz in the open-data bucket.
+- **WSM v2** (scrollprize/winding_surface_model_v2, no licence or card on its page): windows of 192^3 under z_cut (above). **The list of windows is
+  not public**: the config names it (`window_index_192_v9_highz_cert.json`, and the pseudo-sheet manifests) by a path on the team's machine.
+  Only the challenge's team can give the scrolls and coordinates.

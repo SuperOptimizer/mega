@@ -15,6 +15,13 @@ trace + JIT neural-net compiler (pinned as the `third_party/nwc` submodule).
     make nwc MCC=...                         # third_party/nwc/build/libnwc.a
     make test
 
+From nothing, on x86-64 Linux with an NVIDIA driver, git, make, cc, curl, tar and bzip2 (two minutes on 8 cores, 0.5 GB):
+
+    git clone --recurse-submodules https://github.com/SuperOptimizer/mega
+    git clone https://github.com/SuperOptimizer/microc && cd microc && git checkout 4046d51   # the mcc third_party/nwc/README.md names
+    sh libc/ext/fetch.sh && make -j8 && make -j8 x64 && make -j8 cuda && make desk-install DEST=$HOME/.local/mcc
+    cd ../mega && make -j8 && ./getmodels.sh                                                  # the nets, 1.3 GB: python3 with torch, zstd
+
 ## Ink over a scan (`mega infer --stream`)
 
     build/mega infer CKPT ZARR_OR_URL OUTDIR --stream                    # the whole scan
@@ -35,12 +42,26 @@ details. `make teststream` checks it on the CPU (about 4 minutes).
     MODELS=dir ./sheetink.sh ZARR_OR_URL OUTDIR umbilicus.json 5120 6144 # a z range
 
 Each crop of at most 2.5 mm is worked on alone: WSM v2 on its corners, the papyrus sheets its phase and the CT show, a 2D ink reader
-on each sheet flattened, and that ink put back round the sheet's inner face (`--ink 4,1`: from 4 voxels into the sheet to 1 past the face, toward the umbilicus). Crops meet only in a
+on each sheet flattened, and that ink put back round the sheet's inner face (`--ink 4,4`: from 4 voxels into the sheet to 4
+past the face, toward the umbilicus; nowhere further than half way to the next sheet found in the crop, `--cap 0` lifts that). Crops meet only in a
 weighted mean. Where two crops hold the very same 192^3 WSM tile (close spacings such as `--step` 72 with crops of 264, not the usual
 168 or 192) it is computed once: the net's input is that tile's own voxels, so its output is the same whichever crop asks, and no crop
 sees anything of its neighbour. `make testsheetink` checks both, a crop alone and one reusing its neighbour's tiles: other voxels
 everywhere outside a crop leave its ink as it was. The program reads, resumes and splits as `mega infer --stream` does. `OUTDIR/ink.zarr`: 0 not predicted, v = 1 + 254 p
-otherwise, p the reader's probability, not rescaled. `FAST=1` runs both nets in 8 bits. `make testsheetink` (CPU, 3 minutes).
+otherwise, p the reader's probability, not rescaled. Both nets run in 8 bits, a fifth faster than bf16
+(`FAST=0`) and no worse against hand labels or the full-context reading. `make testsheetink` (CPU, 3 minutes).
+
+The umbilicus says which face of a sheet is the inner one, nothing else. Its file is the challenge's own
+(`SCROLL/representations/umbilicus/*.json` in the open-data bucket: `control_points`, each an x, y, z), or, made by hand, a text file of
+one point a line:
+
+    # z y x: the middle of the innermost turn, in the voxels of the level that is read (level 0)
+    9600 5210 5900
+    10100 5180 5940
+
+A point every 500 slices or so, closer where the centre moves; linear between points, flat beyond the first and the last. A point outside
+the scan is refused, one that stands far off both its neighbours is warned of. `-` takes our file for the scroll (`data/umbilicus/`: the six
+Grand Prize scrolls the challenge publishes none for, and PHerc0211 corrected; placed from the CT alone).
 
 ## Reserved-region check
 
@@ -54,4 +75,4 @@ those scrolls are never read; their lower two-thirds may be (self-supervised tra
 
 ## License
 
-Code: MIT. Weights and training data derived from Vesuvius Challenge CT: CC BY-NC 4.0.
+Code: MIT (LICENSE). Weights, ink volumes and training data derived from Vesuvius Challenge CT: CC BY-NC 4.0.

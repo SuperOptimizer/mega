@@ -1,0 +1,2 @@
+Run in one directory:  get.py pl SCROLL 512 reserved.tsv ; path.py SCROLL out/SCROLL.txt ; final.py (points set by eye, 0211's splice)
+agree.py SCROLL FILE.. scores files. umb/SCROLL.json: the challenge's file, if there is one. final.py writes fin/. numpy, scipy.

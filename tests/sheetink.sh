@@ -84,6 +84,8 @@ for C, G in ((224, 96), (192, 128)):
     run("http://127.0.0.1:%d/ct.zarr" % srv.server_port, d + "e", *A, "--lattice", "body"); run(v, d + "el", *A, "--lattice", "body"); srv.shutdown()
     run(v, d + "t4", *A, "--tiles", "4"); q4 = rep(d + "t4")
     check(t + " four tiles a crop: half the tiles, most of the ink", q4["wsm_tiles"] * 2 == R["wsm_tiles"] and q4["voxels_predicted"] > .8 * R["voxels_predicted"], str((q4["wsm_tiles"], q4["voxels_predicted"], q4["sheets"])))
+    run(v, d + "k0", *A, "--ink", "9,9", "--cap", "0"); run(v, d + "k1", *A, "--ink", "9,9", "--cap", "1"); run(v, d + "k2", *A, "--ink", "30,2", "--cap", "1"); k0, k1, k2 = (rep(d + "k%d" % i)["voxels_predicted"] for i in range(3))
+    check(t + " half way to the next sheet is as far as ink goes", R["voxels_predicted"] < k1 < k0 and k2 < k0 * 1.5, str((R["voxels_predicted"], k1, k0, k2)))
     check(t + " body lattice: HTTP = local, other than cubic", files(d + "e") == files(d + "el") != ref and files(d + "e")["crops.u8"].count(6) > 0)
     left = [f for r_, _, fs in os.walk(d + "h/ct-cache-0-1") for f in fs if f not in (".zarray", "url.txt") and not f.startswith("curl")]
     check(t + " over HTTP = local, cache emptied", files(d + "h") == ref and not left, str(left[:3]))
@@ -91,6 +93,13 @@ for C, G in ((224, 96), (192, 128)):
     o = (96, 192, 176); hv = D + "/hurt.zarr"; volume(hv, (*o, C)); l = D + "/one.txt"; open(l, "w").write("%d %d %d\n" % o)
     run(v, d + "1", *A, "--only", l); run(hv, d + "2", *A, "--only", l); a, b = files(d + "1"), files(d + "2")
     n = [rep(d + k)["sheets"] for k in "12"]
+    if C == 224:   # an umbilicus file as the challenge publishes them, out of order here; one of another scan's voxels
+        P = [[300, uy + 9, ux - 4], [0, uy, ux], [120, uy + 3, ux]]; J = D + "/umb.json"; T = D + "/umb.txt"; F = D + "/far.json"
+        pts = lambda P: dict(control_points=[dict(x=x, y=y, z=z, score=100) for z, y, x in P], metadata=dict(z_grid_spacing=0, total_points=len(P), volume="ct.zarr", voxelsize_um=9.362))
+        json.dump(pts(P), open(J, "w"), indent=1); json.dump(pts(P + [[329, 9 * uy, 9 * ux]]), open(F, "w")); open(T, "w").write("# z y x\n" + "".join("%d %d %d\n" % tuple(q) for q in P))
+        run(v, d + "uj", *A, "--only", l, "--umb", J); run(v, d + "ut", *A, "--only", l, "--umb", T); bad = run(v, d + "uf", *A, "--only", l, "--umb", F, ok=False)
+        check(t + " an umbilicus file: json = text = its points, in order", json.load(open(d + "uj/sheetink.json"))["umbilicus"] == sorted(P) and files(d + "uj") == files(d + "ut"))
+        check(t + " an umbilicus outside the scan refused", bad.returncode != 0 and b"outside the scan" in bad.stdout)
     check(t + " a crop's ink hangs on nothing outside it", a == b and n[0] > 3, "%s sheets; differ: %s" % (n, [k for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)][:5]))
     f = [(z, y, x) for z in range(3) for y in range(4) for x in range(4) if "ink.zarr/%d/%d/%d" % (z, y, x) in a]; out = 0
     for q in f:
