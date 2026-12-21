@@ -541,6 +541,18 @@ static void *blender(void *v)
     if (!s->bad) retire(r, s->iz1, 0);
     return nullptr;
 }
+static int64_t say_crops(void *arg, char *b, size_t n)
+{
+    run *r = arg;
+    pthread_mutex_lock(&r->mu);
+    int64_t c = 0;
+    for (int i = 0; i < 7; i++) c += r->ncrop[i];
+    const int64_t v = c + r->ntile + r->nsheet + r->chunks;
+    snprintf(b, n, "%lld crops done (%lld run, %lld empty), %lld tiles, %lld sheets, %lld chunks written", (long long)c, (long long)r->ncrop[CK_RUN], (long long)r->ncrop[CK_EMPTY],
+             (long long)r->ntile, (long long)r->nsheet, (long long)r->chunks);
+    pthread_mutex_unlock(&r->mu);
+    return v;
+}
 static int pass(run *r, int64_t c0, int64_t c1)   /* the unfinished chunk layers [c0, c1) */
 {
     strm *s = &r->s;
@@ -580,9 +592,12 @@ static int pass(run *r, int64_t c0, int64_t c1)   /* the unfinished chunk layers
     if (pthread_create(&th[n++], nullptr, feeder, r) || pthread_create(&th[n++], nullptr, tileout, r) || pthread_create(&th[n++], nullptr, blender, r)) return -1;
     for (int i = 0; i < r->nw; i++)
         if (pthread_create(&th[n++], nullptr, sheeter, r)) return -1;
+    beat bt;
+    beat_start(&bt, s, "mega sheetink", say_crops, r);
     gpu(r);
     for (int i = 0; i < n; i++) pthread_join(th[i], nullptr);
     layers_end(s);
+    beat_stop(&bt);
     if (s->http) {
         pthread_mutex_lock(&s->mu), s->fquit = 1, pthread_cond_broadcast(&s->fcv), pthread_mutex_unlock(&s->mu);
         for (int t = 0; t < FT; t++) pthread_join(s->fth[t], nullptr);

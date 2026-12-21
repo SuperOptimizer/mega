@@ -22,15 +22,19 @@
            run-ZZ-ZZ.json what one run did: windows run and skipped, times, memory, precision settings, versions
    Slabs run on different machines: ink.zarr's chunks are disjoint; the three .u8 files merge by the byte-wise maximum. */
 #include <math.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <zstd.h>
 #include "nt.h"
@@ -351,8 +355,69 @@ static void on_blend(void *arg, int nth, const float *g, const float *y, int64_t
         if (s->http) pthread_mutex_lock(&s->mu), s->crow = w / nx, pthread_cond_broadcast(&s->fcv), pthread_mutex_unlock(&s->mu);
     }
     s->cur = w, s->ran[w] = 1;
+    if (s->dry && getenv("MEGA_DRY_PACE")) usleep((useconds_t)(1e6 * fmin(fmax(atof(getenv("MEGA_DRY_PACE")), 0), 60)));   /* (s a window: a net's speed, to try the fetcher at) */
     bjob j = {s, g, y, {z, yy, x}, mx(z, s->z0) / BZ};
     par((mn(z + s->T, s->z1) + BZ - 1) / BZ - j.b0, nth, add_layer, &j);
+}
+
+/* ---- the line a minute ---- */
+static double beat_every(void)
+{
+    const char *e = getenv("MEGA_BEAT");
+    return e ? atof(e) : 60;
+}
+static void *beat_main(void *arg)
+{
+    beat *b = arg;
+    strm *s = b->s;
+    const double ev = beat_every(), t0 = now();
+    double tm = t0, tl = t0;   /* the last time anything had moved; the last line */
+    int64_t was = -1, got = 0;
+    pthread_mutex_lock(&b->mu);
+    while (!b->quit) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        const double w = (double)ts.tv_nsec * 1e-9 + ev;
+        ts.tv_sec += (time_t)w, ts.tv_nsec = (long)((w - floor(w)) * 1e9);
+        while (!b->quit && pthread_cond_timedwait(&b->cv, &b->mu, &ts) != ETIMEDOUT) { }
+        if (b->quit) break;
+        char m[256], f[256] = "";
+        int64_t v = b->say(b->arg, m, sizeof m);
+        const double t = now();
+        if (s->http) {
+            pthread_mutex_lock(&s->mu);
+            const int64_t g = s->bget, n = s->nget, row = s->frow;
+            pthread_mutex_unlock(&s->mu);
+            snprintf(f, sizeof f, ", %.2f GB down (%.1f MB/s), rows here %lld, stalls %lld", (double)g / 1e9, (double)(g - got) / 1e6 / (t - tl), (long long)row, (long long)s->nstall);
+            v += n, got = g;
+        }
+        if (v != was) was = v, tm = t;
+        printf("%s: %.0f min, %s%s\n", b->prog, (t - t0) / 60, m, f);
+        if (t - tm > .9 * ev) printf("%s: WARNING: nothing has moved for %.0f s\n", b->prog, t - tm);
+        fflush(stdout);
+        tl = t;
+    }
+    pthread_mutex_unlock(&b->mu);
+    return nullptr;
+}
+void beat_start(beat *b, strm *s, const char *prog, int64_t (*say)(void *, char *, size_t), void *arg)
+{
+    *b = (beat){.s = s, .prog = prog, .say = say, .arg = arg};
+    pthread_mutex_init(&b->mu, nullptr), pthread_cond_init(&b->cv, nullptr);
+    b->on = beat_every() > 0 && !pthread_create(&b->th, nullptr, beat_main, b);
+}
+void beat_stop(beat *b)
+{
+    if (!b->on) return;
+    pthread_mutex_lock(&b->mu), b->quit = 1, pthread_cond_broadcast(&b->cv), pthread_mutex_unlock(&b->mu);
+    pthread_join(b->th, nullptr);
+}
+static int64_t say_windows(void *arg, char *b, size_t n)
+{
+    strm *s = arg;
+    const int64_t w = __atomic_load_n(&s->cur, __ATOMIC_RELAXED) + 1, k = s->nwrit;
+    snprintf(b, n, "window %lld of %lld, %lld chunks written", (long long)w, (long long)((s->iz1 - s->iz0) * s->ng[1] * s->ng[2]), (long long)k);
+    return w + k;
 }
 
 /* ---- a URL: the chunks of the rows of windows ahead, by one curl a row ---- */
@@ -365,19 +430,74 @@ static void set_state(strm *s, const char *key, int v)
     s->st[(z * s->cnc[1] + y) * s->cnc[2] + x] = (uint8_t)v;
     pthread_mutex_unlock(&s->mu);
 }
+/* a batch of curl's, its lines read as they come. curl's own limits do not always end a transfer that has died (seen: 64 of them asleep
+   for half an hour), so when no line has come and no part has grown for a while it is killed: what is missing is asked for again */
+typedef struct { pid_t pid; int fd, eof; size_t n; char b[8192]; } batch;
+static int batch_run(batch *b, const char *cfg)
+{
+    int fd[2];
+    if (pipe2(fd, O_CLOEXEC)) return -1;
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, fd[1], 1);
+    char *av[] = {"curl", "-s", "--parallel", "--parallel-max", "64", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "60", "-K", (char *)(uintptr_t)cfg,
+                  "-w", "%{http_code} %{exitcode} %{filename_effective}\\n", nullptr};
+    const int e = posix_spawnp(&b->pid, "curl", &fa, nullptr, av, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(fd[1]);
+    if (e) return close(fd[0]), -1;
+    b->fd = fd[0], b->n = 0, b->eof = 0;
+    return 0;
+}
+static int batch_line(strm *s, batch *b, int id, const uint8_t *done, int64_t n, char *ln, size_t m)   /* 0: no more */
+{
+    const char *e = getenv("MEGA_FETCH_STALL");   /* (seconds) */
+    const double lim = e && atof(e) > 0 ? atof(e) : 60;
+    double t0 = now();
+    int64_t had = -1;
+    for (;;) {
+        const char *q = memchr(b->b, '\n', b->n);
+        if (q) {
+            const size_t l = (size_t)(q - b->b);
+            snprintf(ln, m, "%.*s", (int)l, b->b);
+            b->n -= l + 1, memmove(b->b, q + 1, b->n);
+            return 1;
+        }
+        if (b->eof || b->n == sizeof b->b) return 0;
+        struct pollfd pf = {.fd = b->fd, .events = POLLIN};
+        const int r = poll(&pf, 1, (int)(lim * 250));
+        if (r > 0) {
+            const ssize_t k = read(b->fd, b->b + b->n, sizeof b->b - b->n);
+            if (k > 0) b->n += (size_t)k;
+            else b->eof = 1;
+            continue;
+        }
+        int64_t sz = 0;   /* the parts under way */
+        for (int64_t i = 0; i < n; i++) {
+            char p[1300];
+            struct stat st;
+            snprintf(p, sizeof p, "%s/part%d.%lld", s->cache, id, (long long)i);
+            if (!done[i] && !stat(p, &st)) sz += st.st_size;
+        }
+        if (sz != had) had = sz, t0 = now();
+        else if (now() - t0 > lim) {
+            fprintf(stderr, "mega: a download stood still for %.0f s: started again\n", now() - t0);
+            kill(b->pid, SIGKILL), b->eof = 1, s->nstall++;
+        }
+    }
+}
 static int curl_get(strm *s, int id, char **keys, int64_t n, int64_t *left)   /* n keys; the ones not settled moved to the front, *left of them; -1: curl not run */
 {
-    char cfg[1200], cmd[2600], ln[2600];
+    char cfg[1200], ln[2600];
     snprintf(cfg, sizeof cfg, "%s/curl%d.cfg", s->cache, id);
     FILE *f = fopen(cfg, "w");
     if (!f) return -1;
     for (int64_t i = 0; i < n; i++) fprintf(f, "url = \"%s/%s\"\noutput = \"%s/part%d.%lld\"\n", s->url, keys[i], s->cache, id, (long long)i);
     fclose(f);
-    snprintf(cmd, sizeof cmd, "curl -s --parallel --parallel-max 64 --connect-timeout 20 --speed-limit 1000 --speed-time 60 -K '%s' -w '%%{http_code} %%{exitcode} %%{filename_effective}\\n'", cfg);
-    f = popen(cmd, "r");
-    if (!f) return -1;
+    batch *b_ = malloc(sizeof *b_);
+    if (!b_ || batch_run(b_, cfg)) return free(b_), -1;
     uint8_t *done = calloc((size_t)n, 1);
-    while (fgets(ln, sizeof ln, f)) {
+    while (batch_line(s, b_, id, done, n, ln, sizeof ln)) {
         int code = 0, ex = 0;
         char fn[2048];
         if (sscanf(ln, "%d %d %2047s", &code, &ex, fn) != 3) continue;
@@ -400,7 +520,9 @@ static int curl_get(strm *s, int id, char **keys, int64_t n, int64_t *left)   /*
             if (!ex && s->absent && code == s->absent) done[i] = 1, set_state(s, keys[i], ABSENT);
         }
     }
-    pclose(f);
+    close(b_->fd);
+    while (waitpid(b_->pid, nullptr, 0) < 0 && errno == EINTR) { }
+    free(b_);
     int64_t m = 0;
     for (int64_t i = 0; i < n; i++)
         if (done[i]) free(keys[i]);
@@ -568,7 +690,7 @@ int http_open(strm *s, const char *url)
     s->sep = d && strstr(d, "\"/\"") && strstr(d, "\"/\"") - d < 32 ? '/' : '.';
     /* what the server says of a chunk that cannot exist */
     char cmd[1400];
-    snprintf(cmd, sizeof cmd, "curl -s -o /dev/null --retry 3 -w '%%{http_code}' '%s/999999%c0%c0'", s->url, s->sep, s->sep);
+    snprintf(cmd, sizeof cmd, "curl -s -o /dev/null --retry 3 --connect-timeout 20 --max-time 60 -w '%%{http_code}' '%s/999999%c0%c0'", s->url, s->sep, s->sep);
     f = popen(cmd, "r");
     if (!f || fscanf(f, "%d", &s->absent) != 1 || (s->absent != 404 && s->absent != 403))
         return fprintf(stderr, "mega infer: %s: status %d for an absent chunk, not 404 or 403\n", s->url, s->absent), f ? pclose(f) : 0, -1;
@@ -649,7 +771,7 @@ int check_copy(nt_arr *a, const char *zarr, const char *url, const int64_t sh[3]
     if (url) {
         snprintf(u, sizeof u, "%s", url);
         for (size_t n = strlen(u); n && u[n - 1] == '/';) u[--n] = 0;
-        snprintf(p, sizeof p, "curl -s -f --retry 5 '%s/.zarray'", u);
+        snprintf(p, sizeof p, "curl -s -f --retry 5 --connect-timeout 20 --max-time 60 '%s/.zarray'", u);
         if (strpbrk(u, "'\"\\ \n&?") || slurp(p, 1, rj, sizeof rj)) return fprintf(stderr, "mega infer: --source %s: no .zarray there\n", url), force ? 0 : -1;
         same = !strcmp(js, rj);
         d = strstr(rj, "\"dimension_separator\"");
@@ -723,9 +845,12 @@ static int64_t pass(strm *s, const char *ckpt, nt_arr *a, int64_t c0, int64_t c1
     fflush(stdout);
     const tc_hooks h = {on_blend, on_read, &s->bad, s->dry, s};
     if (!s->dry && layers_start(s, s->cvc)) return -1;
+    beat bt;
+    beat_start(&bt, s, "mega infer", say_windows, s);
     int64_t nw = teacher_stream(ckpt, a, s->wl, NW, s->T, &h);
     if (nw >= 0 && !s->bad) retire(s, NTH, s->iz1, 0);
     if (!s->dry) layers_end(s);
+    beat_stop(&bt);
     if (s->http) {
         pthread_mutex_lock(&s->mu), s->fquit = 1, pthread_cond_broadcast(&s->fcv), pthread_mutex_unlock(&s->mu);
         for (int t = 0; t < FT; t++) pthread_join(s->fth[t], nullptr);
