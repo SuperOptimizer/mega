@@ -578,7 +578,7 @@ static int cmd_bench(int argc, char **argv)
 }
 
 /* ---- mega ft: M4's ink-head fine-tune of the dino_guided net on soft 3D targets ----
-   mega ft CKPT ITEMS.tsv OUTDIR [--side S] [--batch B] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--ckpt-min M] [--seed S] [--until N] [--aug-int P] [--aug-rc P] [--aug-deg P] [--lr-backbone F] [--lr-decoder F] [--upres PAIRS] [--up-every K] [--up-w W] [--up-grad G] [--aug-inv P] [--aug-illum P] [--aug-blank P] [--label-smooth L]
+   mega ft CKPT ITEMS.tsv OUTDIR [--side S] [--batch B] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--ckpt-min M] [--seed S] [--det 0|1] [--until N] [--aug-int P] [--aug-rc P] [--aug-deg P] [--lr-backbone F] [--lr-decoder F] [--upres PAIRS] [--up-every K] [--up-w W] [--up-grad G] [--aug-inv P] [--aug-illum P] [--aug-blank P] [--label-smooth L]
    (--aug-int P: with probability P a crop's normalised CT gets a random contrast (x0.75..1.25), brightness (+-0.1), curvature
    (+-0.15 v^2) and gaussian noise (sd 0..0.08): the fragments' DLS, the M1-degraded ESRF boxes and real 9 um scans differ in these)
    (CKPT: dino_guided's torch checkpoint (base dg), tools/wsmextract.py's WSM v2 file (base wsm2: resenc.c's WSM net, a new ink
@@ -1070,6 +1070,19 @@ static int ft_fill(ftfill *F, float *x, float *t, float *m)
     }
     return 0;
 }
+/* --det 1: a batch's bits, printed a step with its exact loss, to compare two runs (the crops' order never depends on the threads) */
+static uint64_t ft_hash(const float *x, const float *t, const float *m, int64_t n)
+{
+    const float *v[3] = {x, t, m};
+    uint64_t h = 1469598103934665603ull;
+    for (int a = 0; a < 3; a++)
+        for (int64_t i = 0; i < n; i++) {
+            uint32_t u;
+            memcpy(&u, v[a] + i, 4);
+            h = (h ^ u) * 1099511628211ull, h ^= h >> 32;
+        }
+    return h;
+}
 static void *ft_producer(void *arg)
 {
     ftfill *F = arg;
@@ -1242,10 +1255,10 @@ static int cmd_upinfer(int argc, char **argv)
 }
 static int cmd_ft(int argc, char **argv)
 {
-    if (argc < 5) return fprintf(stderr, "usage: mega ft CKPT ITEMS.tsv OUTDIR [--side S] [--batch B] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--ckpt-min M] [--seed S]\n"), 2;
+    if (argc < 5) return fprintf(stderr, "usage: mega ft CKPT ITEMS.tsv OUTDIR [--side S] [--batch B] [--steps N] [--lr LR] [--min-lr LR] [--warmup N] [--ckpt-min M] [--seed S] [--det 0|1]\n"), 2;
     const char *ckpt = argv[2], *out = argv[4];
     int64_t S = 192, steps = 20000, warm = 500, until = -1;
-    int B = 1;
+    int B = 1, det = 0;
     double lr0 = 1e-4, lr1 = 1e-6, ckmin = 30, augi = 0, augrc = 0, augdeg = 0, bbm = 0.1, dlm = 0.3, upw = 1, upg = 0.5, augv = 0, augl = 0, augb = 0, lsm = 0, augcr = 0, augcre = 0.5;
     const char *upf = nullptr;
     int upk = 2;
@@ -1276,6 +1289,7 @@ static int cmd_ft(int argc, char **argv)
         else if (!strcmp(a, "--up-w")) upw = atof(v);
         else if (!strcmp(a, "--up-grad")) upg = atof(v);
         else if (!strcmp(a, "--seed")) seed ^= (uint64_t)atoll(v) * 0x2545F4914F6CDD1Dull;
+        else if (!strcmp(a, "--det")) det = atoi(v);
         else return fprintf(stderr, "mega ft: unknown %s\n", a), 2;
     }
     const double tstart = now();
@@ -1487,6 +1501,7 @@ static int cmd_ft(int argc, char **argv)
         free(p), free(g);
         for (int q = 0; q < 3; q++) free(pg[q]), free(gg[q]);
         nt_step_end();
+        if (det) printf("det %lld: crop %016llx loss %a up-res %a\n", (long long)st + 1, doi ? (unsigned long long)ft_hash(x, t, m, B * S * S * S) : 0ull, (double)loss, (double)lossu);
         if (k < 3) {   /* (each program's memory plan: the first step's, then an ink and an up-res one) */
             const nt_mem_info mi = nt_mem_last();
             fprintf(stderr, "mega ft: step %lld (%s) memory: live peak %.2f GB, arena %.2f GB, parameters %.2f GB, budget %.2f GB, host %.2f GB; "
