@@ -11,6 +11,7 @@ typedef struct {
     int join, norm, cross; /* the band (0..255) over which a voxel counts: joining the tiles' phases, the main normal, a sheet's crossing */
     double fold;           /* the main normal's share of the gradients at least, else the crop is dropped as folded */
     int search;            /* the CT's sheet centre: at most this far from the phase's, voxels */
+    int split;             /* 1: a folded crop's sheets over up to four planes, each with the band that lies along it; 0: none of them */
     int snap;              /* 0: the phase's surface as it is */
 } sheets_cfg;
 static inline int sheets_uses(const sheets_cfg *c, int i) { return c->tiles != 4 || !((i >> 2 ^ i >> 1 ^ i) & 1); }
@@ -20,6 +21,7 @@ typedef struct {           /* one WSM tile's outputs on its 2-voxel grid [96^3]:
     const uint8_t *bd, *fg;
 } sheets_tile;
 typedef struct {
+    int fr;                /* the plane: 0, or in a folded crop 1.. */
     int k, area;           /* the turn (within the crop), the mask's pixels */
     float con, shift;      /* median of centre minus gap in the CT; median move from the phase's surface to the CT's sheet centre */
     uint8_t *img;          /* [17][C][C], layer 0 toward the umbilicus, mirrored inward outside the mask */

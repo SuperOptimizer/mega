@@ -850,6 +850,7 @@ int cmd_sheetink(int argc, char **argv)
         else if (!strcmp(argv[i], "--lattice") && m) lattice = argv[++i];
         else if (!strcmp(argv[i], "--only") && m) list = argv[++i];
         else if (!strcmp(argv[i], "--cap") && m) r.cap = atoi(argv[++i]) != 0;
+        else if (!strcmp(argv[i], "--split") && m) r.c.split = atoi(argv[++i]) != 0;
         else if (!strcmp(argv[i], "--tiles") && m) r.c.tiles = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--minarea") && m) r.c.minarea = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fold") && m) r.c.fold = atof(argv[++i]);
@@ -868,7 +869,7 @@ int cmd_sheetink(int argc, char **argv)
     const int even = !strcmp(lattice, "even"), body = !strcmp(lattice, "body");
     if (argc < 6 || !umb || (!even && !body && strcmp(lattice, "cubic")))
         return fprintf(stderr, "usage: mega sheetink WSM.pt.zst READER.pth ZARR|URL OUTDIR --umb Y,X|FILE [--z Z0 Z1] [--slab I/N] [--crop 288] [--step 192] [--lattice cubic|even|body] [--only FILE]\n"
-                               "       [--ink OUT,IN] [--cap 0|1] [--tiles 8|4] [--minarea N] [--band J,N,C] [--fold F] [--search V] [--batch B] [--rtile T] [--jobs N] [--cache DIR] [--source URL] [--allow-mismatch] [--flip]\n"
+                               "       [--ink OUT,IN] [--cap 0|1] [--tiles 8|4] [--minarea N] [--band J,N,C] [--fold F] [--split 0|1] [--search V] [--batch B] [--rtile T] [--jobs N] [--cache DIR] [--source URL] [--allow-mismatch] [--flip]\n"
                                "  the crops' corners on multiples of --step: all of them; even: those whose three multiples sum to an even number; body: all even or all odd\n"
                                "  --umb FILE: \"z y x\" lines or json with \"control_points\", linear in z. --flip: the reader is shown each sheet's layers the other way round (a control: ink should go)\n"
                                "  --rtile: the reader's tile, the crop's square with its mirror image round it (the crop rounded up to 32)\n"), 2;

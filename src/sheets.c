@@ -20,7 +20,7 @@
 #include "mega.h"
 #include "sheets.h"
 
-const sheets_cfg SHEETS_DEFAULT = {.C = 288, .tiles = 8, .minarea = 5000, .join = 100, .norm = 90, .cross = 40, .fold = .6, .search = 6, .snap = 1};
+const sheets_cfg SHEETS_DEFAULT = {.C = 288, .tiles = 8, .minarea = 5000, .join = 100, .norm = 90, .cross = 40, .fold = .6, .search = 6, .snap = 1, .split = 0};
 const char *const SHEETS_WHY[] = {"ok", "empty", "nofield", "noband", "folded"};
 enum { ND = 29, NCAND = 256 };   /* the CT's profile: -14..14 voxels */
 
@@ -29,7 +29,7 @@ struct sheets_work {
     float *F[8];                      /* unused below 193 */
     float *ph, *g3, *t3, *pf;         /* [n^3] the joined phase, smoothed; the phase on the (h, v, u) grid */
     double *acc, *wac;
-    uint8_t *bd, *bf;
+    uint8_t *bd, *bf, *own;           /* own: a folded crop's band voxels by frame (.split) */
     float *a, *b, *d, *e, *S, *line;  /* 2D scratch [C^2], the profile [ND][n^2] */
     float *P, *N, *q0, *q1;
     uint8_t *m, *m0, *m1;
@@ -48,7 +48,7 @@ sheets_work *sheets_work_new(const sheets_cfg *c)
     w->c = *c;
     const size_t C = (size_t)c->C, C2 = C * C, n = C / 2, n3 = n * n * n, nh = (size_t)(2 * (int)(c->C * .8) / 2 + 2);
     w->ph = xm(4 * n3), w->g3 = xm(4 * n3), w->t3 = xm(4 * n3), w->acc = xm(8 * n3), w->wac = xm(8 * n3), w->bd = xm(n3);
-    w->pf = xm(4 * nh * n * n), w->bf = xm(nh * n * n);
+    w->pf = xm(4 * nh * n * n), w->bf = xm(nh * n * n), w->own = c->split ? xm(n3) : nullptr;
     w->a = xm(4 * C2), w->b = xm(4 * C2), w->d = xm(4 * C2), w->e = xm(4 * C2), w->S = xm(4 * ND * n * n), w->line = xm(sizeof(float) * (3 * C + 256));
     w->P = xm(12 * C2), w->N = xm(12 * C2), w->q0 = xm(4 * C2), w->q1 = xm(4 * C2);
     w->m = xm(C2), w->m0 = xm(C2), w->m1 = xm(C2);
@@ -59,7 +59,7 @@ sheets_work *sheets_work_new(const sheets_cfg *c)
 void sheets_work_free(sheets_work *w)
 {
     if (!w) return;
-    free(w->ph), free(w->g3), free(w->t3), free(w->acc), free(w->wac), free(w->bd), free(w->pf), free(w->bf), free(w->a), free(w->b), free(w->d), free(w->e);
+    free(w->ph), free(w->g3), free(w->t3), free(w->acc), free(w->wac), free(w->bd), free(w->pf), free(w->bf), free(w->own), free(w->a), free(w->b), free(w->d), free(w->e);
     free(w->S), free(w->line), free(w->P), free(w->N), free(w->q0), free(w->q1), free(w->m), free(w->m0), free(w->m1), free(w->lab), free(w->st), free(w->ny);
     free(w->nx), free(w->jy), free(w->sel), free(w);
 }
@@ -78,7 +78,7 @@ void sheets_caps(sheet *s, int n, int C)
         float *c = s[i].cap = xm(sizeof(float) * 2 * (size_t)C2);
         for (int64_t k = 0; k < 2 * C2; k++) c[k] = SHEET_NOCAP;
         for (int j = 0; j < n; j++) {
-            if (j == i) continue;
+            if (j == i || s[i].fr != s[j].fr) continue;   /* (a pixel is the same column in one frame only) */
             const sheet *a = s + i, *b = s + j;
             for (int64_t k = 0; k < C2; k++) {
                 if (!a->m[k] || !b->m[k]) continue;
@@ -537,8 +537,166 @@ static int finish(sheets_work *w, const uint8_t *ct, const frame *f, float *h, u
         for (int64_t i = 0; i < C2; i++) o[i] = (uint8_t)fminf(fmaxf(t[w->st[i]] + .5f, 0), 255);
     }
     memcpy(mk, m, (size_t)C2);
-    out->k = k, out->area = area, out->shift = median(w->sel, nm), out->img = img, out->m = mk, out->f = face, out->P = P, out->N = N;
+    out->k = k, out->fr = 0, out->area = area, out->shift = median(w->sel, nm), out->img = img, out->m = mk, out->f = face, out->P = P, out->N = N;
     return 1;
+}
+/* the sheets as heights over the plane of normal nv (toward the umbilicus), appended to *out: the phase in g3, turns from c0, rising along
+   s2 nv; bd the band. 0: the plane lies flat in z, or is outside the crop */
+static void *xmr(void *p, size_t n)
+{
+    p = realloc(p, n);
+    if (!p) fprintf(stderr, "mega sheets: out of memory\n"), exit(1);
+    return p;
+}
+static int plane(sheets_work *w, const uint8_t *ct, const uint8_t *bd, const double nv[3], double c0, double s2, int fr, sheet **out, int *nout)
+{
+    const int C = w->c.C, n = C / 2, MA = w->c.minarea;
+    const int64_t n2 = (int64_t)n * n;
+    double r[3] = {1 - nv[0] * nv[0], -nv[0] * nv[1], -nv[0] * nv[2]};
+    const double rl = sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+    if (rl < .3) return 0;
+    for (int d = 0; d < 3; d++) r[d] /= rl;
+    const double cc[3] = {r[1] * nv[2] - r[2] * nv[1], r[2] * nv[0] - r[0] * nv[2], r[0] * nv[1] - r[1] * nv[0]};
+    frame f;
+    for (int d = 0; d < 3; d++) f.n[d] = (float)nv[d], f.r[d] = (float)r[d], f.c[d] = (float)cc[d];
+    /* the phase and band on the frame's grid: heights 2 voxels apart, every second pixel */
+    const int h0 = -(int)(C * .8), nh = (2 * -h0 + 2) / 2;
+    int64_t ns = 0;
+    for (int i = 0; i < nh; i++) {
+        const float x = (float)(h0 + 2 * i);
+        for (int v = 0; v < n; v++)
+            for (int u = 0; u < n; u++) {
+                const float U = (float)(2 * u + 1 - n), V = (float)(2 * v + 1 - n);
+                float p[3];
+                for (int d = 0; d < 3; d++) p[d] = (f.c[d] * U + f.r[d] * V + ((float)n - .5f) + f.n[d] * x - .5f) / 2;
+                const int64_t q = (i * (int64_t)n + v) * n + u;
+                if (inside(p, 0, n)) {
+                    w->pf[q] = (trif(w->g3, n, p[0], p[1], p[2]) - (float)c0) * (float)s2, w->bf[q] = (uint8_t)tri8(bd, n, p[0], p[1], p[2]);
+                    if (i % 2 == 0 && v % 3 == 0 && u % 3 == 0) w->sel[ns++] = w->pf[q];
+                } else w->pf[q] = 1e9f, w->bf[q] = 0;   /* (outside the crop) */
+            }
+    }
+    if (!ns) return 0;
+    const int klo = (int)ceil(percentile(w->sel, ns, 1)), khi = (int)floor(percentile(w->sel, ns, 99));
+    sheet *S = *out = xmr(*out, sizeof *S * (size_t)(*nout + (khi >= klo ? khi - klo + 1 : 1)));
+    int nsh = *nout;
+    float *h = xm(sizeof(float) * (size_t)((int64_t)C * C)), *hq = xm(sizeof(float) * (size_t)n2), *hm = xm(sizeof(float) * (size_t)n2);
+    uint8_t *mq = xm((size_t)n2);
+    for (int k = klo; k <= khi; k++) {
+        const float fk = (float)k;
+        int64_t c = 0;
+        for (int64_t q = 0; q < n2; q++) {   /* the upward crossing where the band is brightest */
+            int b = w->c.cross, at = -1;
+            for (int i = 0; i + 1 < nh; i++) {
+                const float a0 = w->pf[i * n2 + q], a1 = w->pf[(i + 1) * n2 + q];
+                if (!(a0 <= fk && a1 > fk) || a1 > 1e8f) continue;
+                const int d = w->bf[i * n2 + q] > w->bf[(i + 1) * n2 + q] ? w->bf[i * n2 + q] : w->bf[(i + 1) * n2 + q];
+                if (d > b) b = d, at = i;
+            }
+            mq[q] = at >= 0;
+            if (at >= 0) {
+                const float a0 = w->pf[at * n2 + q] - fk, a1 = w->pf[(at + 1) * n2 + q] - fk;
+                hq[q] = (float)(h0 + 2 * at) + 2 * -a0 / (a1 - a0), w->sel[c++] = hq[q];
+            }
+        }
+        if (c * 4 < MA || !c) continue;
+        const float md = median(w->sel, c);
+        for (int64_t q = 0; q < n2; q++)
+            if (!mq[q]) hq[q] = md;
+        medfilt(hq, hm, n, n, 5);
+        for (int64_t q = 0; q < n2; q++) mq[q] = mq[q] && fabsf(hq[q] - hm[q]) < 3;
+        fillnear(w, hq, mq, n, n, w->q0);
+        upsample(hq, n, h, C, 1, C);
+        for (int y = 0; y < C; y++)
+            for (int x = 0; x < C; x++) w->m[(int64_t)y * C + x] = mq[(int64_t)(y / 2) * n + x / 2];
+        if (finish(w, ct, &f, h, w->m, k, S + nsh)) S[nsh++].fr = fr;
+    }
+    free(h), free(hq), free(hm), free(mq);
+    *nout = nsh;
+    return 1;
+}
+/* a folded crop: up to SHEET_FRAMES planes, each the direction that most of the band left lies within 40 degrees of; every voxel of the band goes to
+   the nearest plane's (own: 1 + its number, 0 none). The gradients are g3's. -> the planes; nv their normals (any sign), gs the band's
+   weighted gradients' sum, at their voxels' mean place */
+enum { SHEET_FRAMES = 4 };
+static int voxdir(const sheets_work *w, int z, int y, int x, double g[3])
+{
+    const int n = w->c.C / 2, c[3] = {z, y, x};
+    const int64_t s[3] = {(int64_t)n * n, n, 1}, i = z * s[0] + y * s[1] + x;
+    double l = 0;
+    for (int d = 0; d < 3; d++) {
+        const int64_t lo = c[d] ? i - s[d] : i, hi = c[d] < n - 1 ? i + s[d] : i;
+        g[d] = (double)(w->g3[hi] - w->g3[lo]) / (double)((hi - lo) / s[d]), l += g[d] * g[d];
+    }
+    l = sqrt(l);
+    if (!(l > 1e-4)) return 0;
+    for (int d = 0; d < 3; d++) g[d] /= l;
+    return 1;
+}
+static int planes(sheets_work *w, double nv[][3], double gs[][3], double at[][3], double sw[])
+{
+    enum { ND0 = 200, ST = 3 };
+    const int n = w->c.C / 2, BN = w->c.norm;
+    const double cone = cos(40 * M_PI / 180);
+    const int m = (n + ST - 1) / ST;
+    float *g = xm(sizeof(float) * 4 * (size_t)m * (size_t)m * (size_t)m);
+    int64_t ng = 0;
+    double all = 0;
+    for (int z = 0; z < n; z += ST)
+        for (int y = 0; y < n; y += ST)
+            for (int x = 0; x < n; x += ST) {
+                const uint8_t b = w->bd[((int64_t)z * n + y) * n + x];
+                double v[3];
+                if (b <= BN || !voxdir(w, z, y, x, v)) continue;
+                for (int d = 0; d < 3; d++) g[4 * ng + d] = (float)v[d];
+                g[4 * ng++ + 3] = b, all += b;
+            }
+    int k = 0;
+    for (; k < SHEET_FRAMES; k++) {
+        double best = 0, v[3] = {0};
+        for (int j = 0; j < ND0; j++) {   /* directions of a half sphere */
+            const double z = (j + .5) / ND0, r = sqrt(1 - z * z), a = j * M_PI * (3 - sqrt(5.)), t[3] = {z, r * cos(a), r * sin(a)};
+            double q = 0;
+            for (int64_t i = 0; i < ng; i++) q += fabs(g[4 * i] * t[0] + g[4 * i + 1] * t[1] + g[4 * i + 2] * t[2]) > cone ? (double)g[4 * i + 3] : 0;
+            if (q > best) best = q, memcpy(v, t, sizeof v);
+        }
+        if (best < .08 * all || best <= 0) break;
+        for (int it = 0; it < 3; it++) {   /* their mean */
+            double u[3] = {0}, l;
+            for (int64_t i = 0; i < ng; i++) {
+                const double c = g[4 * i] * v[0] + g[4 * i + 1] * v[1] + g[4 * i + 2] * v[2];
+                if (fabs(c) > cone)
+                    for (int d = 0; d < 3; d++) u[d] += (c < 0 ? -1 : 1) * (double)g[4 * i + 3] * (double)g[4 * i + d];
+            }
+            l = sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+            for (int d = 0; d < 3 && l > 0; d++) v[d] = u[d] / l;
+        }
+        memcpy(nv[k], v, sizeof v);
+        for (int64_t i = 0; i < ng; i++)
+            if (fabs(g[4 * i] * v[0] + g[4 * i + 1] * v[1] + g[4 * i + 2] * v[2]) > cone) g[4 * i + 3] = 0;
+    }
+    free(g);
+    for (int j = 0; j < k; j++)
+        for (int d = sw[j] = 0; d < 3; d++) gs[j][d] = at[j][d] = 0;
+    for (int z = 0; z < n; z++)
+        for (int y = 0; y < n; y++)
+            for (int x = 0; x < n; x++) {
+                const int64_t i = ((int64_t)z * n + y) * n + x;
+                double v[3], b = .6;   /* (53 degrees at most) */
+                w->own[i] = 0;
+                if (w->bd[i] <= w->c.cross || !voxdir(w, z, y, x, v)) continue;
+                int e = -1;
+                for (int j = 0; j < k; j++) {
+                    const double c = fabs(v[0] * nv[j][0] + v[1] * nv[j][1] + v[2] * nv[j][2]);
+                    if (c > b) b = c, e = j;
+                }
+                if (e < 0) continue;
+                w->own[i] = (uint8_t)(1 + e), b = w->bd[i], sw[e] += b;
+                for (int d = 0; d < 3; d++) gs[e][d] += b * v[d], at[e][d] += b * (2 * (d ? d == 1 ? y : x : z) + 1);
+            }
+    for (int j = 0; j < k; j++)
+        for (int d = 0; d < 3 && sw[j] > 0; d++) at[j][d] /= sw[j];
+    return k;
 }
 int sheets_crop(sheets_work *w, const int64_t o[3], const uint8_t *ct, const sheets_tile t[8], const double umb[2], sheet **out, int *nout, double *coh, double *ali)
 {
@@ -583,74 +741,29 @@ int sheets_crop(sheets_work *w, const int64_t o[3], const uint8_t *ct, const she
     for (int d = 1; d < 3; d++)
         if (J[d * 4] > J[e * 4]) e = d;
     *ali = J[e * 4] / (J[0] + J[4] + J[8]);
-    double nv[3] = {E[e], E[3 + e], E[6 + e]};
-    const double tw[3] = {0, umb[0] - ((double)o[1] + C / 2.), umb[1] - ((double)o[2] + C / 2.)};
-    if (nv[0] * tw[0] + nv[1] * tw[1] + nv[2] * tw[2] < 0)
-        for (int d = 0; d < 3; d++) nv[d] = -nv[d];
-    double r[3] = {1 - nv[0] * nv[0], -nv[0] * nv[1], -nv[0] * nv[2]};
-    const double rl = sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
-    if (rl < .3 || !(*ali >= w->c.fold)) return SHEETS_FOLDED;
-    for (int d = 0; d < 3; d++) r[d] /= rl;
-    const double cc[3] = {r[1] * nv[2] - r[2] * nv[1], r[2] * nv[0] - r[0] * nv[2], r[0] * nv[1] - r[1] * nv[0]};
-    frame f;
-    for (int d = 0; d < 3; d++) f.n[d] = (float)nv[d], f.r[d] = (float)r[d], f.c[d] = (float)cc[d];
-    const double s2 = gs[0] * nv[0] + gs[1] * nv[1] + gs[2] * nv[2] < 0 ? -1 : 1;
-    /* the phase and band on the frame's grid: heights 2 voxels apart, every second pixel */
-    const int h0 = -(int)(C * .8), nh = (2 * -h0 + 2) / 2;
+    const double nm[3] = {E[e], E[3 + e], E[6 + e]};
+    double nv[SHEET_FRAMES][3] = {{nm[0], nm[1], nm[2]}}, G[SHEET_FRAMES][3] = {{gs[0], gs[1], gs[2]}}, at[SHEET_FRAMES][3] = {{C / 2., C / 2., C / 2.}}, wt[SHEET_FRAMES] = {0};
+    const int flat = sqrt(fmax(0, 1 - nm[0] * nm[0])) < .3, fold = flat || !(*ali >= w->c.fold);
+    if (fold && !w->c.split) return SHEETS_FOLDED;
+    const int np = fold ? planes(w, nv, G, at, wt) : 1;
     gauss3(w->ph, w->g3, n, .7, w->t3, w->line);
-    int64_t ns = 0;
-    for (int i = 0; i < nh; i++) {
-        const float x = (float)(h0 + 2 * i);
-        for (int v = 0; v < n; v++)
-            for (int u = 0; u < n; u++) {
-                const float U = (float)(2 * u + 1 - n), V = (float)(2 * v + 1 - n);
-                float p[3];
-                for (int d = 0; d < 3; d++) p[d] = (f.c[d] * U + f.r[d] * V + ((float)n - .5f) + f.n[d] * x - .5f) / 2;
-                const int64_t q = (i * (int64_t)n + v) * n + u;
-                if (inside(p, 0, n)) {
-                    w->pf[q] = (trif(w->g3, n, p[0], p[1], p[2]) - (float)c0) * (float)s2, w->bf[q] = (uint8_t)tri8(w->bd, n, p[0], p[1], p[2]);
-                    if (i % 2 == 0 && v % 3 == 0 && u % 3 == 0) w->sel[ns++] = w->pf[q];
-                } else w->pf[q] = 1e9f, w->bf[q] = 0;   /* (outside the crop) */
-            }
+    uint8_t *bd = fold ? xm((size_t)n3) : w->bd;
+    int any = 0;
+    for (int j = 0; j < np; j++) {
+        const double tw[3] = {0, umb[0] - ((double)o[1] + at[j][1]), umb[1] - ((double)o[2] + at[j][2])};
+        /* toward the umbilicus; of a fold's plane, where the phase rises: it does so toward the scroll's middle along the winding, so the two limbs of
+           a fold keep the sheet's own inner side, which one of them turns outward */
+        const double t = nv[j][0] * tw[0] + nv[j][1] * tw[1] + nv[j][2] * tw[2], g = nv[j][0] * G[j][0] + nv[j][1] * G[j][1] + nv[j][2] * G[j][2];
+        if ((fold && fabs(g) > .7 * wt[j] ? g : t) < 0)
+            for (int d = 0; d < 3; d++) nv[j][d] = -nv[j][d];
+        const double s2 = G[j][0] * nv[j][0] + G[j][1] * nv[j][1] + G[j][2] * nv[j][2] < 0 ? -1 : 1;
+        if (fold)
+            for (int64_t i = 0; i < n3; i++) bd[i] = w->own[i] == 1 + j ? w->bd[i] : 0;
+        any |= plane(w, ct, bd, nv[j], c0, s2, fold ? 1 + j : 0, out, nout);
+        if (getenv("SHEETS_DBG")) fprintf(stderr, "plane %lld %lld %lld | %d/%d fold %d ali %.2f nv %.2f %.2f %.2f s2 %.0f rise %.2f side %.2f sheets %d\n", (long long)o[0], (long long)o[1], (long long)o[2], j, np, fold, *ali, nv[j][0], nv[j][1], nv[j][2], s2, fabs(g) / fmax(wt[j], 1), (nv[j][1] * tw[1] + nv[j][2] * tw[2]) / hypot(tw[1], tw[2]), *nout);
     }
-    if (!ns) return SHEETS_OK;
-    const int klo = (int)ceil(percentile(w->sel, ns, 1)), khi = (int)floor(percentile(w->sel, ns, 99));
-    sheet *S = xm(sizeof *S * (size_t)(khi >= klo ? khi - klo + 1 : 1));
-    int nsh = 0;
-    float *h = xm(sizeof(float) * (size_t)((int64_t)C * C)), *hq = xm(sizeof(float) * (size_t)n2), *hm = xm(sizeof(float) * (size_t)n2);
-    uint8_t *mq = xm((size_t)n2);
-    for (int k = klo; k <= khi; k++) {
-        const float fk = (float)k;
-        int64_t c = 0;
-        for (int64_t q = 0; q < n2; q++) {   /* the upward crossing where the band is brightest */
-            int b = w->c.cross, at = -1;
-            for (int i = 0; i + 1 < nh; i++) {
-                const float a0 = w->pf[i * n2 + q], a1 = w->pf[(i + 1) * n2 + q];
-                if (!(a0 <= fk && a1 > fk) || a1 > 1e8f) continue;
-                const int d = w->bf[i * n2 + q] > w->bf[(i + 1) * n2 + q] ? w->bf[i * n2 + q] : w->bf[(i + 1) * n2 + q];
-                if (d > b) b = d, at = i;
-            }
-            mq[q] = at >= 0;
-            if (at >= 0) {
-                const float a0 = w->pf[at * n2 + q] - fk, a1 = w->pf[(at + 1) * n2 + q] - fk;
-                hq[q] = (float)(h0 + 2 * at) + 2 * -a0 / (a1 - a0), w->sel[c++] = hq[q];
-            }
-        }
-        if (c * 4 < MA || !c) continue;
-        const float md = median(w->sel, c);
-        for (int64_t q = 0; q < n2; q++)
-            if (!mq[q]) hq[q] = md;
-        medfilt(hq, hm, n, n, 5);
-        for (int64_t q = 0; q < n2; q++) mq[q] = mq[q] && fabsf(hq[q] - hm[q]) < 3;
-        fillnear(w, hq, mq, n, n, w->q0);
-        upsample(hq, n, h, C, 1, C);
-        for (int y = 0; y < C; y++)
-            for (int x = 0; x < C; x++) w->m[(int64_t)y * C + x] = mq[(int64_t)(y / 2) * n + x / 2];
-        nsh += finish(w, ct, &f, h, w->m, k, S + nsh);
-    }
-    free(h), free(hq), free(hm), free(mq);
-    *out = S, *nout = nsh;
-    return SHEETS_OK;
+    if (fold) free(bd);
+    return fold && !any ? SHEETS_FOLDED : SHEETS_OK;
 }
 
 /* ---- mega sheets: the crops of a list, their WSM tiles files; what the Python wrote (an .npz a crop) ---- */
@@ -747,14 +860,14 @@ static int geo(const srun *r, const int64_t o[3], const sheet *s, int n)
                     const size_t q = ((size_t)a * (size_t)h + (size_t)y) * (size_t)h + (size_t)x, u = (size_t)a * C2 + (size_t)(2 * y * C + 2 * x);
                     P[q] = s[i].P[u] + (float)o[a], H[q] = half(s[i].N[u]);
                 }
-        snprintf(nm, sizeof nm, "%d_P.npy", s[i].k), npz_add(&z, nm, "<f4", s3, P, 12 * h2);
-        snprintf(nm, sizeof nm, "%d_N.npy", s[i].k), npz_add(&z, nm, "<f2", s3, H, 6 * h2);
-        snprintf(nm, sizeof nm, "%d_m.npy", s[i].k), npz_add(&z, nm, "|b1", s2, s[i].m, C2);
+        snprintf(nm, sizeof nm, "%d_P.npy", s[i].k + 1000 * s[i].fr), npz_add(&z, nm, "<f4", s3, P, 12 * h2);
+        snprintf(nm, sizeof nm, "%d_N.npy", s[i].k + 1000 * s[i].fr), npz_add(&z, nm, "<f2", s3, H, 6 * h2);
+        snprintf(nm, sizeof nm, "%d_m.npy", s[i].k + 1000 * s[i].fr), npz_add(&z, nm, "|b1", s2, s[i].m, C2);
         for (size_t q = 0; q < C2; q++) H[q] = half(s[i].f[q]);
-        snprintf(nm, sizeof nm, "%d_f.npy", s[i].k), npz_add(&z, nm, "<f2", s2, H, 2 * C2);
+        snprintf(nm, sizeof nm, "%d_f.npy", s[i].k + 1000 * s[i].fr), npz_add(&z, nm, "<f2", s2, H, 2 * C2);
         for (int e = 0; e < 2; e++) {   /* how far ink may go from the face: into the sheet (a), toward the umbilicus (b) */
             for (size_t q = 0; q < C2; q++) H[q] = half(s[i].cap[(size_t)e * C2 + q]);
-            snprintf(nm, sizeof nm, "%d_%c.npy", s[i].k, "ab"[e]), npz_add(&z, nm, "<f2", s2, H, 2 * C2);
+            snprintf(nm, sizeof nm, "%d_%c.npy", s[i].k + 1000 * s[i].fr, "ab"[e]), npz_add(&z, nm, "<f2", s2, H, 2 * C2);
         }
     }
     free(P), free(H);
@@ -826,11 +939,13 @@ int cmd_sheets(int argc, char **argv)
         else if (!strcmp(argv[i], "--crop") && i + 1 < argc) r.c.C = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--tiles") && i + 1 < argc) r.c.tiles = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--minarea") && i + 1 < argc) r.c.minarea = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--split") && i + 1 < argc) r.c.split = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--fold") && i + 1 < argc) r.c.fold = atof(argv[++i]);
         else if (!strcmp(argv[i], "--jobs") && i + 1 < argc) jobs = atoi(argv[++i]);
         else return fprintf(stderr, "mega sheets: unknown option %s\n", argv[i]), 2;
     }
     const int C = r.c.C;
-    if (argc < 5 || !lf || r.umb[0] < 0) return fprintf(stderr, "usage: mega sheets TILEDIR ZARR OUT --umb Y,X --list FILE [--crop 288] [--minarea 5000] [--jobs 4]\n"), 2;
+    if (argc < 5 || !lf || r.umb[0] < 0) return fprintf(stderr, "usage: mega sheets TILEDIR ZARR OUT --umb Y,X --list FILE [--crop 288] [--minarea 5000] [--split 0|1] [--fold F] [--jobs 4]\n"), 2;
     if (C < SHEET_TILE || C > 2 * SHEET_TILE || C % 8 || jobs < 1 || jobs > 64) return fprintf(stderr, "mega sheets: --crop 192 to 384, a multiple of 8; --jobs 1 to 64\n"), 2;
     r.td = argv[2], r.out = argv[4];
     char p[1300], ln[512];
@@ -879,7 +994,7 @@ int cmd_sheets(int argc, char **argv)
             const sheet *s = r.r[q].s + i;
             fwrite(s->img, 1, (size_t)SHEET_LAYERS * (size_t)C * (size_t)C, ti);
             fprintf(ix, "%lld\t%lld\t%lld\t%lld\t%d\t%d\t%.1f\t%.2f\tok_coh_%.2f_ali_%.2f\n", (long long)ns++, (long long)r.o[q][0], (long long)r.o[q][1], (long long)r.o[q][2],
-                    s->k, s->area, (double)s->con, (double)s->shift, r.r[q].coh, r.r[q].ali);
+                    s->k + 1000 * s->fr, s->area, (double)s->con, (double)s->shift, r.r[q].coh, r.r[q].ali);
         }
         st[r.r[q].why]++;
         sheets_free(r.r[q].s, r.r[q].n);
