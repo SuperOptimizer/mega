@@ -25,6 +25,11 @@ static double TS_TRACE, TS_END;   /* teacher_step's wall: tracing the graph (beg
 static void teacher_step(const char *ckpt, const float *x, int64_t T, float *out, int async)
 {
     static int loaded;
+    if (getenv("MEGA_INFER_FAKE")) {   /* (tests/stream.sh: no net, no checkpoint; logits that depend on the voxel and its place in the window) */
+        if (!loaded++) fprintf(stderr, "mega: MEGA_INFER_FAKE: no net is run, the output is a test pattern\n");
+        for (int64_t i = 0; i < T * T * T; i++) out[i] = 2.7f * x[i] - 1.3f + 0.013f * (float)(i % T) - 0.017f * (float)(i / T % T) + 0.011f * (float)(i / (T * T));
+        return;
+    }
     const double t0 = now();
     const int warm = loaded;   /* (the first step loads and compiles: not counted) */
     nt_step_begin();
@@ -121,6 +126,7 @@ typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
 } reader;
+static const tc_hooks *TCH;   /* teacher_stream's caller (src/stream.c); nullptr otherwise */
 static void read_window(reader *r, int64_t w, wbuf *b)
 {
     const int64_t T3 = r->T * r->T * r->T;
@@ -131,14 +137,17 @@ static void read_window(reader *r, int64_t w, wbuf *b)
         crop[0] = r->o[0] + r->pos[0][iz], crop[1] = r->o[1] + r->pos[1][iy], crop[2] = r->o[2] + r->pos[2][ix];
     }
     b->w = w, b->skip = 0, b->err = 0;
+    if (TCH && TCH->read(TCH->arg, w, 0)) { b->err = 1; return; }
     if (nt_arr_read(r->a, crop, NT_D_U8, b->u)) {
         fprintf(stderr, "mega: read: %s\n", nt_data_error());
         b->err = 1;
         return;
     }
+    if (TCH && TCH->read(TCH->arg, w, 1)) { b->err = 1; return; }
     int64_t nz = 0;
     for (int64_t i = 0; i < T3; i++) nz += b->u[i] != 0;
     if (nz < T3 / 200) { b->skip = 1; return; }   /* outside the scan's mask (zeros): no papyrus to read */
+    if (TCH && TCH->dry) return;
     if (INFER_LUT) for (int64_t i = 0; i < T3; i++) b->u[i] = INFER_LUT[b->u[i]];
     if (INFER_SS && INFER_FIELD) scanstat_unfield_u8(INFER_SS, INFER_SH0, crop, (int64_t[]){r->T, r->T, r->T}, b->u);
     if (INFER_SS && INFER_SCAN)
@@ -296,7 +305,8 @@ typedef struct {
 static void *ablend_main(void *p)
 {
     const ablend *a = p;
-    if (!a->out) blend_sparse(a->nth, a->g, a->y, a->T, a->pz, a->py, a->px);
+    if (!a->out && TCH) TCH->blend(TCH->arg, a->nth, a->g, a->y, a->pz, a->py, a->px);
+    else if (!a->out) blend_sparse(a->nth, a->g, a->y, a->T, a->pz, a->py, a->px);
     else blend_window(a->nth, a->out, a->wsum, a->g, a->y, a->T, a->n1, a->n2, a->pz, a->py, a->px);
     return nullptr;
 }
@@ -368,7 +378,9 @@ static int64_t teacher_core(const char *ckpt, nt_arr *a, const int64_t o[3], con
             if (serial || pthread_create(&bt, nullptr, ablend_main, &ab)) ablend_main(&ab); \
             else bon = 1; \
         } while (0)
+    const int dry = TCH && TCH->dry;
     for (int64_t w = 0; w < NW && !bad; w++) {
+        if (TCH && *TCH->bad) bad = 1;
         const int s = (int)(w % RB);
         wbuf *b = &r.b[s];
         if (pend.on && pend.s == s) {   /* (masked windows ran the buffers round to the one the step in flight reads: deliver it first) */
@@ -394,13 +406,13 @@ static int64_t teacher_core(const char *ckpt, nt_arr *a, const int64_t o[3], con
                                the others turn over. Syncing here drained the pipeline at every masked window: PHerc0139 w016 skips 99 of 150) */
         } else {
             const int k = (int)(nw % 3);
-            teacher_step(ckpt, b->x, T, yb[k], async);   /* (async: returns once launched; the step before has landed) */
+            if (!dry) teacher_step(ckpt, b->x, T, yb[k], async);   /* (async: returns once launched; the step before has landed) */
             t2 = now();
             if (!nw) tfirst = t2 - t1;
             else tg += t2 - t1;
             nw++;
             if (pend.on) { GIVE_BACK(pend.s); BLEND(pend.k, pend.z, pend.y, pend.x); pend.on = 0; }
-            if (async) pend.on = 1, pend.s = s, pend.k = k, pend.z = wz, pend.y = wy, pend.x = wx;
+            if (async && !dry) pend.on = 1, pend.s = s, pend.k = k, pend.z = wz, pend.y = wy, pend.x = wx;
             else { GIVE_BACK(s); BLEND(k, wz, wy, wx); }
         }
         tq = now(), tb += tq - t2;
@@ -438,6 +450,15 @@ static int64_t teacher_core(const char *ckpt, nt_arr *a, const int64_t o[3], con
 int64_t teacher_region(const char *ckpt, nt_arr *a, const int64_t o[3], const int64_t n[3], int64_t T, double step, float *out)
 {
     return teacher_core(ckpt, a, o, n, T, step, out, nullptr, 0);
+}
+
+/* the windows at wl[0 .. nwl), in order, each one's logits given to h's blend (src/stream.c). Returns the windows run, -1 on failure */
+int64_t teacher_stream(const char *ckpt, nt_arr *a, const int64_t (*wl)[3], int64_t nwl, int64_t T, const tc_hooks *h)
+{
+    TCH = h;
+    const int64_t nw = teacher_core(ckpt, a, nullptr, nullptr, T, 0, nullptr, wl, nwl);
+    TCH = nullptr;
+    return nw;
 }
 
 /* --wins: the windows at the origins wl[0 .. nwl) (array voxels, z y x), blended as teacher_region blends; the output kept only in the

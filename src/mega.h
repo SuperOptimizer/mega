@@ -22,9 +22,26 @@ extern const uint8_t *INFER_LUT;
    the field divided out first; the old checkpoints' harness stays per window by default) */
 
 int qmatch_lut(nt_arr *a, const int64_t o[3], const int64_t n[3], const char *ref, uint8_t lut[256]);
+/* infer.c: the windows wl in order for src/stream.c: read(arg, w, 0) before window w is read and (.., 1) after (nonzero: stop), blend with each window's
+   importance g and logits y (T^3; dry: no net, y meaningless) at z y x, in order, on one thread at a time; *bad set by the caller stops it */
+typedef struct {
+    void (*blend)(void *arg, int nth, const float *g, const float *y, int64_t z, int64_t yy, int64_t x);
+    int (*read)(void *arg, int64_t w, int after);
+    const _Atomic int *bad;
+    int dry;
+    void *arg;
+} tc_hooks;
+int64_t teacher_stream(const char *ckpt, nt_arr *a, const int64_t (*wl)[3], int64_t nwl, int64_t T, const tc_hooks *h);
+int infer_norm_setup(nt_arr *a, const char *path, char *what, size_t n);   /* mega.c */
+int infer_stream(int argc, char **argv);   /* src/stream.c: mega infer --stream */
 /* infer.c: one step of the teacher on x [1][1][T][T][T] host floats, its ink logits into out (the checkpoint, torch or mega ft's .nwc,
    loaded on the first) */
 void teacher_run(const char *ckpt, const float *x, int64_t T, float *out);
+/* mega.c: WSM v2 on a tile, in three steps (mega wsm, mega sheetink) */
+int wsm_tile_in(const uint8_t *u, int64_t S, int vin, float *x, float *fg, uint8_t *f96);
+int wsm_tile_run(const char *ckpt, int64_t S, const float *x, const float *fg, float *bp, float *p96, float *d96, float *q96, float cs[2]);
+void wsm_tile_out(int64_t S, const float *bp, float *p96, const float *d96, const float cs[2], uint8_t *b96, int16_t *p16);
+int cmd_sheetink(int argc, char **argv);   /* src/sheetink.c */
 int cmd_pair(int argc, char **argv);
 int cmd_unet2(int argc, char **argv);   /* src/distill.c */
 int cmd_feed(int argc, char **argv);
