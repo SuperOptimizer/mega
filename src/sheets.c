@@ -65,8 +65,33 @@ void sheets_work_free(sheets_work *w)
 }
 void sheets_free(sheet *s, int n)
 {
-    for (int i = 0; i < n; i++) free(s[i].img), free(s[i].m), free(s[i].f), free(s[i].P), free(s[i].N);
+    for (int i = 0; i < n; i++) free(s[i].img), free(s[i].m), free(s[i].f), free(s[i].cap), free(s[i].P), free(s[i].N);
     free(s);
+}
+
+/* the sheets of a crop are heights over one plane, so two of them meet a pixel's column at about the same place: the distance there is the
+   other's face's, along its own normal */
+void sheets_caps(sheet *s, int n, int C)
+{
+    const int64_t C2 = (int64_t)C * C;
+    for (int i = 0; i < n; i++) {
+        float *c = s[i].cap = xm(sizeof(float) * 2 * (size_t)C2);
+        for (int64_t k = 0; k < 2 * C2; k++) c[k] = SHEET_NOCAP;
+        for (int j = 0; j < n; j++) {
+            if (j == i) continue;
+            const sheet *a = s + i, *b = s + j;
+            for (int64_t k = 0; k < C2; k++) {
+                if (!a->m[k] || !b->m[k]) continue;
+                float d = 0;
+                for (int e = 0; e < 3; e++) {
+                    const int64_t q = e * C2 + k;
+                    d += (b->P[q] + b->N[q] * b->f[k] - a->P[q] - a->N[q] * a->f[k]) * b->N[q];
+                }
+                float *t = d < 0 ? c + k : c + C2 + k;
+                *t = fminf(*t, fabsf(d) / 2);
+            }
+        }
+    }
 }
 
 /* ---- filters ---- */
@@ -727,6 +752,10 @@ static int geo(const srun *r, const int64_t o[3], const sheet *s, int n)
         snprintf(nm, sizeof nm, "%d_m.npy", s[i].k), npz_add(&z, nm, "|b1", s2, s[i].m, C2);
         for (size_t q = 0; q < C2; q++) H[q] = half(s[i].f[q]);
         snprintf(nm, sizeof nm, "%d_f.npy", s[i].k), npz_add(&z, nm, "<f2", s2, H, 2 * C2);
+        for (int e = 0; e < 2; e++) {   /* how far ink may go from the face: into the sheet (a), toward the umbilicus (b) */
+            for (size_t q = 0; q < C2; q++) H[q] = half(s[i].cap[(size_t)e * C2 + q]);
+            snprintf(nm, sizeof nm, "%d_%c.npy", s[i].k, "ab"[e]), npz_add(&z, nm, "<f2", s2, H, 2 * C2);
+        }
     }
     free(P), free(H);
     return npz_end(&z);
@@ -771,6 +800,7 @@ static void *sworker(void *v)
         struct timespec t0, t1;
         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t0);
         if (!bad && !miss) why = sheets_crop(w, o, ct, t, r->umb, &s, &n, &coh, &ali);
+        sheets_caps(s, n, C);
         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t1);
         if (n && geo(r, o, s, n)) bad = 1, fprintf(stderr, "mega sheets: cannot write a crop's geometry\n");
         pthread_mutex_lock(&r->mu);

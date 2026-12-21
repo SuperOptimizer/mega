@@ -75,7 +75,8 @@ typedef struct {
     ink_model *m;
     int64_t RT;         /* the reader's tile side */
     int dir, batch, nw, nc, fake;
-    double out, in;     /* voxels written beyond the inner face toward the umbilicus, and into the sheet */
+    double out, in;     /* voxels written from the inner face into the sheet, and toward the umbilicus */
+    int cap;            /* neither past half way to the crop's next sheet */
     double (*umb)[3];   /* z y x, z rising */
     int numb;
     uint8_t *want;      /* [ng]: a grid place a crop is asked for at */
@@ -291,6 +292,7 @@ static void *sheeter(void *v)
             double u[2], coh, ali;
             umbilicus(r, (double)q->o[0] + cs / 2., u);
             const int why = sheets_crop(wk, q->o, q->ct, st, u, &q->s, &q->n, &coh, &ali);
+            if (r->cap) sheets_caps(q->s, q->n, cs);
             q->why = (int[]){CK_RUN, CK_EMPTY, CK_NOFIELD, CK_NOBAND, CK_FOLDED}[why];
             q->x = xm(sizeof(float) * (size_t)(q->n * tv)), q->y = xm(sizeof(float) * (size_t)(q->n * T2)), q->has = xm((size_t)q->n);
             for (int i = 0; i < q->n; i++) {
@@ -408,7 +410,7 @@ static void put(run *r, const crop *q)
         for (int d = 0; d < nd; d++) {
             const float dd = (float)(d * .5 - r->out);
             for (int64_t k = 0; k < C2; k++) {
-                if (!e->m[k]) continue;
+                if (!e->m[k] || (e->cap && (dd < -e->cap[k] || dd > e->cap[C2 + k]))) continue;
                 const float h = e->f[k] + dd;
                 int64_t c[3];
                 int ok = 1;
@@ -614,9 +616,9 @@ static int config(run *r, const char *zarr, const char *lattice, int64_t step, c
         "{\n  \"format\": \"ink.zarr\",\n  \"value\": \"0 not predicted; v = 1..255: the reader's probability (v - 1) / 254, a weighted mean over crops, not rescaled\",\n"
         "  \"wsm_sha256\": \"%s\",\n  \"reader\": \"ink_9um@reader-v4\",\n  \"reader_sha256\": \"%s\",\n  \"zarr\": \"%s\",\n  \"origin\": [0, 0, 0],\n  \"shape\": [%lld, %lld, %lld],\n"
         "  \"crop\": %lld,\n  \"lattice\": \"%s\",\n  \"step\": %lld,\n  \"crops_only\": \"%s\",\n  \"wsm_tile\": %d,\n  \"wsm_tiles_a_crop\": %d,\n  \"reader_tile\": %lld,\n  \"reader_batch\": %d,\n  \"reader_layers\": \"%s\",\n"
-        "  \"min_area\": %d,\n  \"band_join_normal_cross\": [%d, %d, %d],\n  \"fold\": %g,\n  \"search\": %d,\n  \"ink_out_in\": [%g, %g],\n  \"codec\": \"zstd\",\n  \"prec\": \"%s\",\n  \"prec_set\": \"%s\",\n  \"umbilicus\": [",
+        "  \"min_area\": %d,\n  \"band_join_normal_cross\": [%d, %d, %d],\n  \"fold\": %g,\n  \"search\": %d,\n  \"ink_out_in\": [%g, %g],\n  \"ink_half_way\": %s,\n  \"codec\": \"zstd\",\n  \"prec\": \"%s\",\n  \"prec_set\": \"%s\",\n  \"umbilicus\": [",
         sw, sr, zarr, (long long)s->sh[0], (long long)s->sh[1], (long long)s->sh[2], (long long)s->T, lattice, (long long)step, sl, WS, s->T == WS ? 1 : r->c.tiles, (long long)r->RT, r->batch, r->dir == INK_REVERSE ? "from the outer side in" : "flipped (a control)", r->c.minarea, r->c.join, r->c.norm,
-        r->c.cross, r->c.fold, r->c.search, r->out, r->in, getenv("NWC_PREC") ? getenv("NWC_PREC") : "", getenv("NWC_PREC_SET") ? getenv("NWC_PREC_SET") : "");
+        r->c.cross, r->c.fold, r->c.search, r->out, r->in, r->cap ? "true" : "false", getenv("NWC_PREC") ? getenv("NWC_PREC") : "", getenv("NWC_PREC_SET") ? getenv("NWC_PREC_SET") : "");
     for (int i = 0; i < r->numb && u < (1 << 20) - 200; i++) u += (size_t)snprintf(b + u, (1 << 20) - u, "%s[%g, %g, %g]", i ? ", " : "", r->umb[i][0], r->umb[i][1], r->umb[i][2]);
     for (int k = 0; k < 3; k++) {
         u += (size_t)snprintf(b + u, (1 << 20) - u, "],\n  \"grid_%c\": [", "zyx"[k]);
@@ -687,7 +689,7 @@ int cmd_sheetink(int argc, char **argv)
     const char *cache = nullptr, *source = nullptr, *lattice = "cubic", *list = nullptr, *umb = nullptr;
     int64_t Z0 = 0, Z1 = INT64_MAX, si = 0, sn = 1, step = 192;
     int force = 0;
-    r.c = SHEETS_DEFAULT, r.dir = INK_REVERSE, r.batch = 1, r.nw = 4, r.out = 4, r.in = 1;
+    r.c = SHEETS_DEFAULT, r.dir = INK_REVERSE, r.batch = 1, r.nw = 4, r.out = 4, r.in = 1, r.cap = 0;
     for (int i = 6; i < argc; i++) {
         const int m = i + 1 < argc;
         if (!strcmp(argv[i], "--z") && i + 2 < argc) Z0 = atoll(argv[i + 1]), Z1 = atoll(argv[i + 2]), i += 2;
@@ -697,6 +699,7 @@ int cmd_sheetink(int argc, char **argv)
         else if (!strcmp(argv[i], "--step") && m) step = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--lattice") && m) lattice = argv[++i];
         else if (!strcmp(argv[i], "--only") && m) list = argv[++i];
+        else if (!strcmp(argv[i], "--cap") && m) r.cap = atoi(argv[++i]) != 0;
         else if (!strcmp(argv[i], "--tiles") && m) r.c.tiles = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--minarea") && m) r.c.minarea = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fold") && m) r.c.fold = atof(argv[++i]);
@@ -715,7 +718,7 @@ int cmd_sheetink(int argc, char **argv)
     const int even = !strcmp(lattice, "even"), body = !strcmp(lattice, "body");
     if (argc < 6 || !umb || (!even && !body && strcmp(lattice, "cubic")))
         return fprintf(stderr, "usage: mega sheetink WSM.pt.zst READER.pth ZARR|URL OUTDIR --umb Y,X|FILE [--z Z0 Z1] [--slab I/N] [--crop 288] [--step 192] [--lattice cubic|even|body] [--only FILE]\n"
-                               "       [--ink OUT,IN] [--tiles 8|4] [--minarea N] [--band J,N,C] [--fold F] [--search V] [--batch B] [--rtile T] [--jobs N] [--cache DIR] [--source URL] [--allow-mismatch] [--flip]\n"
+                               "       [--ink OUT,IN] [--cap 0|1] [--tiles 8|4] [--minarea N] [--band J,N,C] [--fold F] [--search V] [--batch B] [--rtile T] [--jobs N] [--cache DIR] [--source URL] [--allow-mismatch] [--flip]\n"
                                "  the crops' corners on multiples of --step: all of them; even: those whose three multiples sum to an even number; body: all even or all odd\n"
                                "  --umb FILE: \"z y x\" lines or json with \"control_points\", linear in z. --flip: the reader is shown each sheet's layers the other way round (a control: ink should go)\n"
                                "  --rtile: the reader's tile, the crop's square with its mirror image round it (the crop rounded up to 32)\n"), 2;
