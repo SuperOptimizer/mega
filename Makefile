@@ -11,7 +11,7 @@ CFLAGS = -static -std=c23 -Wall -Wextra -Wconversion -Werror -O2 -march=native -
 LIBS = -L$(CUDA)/lib64 -L$(EXT)/lib -lcudart -lblosc -lzstd -llz4 -lz -lm -lpthread
 NWCLIB = $(NWC)/build/libnwc.a
 AUG = third_party/augmentations
-SRC = src/resenc.c src/pair.c src/status.c src/feed.c src/infer.c src/diloco.c src/allow.c src/aug2.c src/unet2.c src/distill.c src/ft2.c src/infer2.c src/scanstat.c $(AUG)/src/crush.c $(AUG)/src/deform.c $(AUG)/src/volume.c
+SRC = src/resenc.c src/pair.c src/status.c src/feed.c src/infer.c src/stream.c src/diloco.c src/allow.c src/aug2.c src/unet2.c src/distill.c src/ft2.c src/infer2.c src/scanstat.c $(AUG)/src/crush.c $(AUG)/src/deform.c $(AUG)/src/volume.c
 
 all: $(B)/reserved $(B)/mega $(B)/uw
 
@@ -50,6 +50,11 @@ FORCE:
 
 test: $(B)/reserved
 	sh tests/reserved.sh
+# mega infer --stream (CPU, 5 min); mega-streamtest: mega with the bad timings and the switches that turn the safeguards off (src/stream.c)
+teststream: $(B)/mega $(B)/mega-streamtest
+	sh tests/stream.sh $(B)/mega $(B)/mega-streamtest
+$(B)/mega-streamtest: $(B)/mega
+	$(MCC) $(CFLAGS) -DSTREAM_TEST -DMEGA_SHA='"test"' -DNWC_SHA='"test"' -o $@ src/mega.c $(SRC) $(NWCLIB) $(LIBS)
 
 -include $(B)/*.d
-.PHONY: all test FORCE
+.PHONY: all test teststream FORCE
