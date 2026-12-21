@@ -387,9 +387,31 @@ static int infer_wins(char **argv, nt_arr *a, int64_t T, const char *wf, const c
     free(wl), free(keep), nt_arr_close(a);
     return 0;
 }
+/* the windows' normalisation: MEGA_SCANNORM=1 by the whole scan's papyrus histogram, MEGA_NORM_FIELD=1 its field taken out; else each
+   window's own (net_norm). what: it in words */
+int infer_norm_setup(nt_arr *a, const char *path, char *what, size_t n)
+{
+    static scanstat iss;
+    const char *e1 = getenv("MEGA_SCANNORM");
+    INFER_SCAN = e1 && !strcmp(e1, "1"), INFER_FIELD = scanstat_field_on();
+    snprintf(what, n, "per window");
+    if (!INFER_SCAN && !INFER_FIELD) return 0;
+    if (scanstat_get(a, path, &iss)) return -1;
+    int64_t sh[3];
+    nt_arr_shape(a, sh);
+    INFER_SS = &iss, INFER_SH0 = sh[0];
+    int64_t tn = 0;
+    for (int v = 0; v < 256; v++) tn += iss.h[v];
+    net_norm_hist(iss.h, tn, INFER_SNP);
+    snprintf(what, n, "%s%s (%.6g %.6g %.6g %.6g)", INFER_SCAN ? "whole scan" : "per window", INFER_FIELD ? ", field" : "", INFER_SNP[0], INFER_SNP[1], INFER_SNP[2], INFER_SNP[3]);
+    return 0;
+}
 static int cmd_infer(int argc, char **argv)
 {
-    if (argc < 5) return fprintf(stderr, "usage: mega infer CKPT ZARR OUTDIR [--box Z Y X DZ DY DX] [--tile T] [--step F] [--qmatch REF] [--wins FILE [--keep FILE]]\n"), 2;
+    for (int i = 5; i < argc; i++)
+        if (!strcmp(argv[i], "--stream")) return infer_stream(argc, argv);
+    if (argc < 5) return fprintf(stderr, "usage: mega infer CKPT ZARR OUTDIR [--box Z Y X DZ DY DX] [--tile T] [--step F] [--qmatch REF] [--wins FILE [--keep FILE]]\n"
+                                 "       mega infer CKPT ZARR|URL OUTDIR --stream [--z Z0 Z1] [--slab I/N] [--tile T] [--step F] [--volcomp Q] [--cache DIR] [--dry]   (src/stream.c)\n"), 2;
     nt_arr *a = nt_arr_open(argv[3]);
     if (!a) return fprintf(stderr, "mega: %s: %s\n", argv[3], nt_data_error()), 1;
     int64_t o[3] = {0, 0, 0}, n[3], T = 256;
@@ -411,20 +433,8 @@ static int cmd_infer(int argc, char **argv)
         if (qmatch_lut(a, o, n, qm, lut)) return 1;
         INFER_LUT = lut;
     }
-    static scanstat iss;
-    {
-        const char *e1 = getenv("MEGA_SCANNORM");
-        INFER_SCAN = e1 && !strcmp(e1, "1"), INFER_FIELD = scanstat_field_on();
-        if (INFER_SCAN || INFER_FIELD) {
-            if (scanstat_get(a, argv[3], &iss)) return 1;
-            int64_t sh[3];
-            nt_arr_shape(a, sh);
-            INFER_SS = &iss, INFER_SH0 = sh[0];
-            int64_t tn = 0;
-            for (int v = 0; v < 256; v++) tn += iss.h[v];
-            net_norm_hist(iss.h, tn, INFER_SNP);
-        }
-    }
+    char nmode[256];
+    if (infer_norm_setup(a, argv[3], nmode, sizeof nmode)) return 1;
     if (wf) return infer_wins(argv, a, T, wf, kf);
     const int64_t N = n[0] * n[1] * n[2];
     float *y = malloc(sizeof *y * (size_t)N);

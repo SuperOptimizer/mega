@@ -1,0 +1,142 @@
+#!/bin/sh
+# mega infer --stream against the in-memory path, on synthetic scans and on the CPU: whole, in slabs, a z-range, killed and restarted,
+# over HTTP. The net is a test pattern (MEGA_INFER_FAKE); CKPT=file runs a real checkpoint through one comparison too.
+#   sh tests/stream.sh [build/mega]
+set -u
+M=$(realpath "${1:-build/mega}")
+export MCUDA_BACKEND=cpu
+D=$(mktemp -d "${TMPDIR:-/tmp}/megastream.XXXXXX") || exit 1
+
+trap 'rm -rf "$D"' EXIT
+python3 -I - "$M" "$D" "${CKPT:-}" <<'PY'
+import sys, os, json, subprocess, random, time, threading, http.server, functools, signal, shutil
+M, D, CK = sys.argv[1:4]
+random.seed(5)
+fails = []
+def check(name, ok, why=""):
+    print(("ok    " if ok else "FAIL  ") + name + (": " + why if why and not ok else ""), flush=True)
+    if not ok: fails.append(name)
+def volume(p, sh, ch, sep):          # a noisy cylinder in zeros; chunks all 0 not written
+    os.makedirs(p)
+    json.dump(dict(zarr_format=2, shape=sh, chunks=[ch]*3, dtype="|u1", compressor=None, fill_value=0, order="C", filters=None,
+                   dimension_separator=sep), open(p + "/.zarray", "w"))
+    cy, cx, r = sh[1]*0.42, sh[2]*0.45, min(sh[1:])*0.36
+    noise = random.randbytes(1 << 20).translate(bytes(40 + v*200//255 for v in range(256)))
+    for cz in range(-(-sh[0]//ch)):
+        for y0 in range(-(-sh[1]//ch)):
+            for x0 in range(-(-sh[2]//ch)):
+                b = bytearray(ch**3); any_ = False
+                for z in range(min(ch, sh[0]-cz*ch)):
+                    if (cz*ch + z) % 170 > 150: continue       # empty slices too
+                    for y in range(min(ch, sh[1]-y0*ch)):
+                        d = r*r - (y0*ch + y - cy)**2
+                        if d <= 0: continue
+                        a, e = max(int(cx-d**.5), x0*ch), min(int(cx+d**.5), (x0+1)*ch, sh[2])
+                        if a >= e: continue
+                        k = random.randrange((1 << 20) - ch); any_ = True
+                        o = (z*ch + y)*ch
+                        b[o+a-x0*ch:o+e-x0*ch] = noise[k:k+e-a]
+                if any_:
+                    f = "%s/%d%s%d%s%d" % (p, cz, sep, y0, sep, x0)
+                    os.makedirs(os.path.dirname(f), exist_ok=True)
+                    open(f, "wb").write(b)
+def unz(f): return subprocess.run(["zstd", "-dc", f], check=True, stdout=subprocess.PIPE).stdout
+def run(ck, z, o, *a, fake=True, ok=True, env={}):
+    e = dict(os.environ, **env)
+    if fake: e["MEGA_INFER_FAKE"] = "1"
+    r = subprocess.run([M, "infer", ck, z, o, *a], env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if ok and r.returncode: print(r.stdout.decode()[-1500:])
+    return r
+def ink(o, sh, z0=0, z1=None):       # the zarr as one array (unwritten: 0)
+    z1 = z1 or sh[0]; out = bytearray((z1-z0)*sh[1]*sh[2])
+    for r, _, fs in os.walk(o + "/ink.zarr"):
+        for f in fs:
+            if f.startswith("."): continue
+            cz, cy, cx = map(int, os.path.relpath(r + "/" + f, o + "/ink.zarr").split("/"))
+            b = unz(r + "/" + f); assert len(b) == 128**3
+            for z in range(max(z0, cz*128), min(z1, cz*128+128)):
+                for y in range(cy*128, min(sh[1], cy*128+128)):
+                    n = min(128, sh[2]-cx*128); s = ((z-cz*128)*128 + y-cy*128)*128
+                    d = ((z-z0)*sh[1] + y)*sh[2] + cx*128
+                    out[d:d+n] = b[s:s+n]
+    return bytes(out)
+def maps(o): return [open(o + "/" + f, "rb").read() for f in ("windows.u8", "coverage.u8", "layers.u8")]
+def diff(a, b):
+    n = sum(x != y for x, y in zip(a, b)); return "%d of %d bytes differ" % (n, len(a))
+ck = D + "/ck"; open(ck, "w").write("none")
+for i, (sh, ch, sep, T) in enumerate([([517, 390, 333], 128, "/", 64), ([420, 300, 410], 64, ".", 96)]):
+    z, T, t = "%s/ct%d-9.362um.zarr" % (D, i), str(T), "%s %d" % ("x".join(map(str, sh)), T)
+    volume(z, sh, ch, sep)
+    d = "%s/%d-" % (D, i)
+    run(ck, z, d + "ram", "--tile", T)
+    ref = unz(d + "ram/ink.u8.zst")
+    run(ck, z, d + "st", "--stream", "--tile", T)
+    got = ink(d + "st", sh)
+    check(t + " whole = in memory", got == ref and len(set(ref)) > 100, diff(got, ref))
+    w, c, l = maps(d + "st")
+    J = json.load(open(d + "st/infer.json")); g = [J["grid_" + k] for k in "zyx"]
+    check(t + " layers finished, voxel size", set(l) == {1} and J["voxel_um"] == 9.362 and len(w) == len(g[0])*len(g[1])*len(g[2]))
+    R = [json.load(open(d + "st/" + f)) for f in os.listdir(d + "st") if f.startswith("run-")][0]
+    check(t + " windows run and skipped", (w.count(1), w.count(2), w.count(0)) == (R["windows_run"], R["windows_skipped"], 0) and w.count(2) > 0 and w.count(1) > 0)
+    # coverage: from the windows that ran
+    nc = [-(-s//128) for s in sh]; okc = True
+    ran = [(a, b, e) for iz, a in enumerate(g[0]) for iy, b in enumerate(g[1]) for ix, e in enumerate(g[2]) if w[(iz*len(g[1])+iy)*len(g[2])+ix] == 1]
+    for q in range(len(c)):
+        p = (q//(nc[1]*nc[2]), q//nc[2] % nc[1], q % nc[2])
+        hit = any(all(o < min((k+1)*128, s) and o + int(T) > k*128 for o, k, s in zip(r_, p, sh)) for r_ in ran)
+        wr = os.path.exists(d + "st/ink.zarr/%d/%d/%d" % p)
+        okc = okc and (c[q] != 0) == hit and (c[q] in (2, 3)) == wr
+    check(t + " coverage codes", okc)
+    for n in (2, 3):
+        o = d + "sl%d" % n
+        for k in reversed(range(n)): run(ck, z, o, "--stream", "--tile", T, "--slab", "%d/%d" % (k, n))
+        check(t + " %d slabs = whole" % n, ink(o, sh) == ref and maps(o) == [w, c, l])
+    run(ck, z, d + "zr", "--stream", "--tile", T, "--z", "130", "250")
+    check(t + " z-range = whole there, nothing outside", ink(d + "zr", sh) == bytes(128*sh[1]*sh[2]) + ref[128*sh[1]*sh[2]:256*sh[1]*sh[2]] + bytes((sh[0]-256)*sh[1]*sh[2]))
+    run(ck, z, d + "nz", "--stream", "--tile", T, env={"MEGA_SCANNORM": "1", "MEGA_SCANSTAT_DIR": D}); run(ck, z, d + "nr", "--tile", T, env={"MEGA_SCANNORM": "1", "MEGA_SCANSTAT_DIR": D})
+    n_ = unz(d + "nr/ink.u8.zst")
+    check(t + " whole-scan statistics = in memory", ink(d + "nz", sh) == n_ and n_ != ref)
+    check(t + " another run's directory refused", run(ck, z, d + "st", "--stream", "--tile", T, "--step", "0.5", ok=False).returncode != 0)
+    # killed at random points, then finished
+    o, kills = d + "rs", 0
+    for a in range(60):
+        pr = subprocess.Popen([M, "infer", ck, z, o, "--stream", "--tile", T], env=dict(os.environ, MEGA_INFER_FAKE="1"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try: pr.wait(0.05 + 0.02*a); break
+        except subprocess.TimeoutExpired: pr.kill(); pr.wait(); kills += 1
+    check(t + " killed %d times, then = whole" % kills, kills > 0 and pr.returncode == 0 and ink(o, sh) == ref and maps(o) == [w, c, l])
+    # http: errors now and then; then a server that stops
+    class H(http.server.SimpleHTTPRequestHandler):
+        n = 0; dead = False
+        def log_message(self, *a): pass
+        def do_GET(self):
+            H.n += 1
+            if H.dead or (H.n % 7 == 3 and not self.path.endswith(".zarray") and "999999" not in self.path): return self.send_error(503)
+            super().do_GET()
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(H, directory=D))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    u = "http://127.0.0.1:%d/%s" % (srv.server_port, os.path.basename(z))
+    run(ck, u, d + "ht", "--stream", "--tile", T)
+    left = [f for r, _, fs in os.walk(d + "ht/ct-cache-0-1") for f in fs if f not in (".zarray", "url.txt", "curl.cfg")]
+    check(t + " over HTTP with 503s = in memory, cache emptied", ink(d + "ht", sh) == ref and not left, str(left[:3]))
+    # a server that dies on the way: the run fails, no zeros written for what it could not read; then goes on
+    H.dead = False; H.n = 0; o = d + "hd"; stop = 60
+    get = H.do_GET
+    def dying(self):
+        if H.n > stop: H.dead = True
+        get(self)
+    H.do_GET = dying
+    r = run(ck, u, o, "--stream", "--tile", T, ok=False, env={"MEGA_FETCH_TRIES": "3"})
+    H.do_GET = get; H.dead = False
+    r2 = run(ck, u, o, "--stream", "--tile", T)
+    check(t + " a dying server fails the run, a restart finishes it", r.returncode != 0 and r2.returncode == 0 and ink(o, sh) == ref and maps(o) == [w, c, l])
+    srv.shutdown()
+    run(ck, z, d + "vc", "--stream", "--tile", T, "--volcomp", "1")
+    check(t + " volcomp output reads back", run(ck, d + "vc/ink.zarr", d + "vc2", "--stream", "--tile", T).returncode == 0 and maps(d + "vc") == [w, c, l])
+if CK:
+    sh = [200, 170, 150]; z = D + "/ctn.zarr"; volume(z, sh, 128, "/")
+    run(CK, z, D + "/nram", "--tile", "64", fake=False); run(CK, z, D + "/nst", "--stream", "--tile", "64", fake=False)
+    a, b = unz(D + "/nram/ink.u8.zst"), ink(D + "/nst", sh)
+    check("a real net: whole = in memory", a == b and len(set(a)) > 3, diff(a, b))
+print("stream: " + ("%d checks FAILED" % len(fails) if fails else "all checks pass"))
+sys.exit(bool(fails))
+PY

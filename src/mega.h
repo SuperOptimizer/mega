@@ -22,6 +22,18 @@ extern const uint8_t *INFER_LUT;
    the field divided out first; the old checkpoints' harness stays per window by default) */
 
 int qmatch_lut(nt_arr *a, const int64_t o[3], const int64_t n[3], const char *ref, uint8_t lut[256]);
+/* infer.c: the windows wl in order for src/stream.c: read(arg, w) before window w is read (nonzero: stop), blend with each window's
+   importance g and logits y (T^3; dry: no net, y meaningless) at z y x, in order, on one thread at a time; *bad set by the caller stops it */
+typedef struct {
+    void (*blend)(void *arg, int nth, const float *g, const float *y, int64_t z, int64_t yy, int64_t x);
+    int (*read)(void *arg, int64_t w);
+    const _Atomic int *bad;
+    int dry;
+    void *arg;
+} tc_hooks;
+int64_t teacher_stream(const char *ckpt, nt_arr *a, const int64_t (*wl)[3], int64_t nwl, int64_t T, const tc_hooks *h);
+int infer_norm_setup(nt_arr *a, const char *path, char *what, size_t n);   /* mega.c */
+int infer_stream(int argc, char **argv);   /* src/stream.c: mega infer --stream */
 /* infer.c: one step of the teacher on x [1][1][T][T][T] host floats, its ink logits into out (the checkpoint, torch or mega ft's .nwc,
    loaded on the first) */
 void teacher_run(const char *ckpt, const float *x, int64_t T, float *out);
