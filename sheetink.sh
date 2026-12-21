@@ -1,7 +1,7 @@
 #!/bin/sh
 # sheetink.sh ZARR|URL OUTDIR UMBILICUS [Z0 Z1] [mega sheetink's options]: 3D ink over a scan or a z range of it, on one GPU.
 #   ZARR|URL    one level of a scan of 7 to 10 um (.../scan.zarr/0), a local array or its http(s) address
-#   UMBILICUS   Y,X, or a file of points: "z y x" lines or json "control_points", in that level's voxels
+#   UMBILICUS   Y,X, or a file of points: "z y x" lines or the challenge's umbilicus json, in that level's voxels
 #   VOXEL=9.362 the voxel size in um, when the name does not say (-9.362um-); MODELS=dir holds wsm2-enc.pt.zst and reader-v4.pth
 #   FAST=0      WSM's encoder and the reader in bf16; else both nets are in 8 bits, the reader taking eight sheets of a crop at a time
 # Every crop is at most 2.5 mm a side and is worked on alone; crops meet only in the output's weighted mean (src/sheetink.c). The same command

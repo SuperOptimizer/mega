@@ -44,6 +44,17 @@ everywhere outside a crop leave its ink as it was. The program reads, resumes an
 otherwise, p the reader's probability, not rescaled. Both nets run in 8 bits, a fifth faster than bf16
 (`FAST=0`) and no worse against hand labels or the full-context reading. `make testsheetink` (CPU, 3 minutes).
 
+The umbilicus says which face of a sheet is the inner one, nothing else. Its file is the challenge's own
+(`SCROLL/representations/umbilicus/*.json` in the open-data bucket: `control_points`, each an x, y, z), or, made by hand, a text file of
+one point a line:
+
+    # z y x: the middle of the innermost turn, in the voxels of the level that is read (level 0)
+    9600 5210 5900
+    10100 5180 5940
+
+A point every 500 slices or so, closer where the centre moves; linear between points, flat beyond the first and the last. A point outside
+the scan is refused, one that stands far off both its neighbours is warned of.
+
 ## Reserved-region check
 
     echo "PHerc0139 20250728140407 15000 0 0 15256 256 256" | build/reserved -      # ok

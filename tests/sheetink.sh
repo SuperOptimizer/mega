@@ -93,6 +93,13 @@ for C, G in ((224, 96), (192, 128)):
     o = (96, 192, 176); hv = D + "/hurt.zarr"; volume(hv, (*o, C)); l = D + "/one.txt"; open(l, "w").write("%d %d %d\n" % o)
     run(v, d + "1", *A, "--only", l); run(hv, d + "2", *A, "--only", l); a, b = files(d + "1"), files(d + "2")
     n = [rep(d + k)["sheets"] for k in "12"]
+    if C == 224:   # an umbilicus file as the challenge publishes them, out of order here; one of another scan's voxels
+        P = [[300, uy + 9, ux - 4], [0, uy, ux], [120, uy + 3, ux]]; J = D + "/umb.json"; T = D + "/umb.txt"; F = D + "/far.json"
+        pts = lambda P: dict(control_points=[dict(x=x, y=y, z=z, score=100) for z, y, x in P], metadata=dict(z_grid_spacing=0, total_points=len(P), volume="ct.zarr", voxelsize_um=9.362))
+        json.dump(pts(P), open(J, "w"), indent=1); json.dump(pts(P + [[329, 9 * uy, 9 * ux]]), open(F, "w")); open(T, "w").write("# z y x\n" + "".join("%d %d %d\n" % tuple(q) for q in P))
+        run(v, d + "uj", *A, "--only", l, "--umb", J); run(v, d + "ut", *A, "--only", l, "--umb", T); bad = run(v, d + "uf", *A, "--only", l, "--umb", F, ok=False)
+        check(t + " an umbilicus file: json = text = its points, in order", json.load(open(d + "uj/sheetink.json"))["umbilicus"] == sorted(P) and files(d + "uj") == files(d + "ut"))
+        check(t + " an umbilicus outside the scan refused", bad.returncode != 0 and b"outside the scan" in bad.stdout)
     check(t + " a crop's ink hangs on nothing outside it", a == b and n[0] > 3, "%s sheets; differ: %s" % (n, [k for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)][:5]))
     f = [(z, y, x) for z in range(3) for y in range(4) for x in range(4) if "ink.zarr/%d/%d/%d" % (z, y, x) in a]; out = 0
     for q in f:
