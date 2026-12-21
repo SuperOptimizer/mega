@@ -102,6 +102,25 @@ for C, G in ((224, 96), (192, 128)):
                 lo, hi = (max(0, o[2]-q[2]*128), max(0, min(128, o[2]+C-q[2]*128))) if i else (0, 0)
                 out += any(r_[:lo]) + any(r_[hi:])
     check(t + " and is written nowhere outside it", out == 0)
+    if C > 192:   # a neighbour run first, 32 voxels back, whose WSM tiles this crop takes over: the ink only this crop writes is still its own
+        b = (o[0] - (C - 192), o[1], o[2]); l = D + "/two.txt"; open(l, "w").write("%d %d %d\n%d %d %d\n" % (*b, *o)); S = ["--crop", str(C), "--step", "16", "--only", l]
+        run(v, d + "s1", *S); run(hv, d + "s2", *S); sh1, sh2 = rep(d + "s1"), rep(d + "s2")
+        def own(p):
+            r = bytearray()
+            for z in range(b[0] + C, o[0] + C):
+                for y in range(o[1], o[1] + C):
+                    for cx in range(o[2] // 128, (o[2] + C - 1) // 128 + 1):
+                        q = (z % 128 * 128 + y % 128) * 128
+                        r += chunk(p, z // 128, y // 128, cx)[q + max(0, o[2] - cx * 128):q + min(128, o[2] + C - cx * 128)]
+            return bytes(r)
+        cache = {}
+        def chunk(p, *q):
+            f = p + "/ink.zarr/%d/%d/%d" % q
+            if f not in cache: cache[f] = subprocess.run(["zstd", "-dc", f], stdout=subprocess.PIPE).stdout if os.path.exists(f) else bytes(128**3)
+            return cache[f]
+        w1, w2 = own(d + "s1"), own(d + "s2")
+        check(t + " with tiles reused: a crop's ink hangs on nothing outside it", sh1["tiles_shared"] == sh2["tiles_shared"] == 4 and any(w1) and w1 == w2 and files(d + "s1") != files(d + "s2"),
+              str((sh1["tiles_shared"], sh2["tiles_shared"], sum(map(bool, w1)), w1 == w2)))
 print("sheetink: " + ("%d checks FAILED" % len(fails) if fails else "all checks pass"))
 sys.exit(bool(fails))
 PY
