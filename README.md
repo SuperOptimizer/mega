@@ -15,6 +15,13 @@ trace + JIT neural-net compiler (pinned as the `third_party/nwc` submodule).
     make nwc MCC=...                         # third_party/nwc/build/libnwc.a
     make test
 
+From nothing, on x86-64 Linux with an NVIDIA driver, git, make, cc, curl, tar and bzip2 (two minutes on 8 cores, 0.5 GB):
+
+    git clone --recurse-submodules https://github.com/SuperOptimizer/mega
+    git clone https://github.com/SuperOptimizer/microc && cd microc && git checkout 4046d51   # the mcc third_party/nwc/README.md names
+    sh libc/ext/fetch.sh && make -j8 && make -j8 x64 && make -j8 cuda && make desk-install DEST=$HOME/.local/mcc
+    cd ../mega && make -j8 && ./getmodels.sh                                                  # the nets, 1.3 GB: python3 with torch, zstd
+
 ## Ink over a scan (`mega infer --stream`)
 
     build/mega infer CKPT ZARR_OR_URL OUTDIR --stream                    # the whole scan
