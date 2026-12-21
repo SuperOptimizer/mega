@@ -1,5 +1,21 @@
 # mega2: the new mega model, one 2.4 µm network for every scan (plan)
 
+## Direction (user, 12-20 evening): r9 at 9 um leads; mega2 is a side effort
+The current model (r9: the 142M ResEnc U-Net at 9.4 um, P192) is the prize entry's main line. mega2 continues only to find out why it does not learn ink. Why:
+- The same 20-row recipe from a base with no ink training (wsm2) reaches frag6 k2 .65 in 3000 steps; mega2's S2 pilots stayed near chance on most items.
+- A 3000-step r9 run takes 0.5-1.1 h on a 5060 Ti; a mega2 P512 run of 1000 steps cost $1.2.
+- The prize volumes are 8.64-9.36 um, so mega2's 2.34 um grid is interpolated there.
+
+**Go/no-go: ink distilled from the 2.4 um scans.** Teacher: ink_3d_dino_guided ckpt_78k_fullsup on the 2.4 um scan of the eight registered pairs (`mega pair`: its probability on the 9 um grid). Student rows: the real 9 um scan of the same place. 48 regions of 256^3, 6 a scroll; frag5, frag6 and the development set out. Registration residual in the evaluation box at each region (48 boxes, one a region): p50 .4-1.4 um, p90 at most 2.2 um in any scroll, against a 9 um voxel.
+
+Fixed on 12-20, before any result of these runs:
+- **Arms:** r9's recipe with and without the teacher rows, seeds 8 and 9; same init, steps, crop, learning rate, inference precision and scoring.
+- **Score:** the full-item harness (never the s2eval subset): surface AUC at k 0, matched on CT brightness and papyrus-edge depth.
+- **Go:** frag6 up by at least .02 over the same-seed control in both seeds, and in neither seed frag5 or the development score down by more than .01.
+- **Development score:** the segments of data/devset.tsv have **no ink labels**. The reference is the consensus of three public 2D models (reader-v4, reader-v3, argus-v3): the mean of their within-papyrus ranks over 8 px cells, positive the top 10%, negative the bottom 50%. It measures agreement with those models, not truth, so it can only veto. The prediction is the mean within 1.5 voxels of the CT's inner face. PHerc0211 in the first pass; PHerc1447 (w058 + w060 + w062, one group) only if frag6 and 0211 pass.
+- **Reported beside it, not in the rule:** raw k0 / k2, p4h and the ink9 items; the rank correlation with the consensus and its shifted-map null; a blind look for letter shapes; the change split by scrolls the teacher trained on (0009B 0139 0500P2 0814 0841) and not (0343P 0846A 1451).
+- The teacher's maps are looked at before any training: on its own training scrolls they may be memorised labels.
+
 ## Context
 **Why change the model.**
 - The current mega ink model (resenc, base r9synTod-s8) works at 8/9 µm. There, ink is 1–2 voxels thick, and coarse tokens risk averaging it away.
