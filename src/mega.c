@@ -35,6 +35,7 @@
 #include "nt_data.h"
 #include "resenc.h"
 #include "mega.h"
+#include "sheets.h"
 #include "aug/volume.h"
 #include "aug2.h"
 
@@ -185,6 +186,66 @@ static int cmd_wsmref(int argc, char **argv)
     printf("mega wsmref: %s\n", bad ? "FAIL" : "ok");
     return bad;
 }
+/* a WSM tile's net input from its CT u [S^3]: standardised on its own (vin: on u8 / 255 as villa's infer_volume.py feeds it, std under 1 there,
+   so only the mean comes off), the mask fg, and fg96 (any nonzero voxel in the 2^3); 0: all zero, nothing made */
+int wsm_tile_in(const uint8_t *u, int64_t S, int vin, float *x, float *fg, uint8_t *f96)
+{
+    const int64_t S3 = S * S * S, H = S / 2;
+    int64_t nz = 0;
+    for (int64_t i = 0; i < S3; i++) nz += u[i] != 0;
+    if (!nz) return 0;
+    for (int64_t i = 0; i < S3; i++) fg[i] = u[i] != 0;
+    if (vin) {   /* villa infer_volume.py's input: standardise(u / 255) = (v - mean) / max(std, 1) on the [0, 1] scale */
+        double m = 0, q = 0;
+        for (int64_t i = 0; i < S3; i++) m += u[i] / 255.0;
+        m /= (double)S3;
+        for (int64_t i = 0; i < S3; i++) q += (u[i] / 255.0 - m) * (u[i] / 255.0 - m);
+        const double sd = fmax(sqrt(q / (double)(S3 - 1)), 1.0);
+        float lut[256];
+        for (int c = 0; c < 256; c++) lut[c] = (float)((c / 255.0 - m) / sd);
+        for (int64_t i = 0; i < S3; i++) x[i] = lut[u[i]];
+    } else wsm_norm(u, S3, x);
+    for (int64_t a = 0; a < H; a++)
+        for (int64_t b = 0; b < H; b++)
+            for (int64_t cc = 0; cc < H; cc++) {
+                int any = 0;
+                for (int d = 0; d < 8 && !any; d++) any = u[((2 * a + (d >> 2)) * S + 2 * b + (d >> 1 & 1)) * S + 2 * cc + (d & 1)] != 0;
+                f96[(a * H + b) * H + cc] = (uint8_t)any;
+            }
+    return 1;
+}
+/* one step of WSM v2 (mega_set_base done; the checkpoint loaded on the first) on it: the outputs wsm_tile_out takes, q96 (or null) Q's mean */
+int wsm_tile_run(const char *ckpt, int64_t S, const float *x, const float *fg, float *bp, float *p96, float *d96, float *q96, float cs[2])
+{
+    static int loaded;
+    const int64_t H = S / 2;
+    nt_step_begin();
+    nt h[RESENC_MAXH];
+    resenc_forward(&RESENC_DINO_GUIDED, nt_input(NT_F32, 5, (int64_t[]){1, 1, S, S, S}, x), h);
+    nt fgt = nt_input(NT_F32, 5, (int64_t[]){1, 1, S, S, S}, fg), bd, Q, ph96, dph, phic, ct;
+    mega_wsm_heads(fgt, &bd, &Q, &ph96, &dph, &phic, &ct);
+    if (!loaded) {
+        if (wsm_load_torch(ckpt)) return 1;
+        loaded = 1;
+    }
+    const int k2[3] = {2, 2, 2};
+    nt_out(nt_avg_pool(nt_sigmoid(bd), k2, k2, nullptr), bp), nt_out(ph96, p96), nt_out(dph, d96), nt_out(ct, cs);
+    if (q96) {
+        nt cnt = nt_avg_pool(fgt, k2, k2, nullptr);
+        nt_out(nt_div(nt_avg_pool(nt_mul(Q, fgt), k2, k2, nullptr), nt_max(cnt, nt_full(NT_F32, 5, (int64_t[]){1, 1, H, H, H}, 1e-6))), q96);
+    }
+    nt_step_end();
+    return 0;
+}
+/* p96 the phase in turns (p16 or null: x 2048, clamped to +-15.9 turns), b96 the band as u8 */
+void wsm_tile_out(int64_t S, const float *bp, float *p96, const float *d96, const float cs[2], uint8_t *b96, int16_t *p16)
+{
+    const int64_t H3 = S * S * S / 8;
+    const float c = (float)(atan2(cs[1], cs[0]) / (2 * M_PI));
+    for (int64_t i = 0; i < H3; i++) p96[i] = p96[i] - c + d96[i], b96[i] = (uint8_t)lrintf(fminf(fmaxf(bp[i] * 255, 0), 255));
+    if (p16)
+        for (int64_t i = 0; i < H3; i++) p16[i] = (int16_t)lrintf(fminf(fmaxf(p96[i], -15.9f), 15.9f) * 2048);
+}
 static int64_t (*read_triples(const char *path, int64_t *n))[3];
 /* cmd_wsm's tiles in flight: a thread reads and standardises them, the main thread runs the net, another finishes and writes them, each in
    the tiles' order (one thread did all of it: 0.30 s a tile on a 5060 Ti, 0.24 of them the kernels, vast job 1554) */
@@ -263,27 +324,7 @@ static void *wt_read(void *v)
                         for (int64_t b = 0; b < S; b++)
                             memcpy(u + (size_t)((a * S + b) * S), r->crop + ((size_t)(o[0] + a) * (size_t)r->n[1] + (size_t)(o[1] + b)) * (size_t)r->n[2] + (size_t)o[2], (size_t)S);
                 r->tread += now() - tr;
-                int64_t nz = 0;
-                for (int64_t i = 0; i < S3; i++) nz += u[i] != 0;
-                if (!nz) { r->nskip++; continue; }   /* (the slot stays free) */
-                for (int64_t i = 0; i < S3; i++) s->fg[i] = u[i] != 0;
-                if (r->vin) {   /* villa infer_volume.py's input: standardise(u / 255) = (v - mean) / max(std, 1) on the [0, 1] scale */
-                    double m = 0, q = 0;
-                    for (int64_t i = 0; i < S3; i++) m += u[i] / 255.0;
-                    m /= (double)S3;
-                    for (int64_t i = 0; i < S3; i++) q += (u[i] / 255.0 - m) * (u[i] / 255.0 - m);
-                    const double sd = fmax(sqrt(q / (double)(S3 - 1)), 1.0);
-                    float lut[256];
-                    for (int c = 0; c < 256; c++) lut[c] = (float)((c / 255.0 - m) / sd);
-                    for (int64_t i = 0; i < S3; i++) s->x[i] = lut[u[i]];
-                } else wsm_norm(u, S3, s->x);
-                for (int64_t a = 0; a < H; a++)
-                    for (int64_t b = 0; b < H; b++)
-                        for (int64_t cc = 0; cc < H; cc++) {
-                            int any = 0;
-                            for (int d = 0; d < 8 && !any; d++) any = u[((2 * a + (d >> 2)) * S + 2 * b + (d >> 1 & 1)) * S + 2 * cc + (d & 1)] != 0;
-                            s->f96[(a * H + b) * H + cc] = (uint8_t)any;
-                        }
+                if (!wsm_tile_in(u, S, r->vin, s->x, s->fg, s->f96)) { r->nskip++; continue; }   /* (empty; the slot stays free) */
                 wt_set(r, s, 1), k = (k + 1) % WT_SLOTS;
             }
     if (wt_to(r, &r->s[k], 0)) r->s[k].kind = 2, wt_set(r, &r->s[k], 1);
@@ -299,10 +340,7 @@ static void *wt_write(void *v)
         wt_slot *s = &r->s[k];
         if (!wt_to(r, s, 2) || s->kind == 2) break;
         if (!s->kind) {
-            const float c = (float)(atan2(s->cs[1], s->cs[0]) / (2 * M_PI));
-            for (int64_t i = 0; i < H3; i++) s->p96[i] = s->p96[i] - c + s->d96[i], s->b96[i] = (uint8_t)lrintf(fminf(fmaxf(s->bp[i] * 255, 0), 255));
-            if (r->i16)
-                for (int64_t i = 0; i < H3; i++) q16[i] = (int16_t)lrintf(fminf(fmaxf(s->p96[i], -15.9f), 15.9f) * 2048);
+            wsm_tile_out(r->S, s->bp, s->p96, s->d96, s->cs, s->b96, r->i16 ? q16 : nullptr);
             snprintf(p, sizeof p, "%s/t%07lld.bin", r->dir, (long long)s->idx), snprintf(tmp, sizeof tmp, "%s.tmp", p);
             FILE *o = fopen(tmp, "wb");
             const size_t n = (size_t)H3, ps = r->i16 ? sizeof *q16 : sizeof *s->p96;
@@ -406,7 +444,6 @@ static int cmd_wsm(int argc, char **argv)
         w->bp = malloc(sizeof(float) * (size_t)H3), w->p96 = malloc(sizeof(float) * (size_t)H3), w->d96 = malloc(sizeof(float) * (size_t)H3);
         w->q96 = wq ? malloc(sizeof(float) * 5 * (size_t)H3) : nullptr;
     }
-    int loaded = 0;
     const double t0 = r.t0 = now();
     pthread_t rt, wt;
     if (pthread_create(&rt, nullptr, wt_read, &r)) return fprintf(stderr, "mega wsm: no thread\n"), 1;
@@ -416,22 +453,7 @@ static int cmd_wsm(int argc, char **argv)
         if (!wt_to(&r, w, 1)) break;
         const int kind = w->kind;
         if (!kind) {
-            nt_step_begin();
-            nt h[RESENC_MAXH];
-            resenc_forward(&RESENC_DINO_GUIDED, nt_input(NT_F32, 5, (int64_t[]){1, 1, S, S, S}, w->x), h);
-            nt fgt = nt_input(NT_F32, 5, (int64_t[]){1, 1, S, S, S}, w->fg), bd, Q, ph96, dph, phic, ct;
-            mega_wsm_heads(fgt, &bd, &Q, &ph96, &dph, &phic, &ct);
-            if (!loaded) {
-                if (wsm_load_torch(argv[2])) return 1;
-                loaded = 1;
-            }
-            const int k2[3] = {2, 2, 2};
-            nt_out(nt_avg_pool(nt_sigmoid(bd), k2, k2, nullptr), w->bp), nt_out(ph96, w->p96), nt_out(dph, w->d96), nt_out(ct, w->cs);
-            if (wq) {
-                nt cnt = nt_avg_pool(fgt, k2, k2, nullptr);
-                nt_out(nt_div(nt_avg_pool(nt_mul(Q, fgt), k2, k2, nullptr), nt_max(cnt, nt_full(NT_F32, 5, (int64_t[]){1, 1, H, H, H}, 1e-6))), w->q96);
-            }
-            nt_step_end();
+            if (wsm_tile_run(argv[2], S, w->x, w->fg, w->bp, w->p96, w->d96, wq ? w->q96 : nullptr, w->cs)) return 1;
         }
         wt_set(&r, w, 2);
         if (kind == 2) break;
@@ -1780,6 +1802,8 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "pair")) return cmd_pair(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "feed")) return cmd_feed(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "infer")) return cmd_infer(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "sheetink")) return cmd_sheetink(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "sheets")) return cmd_sheets(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "wsmref")) return cmd_wsmref(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "wsm")) return cmd_wsm(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "upinfer")) return cmd_upinfer(argc, argv);

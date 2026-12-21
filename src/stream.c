@@ -38,6 +38,7 @@
 #include "resenc.h"
 #include "mega.h"
 #include "volcomp.h"
+#include "stream.h"
 #ifndef MEGA_SHA
 #define MEGA_SHA ""
 #endif
@@ -47,7 +48,6 @@
 
 /* a URL's chunk. A window is read only when every chunk under it is READY (in the cache) or ABSENT (the server's word for it), and they
    must still be when it has been read (on_read): a chunk missed any other way would read as zeros, which the net takes for no ink */
-enum { NONE, LOADING, READY, ABSENT, FAILED, REMOVED };
 static const char *const CST[] = {"never asked for", "still loading", "ready", "absent", "failed", "removed"};
 /* build/mega-streamtest only (-DSTREAM_TEST, tests/stream.sh): the timing that broke the first version, and its safeguards off.
    MEGA_TEST_ROW=R: row R takes its chunks only after row R + 1 has (or 3 s), and row R + 1's download starts 1 s after row R's windows
@@ -58,57 +58,7 @@ static int tst(const char *e) { return getenv(e) != nullptr; }
 #else
 static int tst(const char *e) { (void)e; return 0; }
 #endif
-enum { FT = 4, AHEAD = 10 };   /* a URL: rows of windows fetched at once (a curl each), rows ahead of the one being blended */
-enum { BZ = 8, BYX = 64, C = 128, B3 = BZ * BYX * BYX, NTH = 16 };
-static int64_t mn(int64_t a, int64_t b) { return a < b ? a : b; }
-static int64_t mx(int64_t a, int64_t b) { return a > b ? a : b; }
 
-typedef struct {
-    /* the run */
-    char dir[1024];
-    int64_t sh[3], T, ng[3], *pos[3];   /* the array; the tile; the whole array's window grid */
-    int64_t z0, z1, iz0, iz1;           /* this pass: voxels [z0, z1), whole chunks; the window layers [iz0, iz1) that touch it */
-    int64_t nbz, nby, nbx, nc[3];
-    int dry;
-    float vq;                           /* 0: zstd; else volcomp's q */
-    float *g;
-    uint8_t *ran;                       /* [iz1 - iz0][ny][nx] */
-    int64_t cur;                        /* the last window blended, in the pass's order */
-    const int64_t (*wl)[3];
-    /* the sums: tab[bz - z0 / BZ] (made on first touch) [by * nbx + bx] */
-    float ***tab, **fre;
-    int64_t nfre, nblk, pblk;
-    pthread_mutex_t mu;
-    int64_t *front;                     /* per block row by: blocks of z below this are finished */
-    uint8_t **stg;                      /* u8 chunks being filled [cz - z0 / C][cy][cx], and their voxels covered */
-    int32_t *cov;
-    uint8_t *cvc;                       /* coverage codes of this pass's chunks */
-    atomic_llong nstg, pstg, nwrit, bout;
-    int64_t ldone, wdone, stage_iz;     /* chunk layers finished; window layers recorded */
-    int fcov, fwin, flay;
-    atomic_int bad;
-    double tret;
-    /* the fetcher (a URL) */
-    int http, absent;
-    char url[1024], cache[1100], sep;
-    int64_t cch[3], cnc[3];
-    pthread_t fth[FT];
-    int64_t fnext, ftake;               /* the next row to give a thread; the next to take its chunks */
-    uint8_t *fdone;                     /* rows fetched, in any order; frow: all below it */
-    pthread_cond_t fcv;
-    int64_t frow, crow;                 /* rows fetched; the row being blended */
-    uint8_t *st, *gone;                 /* the chunks' states [cz cy cx]; [cz cy] removed */
-    int64_t dbytes, dpeak, nget, bget;
-    int fquit, ttook;
-    _Atomic int64_t asked;              /* the last row a reader asked for */
-    double twait;
-    const uint8_t *lcv;                 /* the layers' thread: the pass's coverage codes, layers finished to lto */
-    int64_t lto;
-    int lquit;
-    pthread_t lth;
-    pthread_cond_t lcond;
-    double tsync;
-} strm;
 
 /* ---- workers: fn(i, arg) for i in [0, n), taken in turn ---- */
 typedef struct { atomic_llong next; int64_t n; void (*fn)(int64_t, void *); void *arg; } pool;
@@ -118,7 +68,7 @@ static void *pool_main(void *p)
     for (int64_t i; (i = atomic_fetch_add(&q->next, 1)) < q->n;) q->fn(i, q->arg);
     return nullptr;
 }
-static void par(int64_t n, int nth, void (*fn)(int64_t, void *), void *arg)
+void par(int64_t n, int nth, void (*fn)(int64_t, void *), void *arg)
 {
     pool q = {.n = n, .fn = fn, .arg = arg};
     pthread_t th[NTH];
@@ -128,7 +78,7 @@ static void par(int64_t n, int nth, void (*fn)(int64_t, void *), void *arg)
     pool_main(&q);
     for (int t = 0; t < nt; t++) pthread_join(th[t], nullptr);
 }
-static int put_file(const char *path, const void *b, size_t n)
+int put_file(const char *path, const void *b, size_t n)
 {
     char tmp[1400];
     /* (a chunk has one writer, and a killed run's half chunk is overwritten by the restart, which does its layer again) */
@@ -341,7 +291,6 @@ static void finish_col(int64_t job, void *arg)
     for (int64_t cz = s->z0 / C; cz * C < s->z1; cz++)
         if (zend_block(s, cz) > f0 && zend_block(s, cz) <= f1 && !s->dry) chunk_done(s, cz, cy, cx);
 }
-static void drop_chunks(strm *s, int64_t A, int64_t B, int64_t Y);
 /* the windows before (iz, iy, 0) are all in: what they alone reach is final (iz = iz1: everything) */
 static void retire(strm *s, int nth, int64_t iz, int64_t iy)
 {
@@ -498,8 +447,7 @@ static char **take(strm *s, const int64_t (*o)[3], int64_t nb, const int64_t n[3
     *mm = m;
     return ks;
 }
-typedef struct { strm *s; int id; } fjob;
-static void *fetch_main(void *arg)
+void *fetch_main(void *arg)
 {
     strm *s = ((fjob *)arg)->s;
     const int id = ((fjob *)arg)->id;
@@ -516,7 +464,15 @@ static void *fetch_main(void *arg)
         while (r < nr && !s->fquit && !s->bad && s->ftake != r && !tst("MEGA_TEST_UNORDERED")) pthread_cond_wait(&s->fcv, &s->mu);
         const int q = r >= nr || s->fquit || s->bad;
         int64_t m = 0;
-        char **ks = q ? nullptr : take(s, (int64_t[][3]){{s->pos[0][s->iz0 + r / s->ng[1]], s->pos[1][r % s->ng[1]], 0}}, 1, (int64_t[]){s->T, s->T, s->sh[2]}, &m);
+        char **ks = nullptr;
+        if (!q && !s->use) ks = take(s, (int64_t[][3]){{s->pos[0][s->iz0 + r / s->ng[1]], s->pos[1][r % s->ng[1]], 0}}, 1, (int64_t[]){s->T, s->T, s->sh[2]}, &m);
+        else if (!q) {   /* the row's windows asked for alone */
+            int64_t (*bx)[3] = malloc(sizeof *bx * (size_t)s->ng[2]), nb = 0;
+            for (int64_t i = r * s->ng[2]; i < (r + 1) * s->ng[2]; i++)
+                if (s->use[i]) memcpy(bx[nb++], s->wl[i], sizeof *bx);
+            if (nb) ks = take(s, bx, nb, (int64_t[]){s->T, s->T, s->T}, &m);
+            free(bx);
+        }
         if (r == tr + 1) s->ttook = 1;
         if (!q) s->ftake = r + 1, pthread_cond_broadcast(&s->fcv);
         pthread_mutex_unlock(&s->mu);
@@ -536,7 +492,7 @@ static void *fetch_main(void *arg)
     }
     return nullptr;
 }
-static int on_read(void *arg, int64_t w, int after)   /* a reader is about to read window w (after: has read it); nonzero: stop */
+int on_read(void *arg, int64_t w, int after)   /* a reader is about to read window w (after: has read it); nonzero: stop */
 {
     strm *s = arg;
     if (!s->http || s->bad) return s->bad;
@@ -564,7 +520,7 @@ static int on_read(void *arg, int64_t w, int after)   /* a reader is about to re
     pthread_mutex_unlock(&s->mu);
     return s->bad;
 }
-static void drop_chunks(strm *s, int64_t A, int64_t B, int64_t Y)
+void drop_chunks(strm *s, int64_t A, int64_t B, int64_t Y)
 {
     if (tst("MEGA_TEST_EARLYDROP") && Y < INT64_MAX) Y += s->T;
     for (int64_t z = 0; z < s->cnc[0] && z * s->cch[0] < B; z++)
@@ -586,7 +542,7 @@ static void drop_chunks(strm *s, int64_t A, int64_t B, int64_t Y)
             }
         }
 }
-static int http_open(strm *s, const char *url)
+int http_open(strm *s, const char *url)
 {
     if (strpbrk(url, "'\"\\ \n") || strpbrk(s->cache, "'\"\\ \n")) return fprintf(stderr, "mega infer: a URL or cache path with quotes or spaces\n"), -1;
     snprintf(s->url, sizeof s->url, "%s", url);
@@ -619,7 +575,7 @@ static int http_open(strm *s, const char *url)
     pclose(f);
     return 0;
 }
-static void http_forget(strm *s)   /* the cache as if empty (a new pass) */
+void http_forget(strm *s)   /* the cache as if empty (a new pass) */
 {
     const int64_t n = s->cnc[0] * s->cnc[1];
     memset(s->gone, 0, (size_t)n);
@@ -669,7 +625,7 @@ static int list_layer(const char *url, char sep, int64_t z, const int64_t cn[3],
     free(b);
     return res;
 }
-static int slurp(const char *cmd_or_path, int cmd, char *b, size_t n)
+int slurp(const char *cmd_or_path, int cmd, char *b, size_t n)
 {
     FILE *f = cmd ? popen(cmd_or_path, "r") : fopen(cmd_or_path, "r");
     if (!f) return -1;
@@ -678,7 +634,7 @@ static int slurp(const char *cmd_or_path, int cmd, char *b, size_t n)
 }
 /* the local zarr's chunks under voxels [z0, z1) against URL's listing: names, and sizes when the two arrays' .zarray agree byte for byte
    (a copy coded otherwise has its own). 0 go on, -1 refuse */
-static int check_copy(nt_arr *a, const char *zarr, const char *url, const int64_t sh[3], int64_t z0, int64_t z1, int force)
+int check_copy(nt_arr *a, const char *zarr, const char *url, const int64_t sh[3], int64_t z0, int64_t z1, int force)
 {
     int64_t ch[3], cn[3];
     char p[1300], js[8192], rj[8192] = "", u[1024] = "";
@@ -782,7 +738,7 @@ static int64_t pass(strm *s, const char *ckpt, nt_arr *a, int64_t c0, int64_t c1
     return nw;
 }
 
-static int sha256(const char *path, char out[65])
+int sha256(const char *path, char out[65])
 {
     char cmd[1400];
     snprintf(out, 65, "unknown");
@@ -837,7 +793,7 @@ static int config(strm *s, const char *ckpt, const char *zarr, double step, cons
     snprintf(p, sizeof p, "%s/ink.zarr/.zarray", s->dir);
     return access(p, R_OK) ? put_file(p, z, (size_t)m) : 0;
 }
-static int open_map(const strm *s, const char *nm, int64_t n)
+int open_map(const strm *s, const char *nm, int64_t n)
 {
     char p[1300];
     snprintf(p, sizeof p, "%s/%s", s->dir, nm);

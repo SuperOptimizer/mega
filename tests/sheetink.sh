@@ -1,0 +1,126 @@
+#!/bin/sh
+# mega sheetink on synthetic scans of round sheets and on the CPU, its nets test patterns (MEGA_INFER_FAKE): the same bytes whole, in slabs,
+# killed and restarted, over HTTP and with any number of threads; a crop's ink hangs on nothing outside it.
+#   sh tests/sheetink.sh [build/mega]
+set -u
+M=$(realpath "${1:-build/mega}")
+export MCUDA_BACKEND=cpu MEGA_INFER_FAKE=1
+D=$(mktemp -d "${TMPDIR:-/tmp}/megasheet.XXXXXX") || exit 1
+trap 'rm -rf "$D"' EXIT
+python3 -I - "$M" "$D" <<'PY'
+import sys, os, json, subprocess, random, threading, http.server, functools, math
+M, D = sys.argv[1:3]
+random.seed(7)
+fails = []
+def check(name, ok, why=""):
+    print(("ok    " if ok else "FAIL  ") + name + (": " + why if why and not ok else ""), flush=True)
+    if not ok: fails.append(name)
+sh, uy, ux = [330, 420, 400], 150, 190
+def value(y, x):   # sheets 14 voxels apart round (uy, ux), 6 thick, soft edges
+    d = math.hypot(y + .5 - uy, x + .5 - ux) / 14; f = abs(d - round(d)) * 14
+    return int(40 + 160 / (1 + math.exp((f - 3) * 2)))
+plane = [bytes(value(y, x) if math.hypot(y - uy, x - ux) < 175 else 0 for x in range(sh[2])) for y in range(sh[1])]
+def volume(p, hurt=None):   # hurt (z y x side): other voxels everywhere outside that crop
+    os.makedirs(p)
+    json.dump(dict(zarr_format=2, shape=sh, chunks=[128]*3, dtype="|u1", compressor=None, fill_value=0, order="C", filters=None, dimension_separator="/"), open(p + "/.zarray", "w"))
+    rnd = random.Random(3); full = []
+    for z in range(sh[0]):
+        nz = rnd.randbytes(sh[1]*sh[2]).translate(bytes(v*24//256 for v in range(256)))
+        full.append([bytes(a + b if a else 0 for a, b in zip(plane[y], nz[y*sh[2]:(y+1)*sh[2]])) for y in range(sh[1])])
+    if hurt:
+        z0, y0, x0, s = hurt
+        for z in range(sh[0]):
+            for y in range(sh[1]):
+                n = rnd.randbytes(sh[2])
+                full[z][y] = n if not (z0 <= z < z0 + s and y0 <= y < y0 + s) else n[:x0] + full[z][y][x0:x0+s] + n[x0+s:]
+    for cz in range(-(-sh[0]//128)):
+        for cy in range(-(-sh[1]//128)):
+            for cx in range(-(-sh[2]//128)):
+                b = bytearray(128**3)
+                for z in range(min(128, sh[0]-cz*128)):
+                    for y in range(min(128, sh[1]-cy*128)):
+                        r = full[cz*128+z][cy*128+y][cx*128:cx*128+128]; o = (z*128+y)*128; b[o:o+len(r)] = r
+                if any(b):
+                    f = "%s/%d/%d/%d" % (p, cz, cy, cx); os.makedirs(os.path.dirname(f), exist_ok=True); open(f, "wb").write(b)
+def cmd(z, o, *a): return [M, "sheetink", "none", "none", z, o, "--umb", "%d,%d" % (uy, ux), "--minarea", "800", *a]
+def run(z, o, *a, ok=True):
+    r = subprocess.run(cmd(z, o, *a), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if ok and r.returncode: print(r.stdout.decode()[-1500:])
+    return r
+def files(o):
+    d = {f: open(o + "/" + f, "rb").read() for f in ("crops.u8", "coverage.u8", "layers.u8")}
+    for r, _, fs in os.walk(o + "/ink.zarr"):
+        for f in fs: d[os.path.relpath(r + "/" + f, o)] = open(r + "/" + f, "rb").read()
+    return d
+def rep(o): return [json.load(open(o + "/" + f)) for f in os.listdir(o) if f.startswith("run-")][0]
+v = D + "/ct.zarr"; volume(v)
+for C, G in ((224, 96), (192, 128)):
+    A = ["--crop", str(C), "--step", str(G)]; t = "crop %d step %d" % (C, G); d = "%s/%d-" % (D, C)
+    r = run(v, d + "w", *A, "--jobs", "6"); ref = files(d + "w"); R = rep(d + "w")
+    print("      ", {k: R[k] for k in ("s", "crops_run", "no_field", "no_band", "folded", "wsm_tiles", "tiles_shared", "sheets", "chunks_written", "voxels_predicted", "sheet_core_s", "sums_peak_gb")})
+    check(t + " finds sheets, no tile left", R["crops_run"] > 4 and R["sheets"] > 20 and R["voxels_predicted"] > 10**6 and b"BUG" not in r.stdout and set(ref["layers.u8"]) == {1})
+    c = ref["coverage.u8"]; nc = [-(-s//128) for s in sh]
+    check(t + " coverage codes", all((c[q] == 2) == ("ink.zarr/%d/%d/%d" % (q//(nc[1]*nc[2]), q//nc[2] % nc[1], q % nc[2]) in ref) for q in range(len(c))))
+    run(v, d + "j", *A, "--jobs", "1"); check(t + " one sheet thread = six", files(d + "j") == ref)
+    for k in (2, 0, 1): run(v, d + "s", *A, "--slab", "%d/3" % k)
+    check(t + " 3 slabs = whole", files(d + "s") == ref)
+    if C != 224: continue
+    kills = 0
+    for a in range(60):
+        pr = subprocess.Popen(cmd(v, d + "k", *A), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try: pr.wait(R["s"] * (.15 + .1*a)); break
+        except subprocess.TimeoutExpired: pr.kill(); pr.wait(); kills += 1
+    check(t + " killed %d times, then = whole" % kills, kills > 1 and pr.returncode == 0 and files(d + "k") == ref)
+    check(t + " another run's directory refused", run(v, d + "w", *A, "--ink", "3,1", ok=False).returncode != 0)
+    class H(http.server.SimpleHTTPRequestHandler):
+        n = 0
+        def log_message(self, *a): pass
+        def do_GET(self):
+            H.n += 1
+            if H.n % 7 == 3 and not self.path.endswith(".zarray") and "999999" not in self.path: return self.send_error(503)
+            super().do_GET()
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(H, directory=D)); threading.Thread(target=srv.serve_forever, daemon=True).start()
+    run("http://127.0.0.1:%d/ct.zarr" % srv.server_port, d + "h", *A)
+    run("http://127.0.0.1:%d/ct.zarr" % srv.server_port, d + "e", *A, "--lattice", "body"); run(v, d + "el", *A, "--lattice", "body"); srv.shutdown()
+    run(v, d + "t4", *A, "--tiles", "4"); q4 = rep(d + "t4")
+    check(t + " four tiles a crop: half the tiles, most of the ink", q4["wsm_tiles"] * 2 == R["wsm_tiles"] and q4["voxels_predicted"] > .8 * R["voxels_predicted"], str((q4["wsm_tiles"], q4["voxels_predicted"], q4["sheets"])))
+    check(t + " body lattice: HTTP = local, other than cubic", files(d + "e") == files(d + "el") != ref and files(d + "e")["crops.u8"].count(6) > 0)
+    left = [f for r_, _, fs in os.walk(d + "h/ct-cache-0-1") for f in fs if f not in (".zarray", "url.txt") and not f.startswith("curl")]
+    check(t + " over HTTP = local, cache emptied", files(d + "h") == ref and not left, str(left[:3]))
+    # one crop, with other voxels everywhere outside it
+    o = (96, 192, 176); hv = D + "/hurt.zarr"; volume(hv, (*o, C)); l = D + "/one.txt"; open(l, "w").write("%d %d %d\n" % o)
+    run(v, d + "1", *A, "--only", l); run(hv, d + "2", *A, "--only", l); a, b = files(d + "1"), files(d + "2")
+    n = [rep(d + k)["sheets"] for k in "12"]
+    check(t + " a crop's ink hangs on nothing outside it", a == b and n[0] > 3, "%s sheets; differ: %s" % (n, [k for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)][:5]))
+    f = [(z, y, x) for z in range(3) for y in range(4) for x in range(4) if "ink.zarr/%d/%d/%d" % (z, y, x) in a]; out = 0
+    for q in f:
+        u = subprocess.run(["zstd", "-dc", d + "1/ink.zarr/%d/%d/%d" % q], stdout=subprocess.PIPE).stdout
+        for z in range(128):
+            for y in range(128):
+                r_ = u[(z*128+y)*128:(z*128+y+1)*128]
+                i = o[0] <= q[0]*128+z < o[0]+C and o[1] <= q[1]*128+y < o[1]+C
+                lo, hi = (max(0, o[2]-q[2]*128), max(0, min(128, o[2]+C-q[2]*128))) if i else (0, 0)
+                out += any(r_[:lo]) + any(r_[hi:])
+    check(t + " and is written nowhere outside it", out == 0)
+    if C > 192:   # a neighbour run first, 32 voxels back, whose WSM tiles this crop takes over: the ink only this crop writes is still its own
+        b = (o[0] - (C - 192), o[1], o[2]); l = D + "/two.txt"; open(l, "w").write("%d %d %d\n%d %d %d\n" % (*b, *o)); S = ["--crop", str(C), "--step", "16", "--only", l]
+        run(v, d + "s1", *S); run(hv, d + "s2", *S); sh1, sh2 = rep(d + "s1"), rep(d + "s2")
+        def own(p):
+            r = bytearray()
+            for z in range(b[0] + C, o[0] + C):
+                for y in range(o[1], o[1] + C):
+                    for cx in range(o[2] // 128, (o[2] + C - 1) // 128 + 1):
+                        q = (z % 128 * 128 + y % 128) * 128
+                        r += chunk(p, z // 128, y // 128, cx)[q + max(0, o[2] - cx * 128):q + min(128, o[2] + C - cx * 128)]
+            return bytes(r)
+        cache = {}
+        def chunk(p, *q):
+            f = p + "/ink.zarr/%d/%d/%d" % q
+            if f not in cache: cache[f] = subprocess.run(["zstd", "-dc", f], stdout=subprocess.PIPE).stdout if os.path.exists(f) else bytes(128**3)
+            return cache[f]
+        w1, w2 = own(d + "s1"), own(d + "s2")
+        check(t + " with tiles reused: a crop's ink hangs on nothing outside it", sh1["tiles_shared"] == sh2["tiles_shared"] == 4 and any(w1) and w1 == w2 and files(d + "s1") != files(d + "s2"),
+              str((sh1["tiles_shared"], sh2["tiles_shared"], sum(map(bool, w1)), w1 == w2)))
+print("sheetink: " + ("%d checks FAILED" % len(fails) if fails else "all checks pass"))
+sys.exit(bool(fails))
+PY

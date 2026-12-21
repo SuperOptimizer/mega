@@ -1,0 +1,23 @@
+#!/bin/sh
+# sheetink.sh ZARR|URL OUTDIR UMBILICUS [Z0 Z1] [mega sheetink's options]: 3D ink over a scan or a z range of it, on one GPU.
+#   ZARR|URL    one level of a scan of 7 to 10 um (.../scan.zarr/0), a local array or its http(s) address
+#   UMBILICUS   Y,X, or a file of points: "z y x" lines or json "control_points", in that level's voxels
+#   VOXEL=9.362 the voxel size in um, when the name does not say (-9.362um-); MODELS=dir holds wsm2-enc.pt.zst and reader-v4.pth
+#   FAST=1      both nets in 8 bits, the reader eight sheets of a crop at a time
+# Every crop is at most 2.5 mm a side and is worked on alone; crops meet only in the output's weighted mean (src/sheetink.c). The same command
+# goes on after an interruption. OUTDIR/ink.zarr: 0 not predicted, else 1 + 254 x the ink's probability.
+set -eu
+[ $# -ge 3 ] || { sed -n '2,9s/^# \{0,1\}//p' "$0"; exit 2; }
+D=$(cd "$(dirname "$0")" && pwd) Z=$1 O=$2 U=$3; shift 3
+case ${1:-} in [0-9]*) set -- --z "$@" ;; esac
+V=${VOXEL:-$(printf %s "$Z" | sed -n 's/.*[-_]\([0-9][0-9.]*\)um.*/\1/p')}
+[ -n "$V" ] || { echo "sheetink.sh: no voxel size in the name: set VOXEL (um)" >&2; exit 2; }
+# the crop: the most that 2.5 mm holds, a multiple of 24; the step leaves the crops 96 voxels in common, as at 8.64 um (288, 192)
+C=$(awk -v v="$V" 'BEGIN { c = int(2500 / v / 24) * 24; if (c > 384) c = 384; print c }')
+[ "$C" -ge 216 ] || { echo "sheetink.sh: voxels of $V um: 2.5 mm hold $C of them, 216 are needed" >&2; exit 2; }
+M=${MODELS:-$D/models}
+for f in wsm2-enc.pt.zst reader-v4.pth; do [ -s "$M/$f" ] || { echo "sheetink.sh: $M/$f is missing (MODELS)" >&2; exit 1; }; done
+if [ "${FAST:-0}" = 1 ]; then export NWC_PREC_SET="$D/data/prec-sheetink-fp8.set"; set -- --batch 8 "$@"
+else export NWC_PREC_SET="$D/data/prec-sheetink.set"; fi
+J=$(nproc); J=$((J > 14 ? 12 : J > 4 ? J - 2 : 2))
+exec "$D/build/mega" sheetink "$M/wsm2-enc.pt.zst" "$M/reader-v4.pth" "$Z" "$O" --umb "$U" --crop "$C" --step $((C - 96)) --jobs "$J" "$@"
