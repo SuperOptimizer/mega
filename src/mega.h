@@ -54,6 +54,9 @@ void feed_resample_u8box(const uint8_t *v, int64_t m, double vum, const double v
 void feed_degrade(float *v, int64_t n, uint64_t *rng, uint8_t *out, float *tmp);
 int cmd_distill(int argc, char **argv);   /* src/distill.c */
 int cmd_ft2(int argc, char **argv);       /* src/ft2.c */
+int cmd_wsmtrain(int argc, char **argv);   /* src/wsmtrain.c: WSM v3 on synthetic blocks, with hints */
+int cmd_wsmc(int argc, char **argv);       /* src/wsmc.c: WSM v3 with hints from the tiles beside */
+void wsm_ckpt2(const char *f);             /* mega.c: a .nwc over the checkpoint wsm_tile_run loads */
 int cmd_ft2test(int argc, char **argv);   /* src/ft2.c: the fixed source box against the box as it is */
 int cmd_infer2(int argc, char **argv);    /* src/infer2.c: the prize-legal pipeline, 9 um cubes -> sr4 -> mega2 -> ink at 9 um */
 int infer2_heads(int argc, char **argv);   /* src/infer2h.c: infer2 --heads, mega2's sheet, Q and phase heads at 2.4 um */

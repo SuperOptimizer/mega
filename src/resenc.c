@@ -519,9 +519,30 @@ int MEGA_NO_INK;   /* wsmb: the forward stops at the backbone (an up-res step) *
 static int W_TOKONLY;   /* (dinovol_tokens: the forward stops at the patch tokens) */
 nt mega_wsm_dec(void);
 /* the last forward's 192^3 decoder features and normed patch tokens (the check) */
+/* WSM v3 at 2.4 um: the CT at 4x a side under the tile, WSM_FINE [B][64][S^3] (each voxel's 4^3 as channels, z y x order), through
+   two conv3 to 32 channels and a 1^3 whose weights start at ZERO, added to the stride-1 features (after stage 0) and, through a second
+   one, to the decoder's last skip (skip0): at step 0 the net is WSM v3 bit for bit. Null: no front end. */
+nt WSM_FINE;
+static nt WSM_FF;
+static nt wfine(nt f)
+{
+    nt y = nt_relu(bconv(f, "fine.c0", 32, 3));
+    return nt_relu(bconv(y, "fine.c1", 32, 3));
+}
+static nt wzero(nt x, const char *pre, int64_t co)   /* 1^3, no bias, weights from zero */
+{
+    return nt_conv(x, P(5, (int64_t[]){co, nt_dim(x, 1), 1, 1, 1}, 0, "%s.weight", pre), nullptr, nullptr, nullptr, 1);
+}
+/* the hint: what is already known of the phase, WSM_HINT [B][4][(S/2)^3]: cos and sin of 2 pi phase, the phase less its mean over 4, the
+   confidence (0: nothing known there, the other three 0 too). A conv3 to 32 channels, then 1^3s from ZERO onto the stride-2 stage and the
+   decoder's skip from it. Null, or whatever it holds before any training: WSM v3 bit for bit (the 1^3s are zero). */
+nt WSM_HINT;
+static nt WSM_HH;
 static nt wsm_forward(nt x, nt *heads)
 {
+    WSM_HH = WSM_HINT && !WPFX[0] ? nt_relu(bconv(WSM_HINT, "hint.c0", 32, 3)) : nullptr;
     const int64_t B = nt_dim(x, 0);
+    WSM_FF = nullptr;
     static const int CH[4] = {32, 64, 128, 256}, ST[4] = {1, 2, 2, 2}, DEP[4] = {1, 2, 2, 1};
     nt h = wconv_norm(x, "backbone.down_projection.stem.convs.0", 32, 3, 1, 1, 1), sk[4];
     for (int s = 0; s < 4; s++) {
@@ -530,6 +551,8 @@ static nt wsm_forward(nt x, nt *heads)
             snprintf(pre, sizeof pre, "backbone.down_projection.stages.%d.blocks.%d", s, b);
             h = wbasic(h, pre, CH[s], b == 0 ? ST[s] : 1);
         }
+        if (!s && WSM_FINE && !WPFX[0]) h = nt_add(h, wzero(WSM_FF = wfine(WSM_FINE), "fine.in", CH[0]));
+        if (s == 1 && WSM_HH) h = nt_add(h, wzero(WSM_HH, "hint.in", CH[1]));
         sk[s] = h;
     }
     h = wconv(h, "backbone.down_projection.final_proj", W_EMB, 1, 1, 1);
@@ -568,8 +591,11 @@ nt mega_wsm_dec(void)
     nt tok = WSM_TOK, x = WSM_X, sk[3] = {WSM_SK0, WSM_SK1, WSM_SK2};
     nt y24 = wblock(wblock(wproj(tok, "decoder.tokens_proj", 256), "decoder.bottom1", 256), "decoder.bottom2", 256);
     nt y48 = wblock(nt_concat(2, (nt[]){wup2(wproj(y24, "decoder.proj_24", 128)), wproj(sk[2], "decoder.skip2_proj", 128)}, 1), "decoder.block_48", 128);
-    nt y96 = wblock(nt_concat(2, (nt[]){wup2(wproj(y48, "decoder.proj_48", 64)), wproj(sk[1], "decoder.skip1_proj", 64)}, 1), "decoder.block_96", 64);
+    nt s1 = wproj(sk[1], "decoder.skip1_proj", 64);
+    if (WSM_HH) s1 = nt_add(s1, wzero(WSM_HH, "hint.skip", 64));
+    nt y96 = wblock(nt_concat(2, (nt[]){wup2(wproj(y48, "decoder.proj_48", 64)), s1}, 1), "decoder.block_96", 64);
     nt s0 = wproj(nt_concat(2, (nt[]){sk[0], x}, 1), "decoder.skip0_proj", 32);
+    if (WSM_FF) s0 = nt_add(s0, wzero(WSM_FF, "fine.skip", 32));
     WSM_Y24 = y24, WSM_Y48 = y48, WSM_Y96 = y96;
     return WSM_FEAT = wblock(nt_concat(2, (nt[]){wup2(wproj(y96, "decoder.proj_96", 32)), s0}, 1), "decoder.block_192", 32);
 }

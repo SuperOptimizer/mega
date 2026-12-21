@@ -16,7 +16,7 @@ LIBS = ["-L" + CUDA + "/lib64", "-L" + EXT + "/lib", "-lcudart", "-lblosc", "-lz
 c_binary(name = "reserved", cc = MCC, onestep = True, srcs = ["tools/reserved.c"],
          copts = ["-std=c23", "-Wall", "-Wextra", "-Wconversion", "-Werror", "-O2", "-g", "-D_GNU_SOURCE"],
          link = ["$cc", "$copts", "$srcs", "-o", "$out"])
-c_binary(name = "mega", cc = MCC, onestep = True, srcs = ["src/mega.c", "src/resenc.c", "src/afv.c", "src/pair.c", "src/status.c", "src/feed.c", "src/infer.c", "src/stream.c", "src/sheets.c", "src/sheetink.c", "src/scanstat.c", "src/diloco.c", "src/allow.c", "src/aug2.c", "src/unet2.c", "src/distill.c", "src/ft2.c", "src/infer2.c", "src/infer2h.c",
+c_binary(name = "mega", cc = MCC, onestep = True, srcs = ["src/mega.c", "src/resenc.c", "src/afv.c", "src/pair.c", "src/status.c", "src/feed.c", "src/infer.c", "src/stream.c", "src/sheets.c", "src/sheetink.c", "src/scanstat.c", "src/diloco.c", "src/allow.c", "src/aug2.c", "src/unet2.c", "src/distill.c", "src/ft2.c", "src/infer2.c", "src/infer2h.c", "src/wsmtrain.c", "src/wsmc.c",
                                          AUG + "/src/crush.c", AUG + "/src/deform.c", AUG + "/src/volume.c"],
          inputs = glob(["src/*.h", AUG + "/include/aug/*.h"]) + [NWCLIB],
          copts = CFLAGS + ["-DMEGA_SHA=\"" + env("MEGA_SHA", "") + "\"", "-DNWC_SHA=\"" + env("NWC_SHA", "") + "\""],

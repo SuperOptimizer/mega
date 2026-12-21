@@ -229,17 +229,50 @@ int wsm_tile_in(const uint8_t *u, int64_t S, int vin, float *x, float *fg, uint8
     return 1;
 }
 /* one step of WSM v2 (mega_set_base done; the checkpoint loaded on the first) on it: the outputs wsm_tile_out takes, q96 (or null) Q's mean */
+extern nt WSM_FINE;   /* resenc.c */
+static nt_arr *WF_ARR;   /* mega wsm --fine: the CT at 4x a side, its box's corner and the tile's */
+static int64_t WF_ORG[3], WF_O[3];
+static const char *WF_CK;   /* --fine-ckpt: a wsmfine checkpoint in place of CKPT (every parameter) */
+/* the 4x CT under a tile as WSM_FINE's channels, standardised by its own nonzero voxels as the tile is */
+static nt wsm_fine_in(int64_t S)
+{
+    static uint8_t *u, *c;
+    const int64_t F = 4 * S, N = F * F * F;
+    if (!u) u = malloc((size_t)N), c = malloc((size_t)N);
+    const int64_t cr[6] = {WF_ORG[0] + 4 * WF_O[0], WF_ORG[1] + 4 * WF_O[1], WF_ORG[2] + 4 * WF_O[2], F, F, F};
+    if (!u || !c || nt_arr_read(WF_ARR, cr, NT_D_U8, u)) return fprintf(stderr, "mega wsm --fine: read: %s\n", nt_data_error()), nullptr;
+    double m = 0, q = 0;
+    int64_t nz = 0, h[256] = {0};
+    for (int64_t i = 0; i < N; i++) h[u[i]]++;
+    for (int v = 1; v < 256; v++) nz += h[v], m += (double)h[v] * v, q += (double)h[v] * v * v;
+    m /= (double)(nz ? nz : 1);
+    const float mu = (float)m, is = (float)(1 / fmax(sqrt(fmax(q / (double)(nz ? nz : 1) - m * m, 0)), 1e-6));
+    for (int64_t z = 0; z < F; z++)
+        for (int64_t y = 0; y < F; y++) {
+            const uint8_t *r = u + (z * F + y) * F;
+            const int64_t ch = (z & 3) * 16 + (y & 3) * 4, at = ((z >> 2) * S + (y >> 2)) * S;
+            for (int64_t x = 0; x < F; x++) c[(ch + (x & 3)) * S * S * S + at + (x >> 2)] = r[x];
+        }
+    nt x = nt_input(NT_U8, 5, (int64_t[]){1, 64, S, S, S}, c);
+    return nt_mul(nt_sub(x, nt_input(NT_F32, 0, nullptr, &mu)), nt_input(NT_F32, 0, nullptr, &is));
+}
+extern nt WSM_HINT;
+const float *WSM_HINTF;   /* mega wsmc: the tile's hint [4][(S/2)^3], or null (resenc.c, WSM_HINT) */
+void wsm_ckpt2(const char *f) { WF_CK = f; }
 static int wsm_tile_go(const char *ckpt, int64_t S, const float *x, const float *fg, float *bp, float *p96, float *d96, float *q96, float cs[2], int wait)
 {
     static int loaded;
     const int64_t H = S / 2;
     nt_step_begin();
     nt h[RESENC_MAXH];
+    if (WF_ARR && !(WSM_FINE = wsm_fine_in(S))) return 1;
+    WSM_HINT = WSM_HINTF ? nt_input(NT_F32, 5, (int64_t[]){1, 4, H, H, H}, WSM_HINTF) : nullptr;
     resenc_forward(&RESENC_DINO_GUIDED, nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, S, S, S}, x), h);
     nt fgt = nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, S, S, S}, fg), bd, Q, ph96, dph, phic, ct;
     mega_wsm_heads(fgt, &bd, &Q, &ph96, &dph, &phic, &ct);
     if (!loaded) {
         if (wsm_load_torch(ckpt)) return 1;
+        if (WF_CK && nt_load(WF_CK)) return fprintf(stderr, "mega wsm: %s: cannot load\n", WF_CK), 1;
         loaded = 1;
     }
     const int k2[3] = {2, 2, 2};
@@ -398,7 +431,7 @@ static void *wt_write(void *v)
 static int cmd_wsm(int argc, char **argv)
 {
     if (argc < 8)
-        return fprintf(stderr, "usage: mega wsm CKPT SRC NZ NY NX OUTDIR [--org Z,Y,X] [--zt A,B] [--side 192] [--overlap 38] [--q] [--villa-in | --nonzero-in] [--list FILE] [--i16]\n"), 2;
+        return fprintf(stderr, "usage: mega wsm CKPT SRC NZ NY NX OUTDIR [--org Z,Y,X] [--zt A,B] [--side 192] [--overlap 38] [--q] [--villa-in | --nonzero-in] [--list FILE] [--i16] [--fine ZARR4 Z,Y,X [--fine-ckpt F]]\n"), 2;
     const int64_t n[3] = {atoll(argv[4]), atoll(argv[5]), atoll(argv[6])};
     int64_t S = 192, ov = 38, org[3] = {0, 0, 0}, za = 0, zb = 1 << 30;
     int wq = 0, vin = WSM_ZSCORE, i16 = 0;
@@ -412,7 +445,13 @@ static int cmd_wsm(int argc, char **argv)
         } else if (!strcmp(argv[i], "--zt") && i + 1 < argc) {
             long long a0, a1;
             if (sscanf(argv[++i], "%lld,%lld", &a0, &a1) == 2) za = a0, zb = a1;
-        } else if (!strcmp(argv[i], "--q")) wq = 1;
+        } else if (!strcmp(argv[i], "--fine") && i + 2 < argc) {   /* the box at 4x a side: a zarr and its corner there, "Z,Y,X" */
+            long long a0, a1, a2;
+            if (!(WF_ARR = nt_arr_open(argv[++i]))) return fprintf(stderr, "mega wsm: cannot open %s: %s\n", argv[i], nt_data_error()), 1;
+            if (sscanf(argv[++i], "%lld,%lld,%lld", &a0, &a1, &a2) != 3) return fprintf(stderr, "mega wsm: --fine ZARR Z,Y,X\n"), 2;
+            WF_ORG[0] = a0, WF_ORG[1] = a1, WF_ORG[2] = a2;
+        } else if (!strcmp(argv[i], "--fine-ckpt") && i + 1 < argc) WF_CK = argv[++i];
+        else if (!strcmp(argv[i], "--q")) wq = 1;
         else if (!strcmp(argv[i], "--villa-in")) vin = WSM_VILLA;
         else if (!strcmp(argv[i], "--nonzero-in")) vin = WSM_NONZERO;
         else if (!strcmp(argv[i], "--i16")) i16 = 1;
@@ -490,6 +529,7 @@ static int cmd_wsm(int argc, char **argv)
         if (!wt_to(&r, w, 1)) break;
         const int kind = w->kind;
         if (!kind) {   /* (a tile's outputs are there once the next one is launched; the slots go on in order, a slot late) */
+            memcpy(WF_O, w->o, sizeof WF_O);
             if (wsm_tile_start(argv[2], S, w->x, w->fg, w->bp, w->p96, w->d96, wq ? w->q96 : nullptr, w->cs)) return 1;
         } else nt_sync();
         if (fly) wt_set(&r, fly, 2);
@@ -2015,6 +2055,8 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "sheetink")) return cmd_sheetink(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "sheets")) return cmd_sheets(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "wsmref")) return cmd_wsmref(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "wsmc")) return cmd_wsmc(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "wsmtrain")) return cmd_wsmtrain(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "afvref")) return cmd_afvref(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "afv")) return cmd_afv(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "wsm")) return cmd_wsm(argc, argv);
