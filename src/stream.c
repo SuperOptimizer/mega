@@ -663,7 +663,7 @@ static int check_copy(nt_arr *a, const char *zarr, const char *url, const int64_
     }
     free(sz);
     if (!listed) {
-        fprintf(stderr, "mega infer: WARNING: %lld of the %lld chunks under this z-range have no file in %s and will be read as no papyrus. %s\n", (long long)nmiss, (long long)tot, zarr,
+        if (nmiss) fprintf(stderr, "mega infer: WARNING: %lld of the %lld chunks under this z-range have no file in %s and will be read as no papyrus. %s\n", (long long)nmiss, (long long)tot, zarr,
                 url ? "--source gives no listing, so an incomplete copy cannot be told from a complete one" : "If the copy could be incomplete, --source URL checks it against the bucket");
         return 0;
     }
