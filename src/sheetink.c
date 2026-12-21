@@ -737,8 +737,11 @@ static int same_or_put(const char *path, const char *b)
 static int config(run *r, const char *zarr, const char *lattice, int64_t step, const char *list)
 {
     strm *s = &r->s;
-    char sw[65] = "fake", sr[65] = "fake", sl[65] = "", p[1300], *b = xm(1 << 20);
+    char sw[65] = "fake", sr[65] = "fake", sl[65] = "", sp[65] = "", ps[400] = "", p[1300], *b = xm(1 << 20);
     if (!r->fake && (sha256(r->wsm, sw) || sha256(r->rdr, sr))) return fprintf(stderr, "mega sheetink: a checkpoint cannot be read\n"), 1;
+    const char *pf = getenv("NWC_PREC_SET"), *pn = pf ? strrchr(pf, '/') : nullptr;
+    if (pf && *pf && !r->fake && sha256(pf, sp)) return fprintf(stderr, "mega sheetink: %s cannot be read\n", pf), 1;
+    if (pf && *pf) snprintf(ps, sizeof ps, "%s sha256 %s", pn ? pn + 1 : pf, sp);   /* (by its bytes: a run may go on in another checkout) */
     if (list && sha256(list, sl)) return fprintf(stderr, "mega sheetink: %s cannot be read\n", list), 1;
     size_t u = (size_t)snprintf(b, 1 << 20,
         "{\n  \"format\": \"ink.zarr\",\n  \"value\": \"0 not predicted; v = 1..255: the reader's probability (v - 1) / 254, a weighted mean over crops, not rescaled\",\n"
@@ -746,7 +749,7 @@ static int config(run *r, const char *zarr, const char *lattice, int64_t step, c
         "  \"crop\": %lld,\n  \"lattice\": \"%s\",\n  \"step\": %lld,\n  \"crops_only\": \"%s\",\n  \"wsm_tile\": %d,\n  \"wsm_tiles_a_crop\": %d,\n  \"reader_tile\": %lld,\n  \"reader_batch\": %d,\n  \"reader_layers\": \"%s\",\n"
         "  \"min_area\": %d,\n  \"band_join_normal_cross\": [%d, %d, %d],\n  \"fold\": %g,\n  \"search\": %d,\n  \"ink_out_in\": [%g, %g],\n  \"ink_half_way\": %s,\n  \"codec\": \"zstd\",\n  \"prec\": \"%s\",\n  \"prec_set\": \"%s\",\n  \"umbilicus\": [",
         sw, sr, zarr, (long long)s->sh[0], (long long)s->sh[1], (long long)s->sh[2], (long long)s->T, lattice, (long long)step, sl, WS, s->T == WS ? 1 : r->c.tiles, (long long)r->RT, r->batch, r->dir == INK_REVERSE ? "from the outer side in" : "flipped (a control)", r->c.minarea, r->c.join, r->c.norm,
-        r->c.cross, r->c.fold, r->c.search, r->out, r->in, r->cap ? "true" : "false", getenv("NWC_PREC") ? getenv("NWC_PREC") : "", getenv("NWC_PREC_SET") ? getenv("NWC_PREC_SET") : "");
+        r->c.cross, r->c.fold, r->c.search, r->out, r->in, r->cap ? "true" : "false", getenv("NWC_PREC") ? getenv("NWC_PREC") : "", ps);
     for (int i = 0; i < r->numb && u < (1 << 20) - 200; i++) u += (size_t)snprintf(b + u, (1 << 20) - u, "%s[%g, %g, %g]", i ? ", " : "", r->umb[i][0], r->umb[i][1], r->umb[i][2]);
     for (int k = 0; k < 3; k++) {
         u += (size_t)snprintf(b + u, (1 << 20) - u, "],\n  \"grid_%c\": [", "zyx"[k]);
