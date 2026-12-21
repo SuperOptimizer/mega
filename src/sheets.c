@@ -36,6 +36,7 @@ struct sheets_work {
     uint8_t *m, *m0, *m1;
     int *lab, *st, *ny, *nx, *jy;
     float *sel;
+    uint8_t *cv;                      /* the crop's other version (.sharp), [C^3] */
 };
 static void *xm(size_t n)
 {
@@ -62,7 +63,7 @@ void sheets_work_free(sheets_work *w)
     if (!w) return;
     free(w->ph), free(w->g3), free(w->t3), free(w->acc), free(w->wac), free(w->bd), free(w->pf), free(w->bf), free(w->own), free(w->a), free(w->b), free(w->d), free(w->e);
     free(w->S), free(w->line), free(w->P), free(w->N), free(w->q0), free(w->q1), free(w->m), free(w->m0), free(w->m1), free(w->lab), free(w->st), free(w->ny);
-    free(w->nx), free(w->jy), free(w->sel), free(w);
+    free(w->nx), free(w->jy), free(w->sel), free(w->cv), free(w);
 }
 void sheets_free(sheet *s, int n)
 {
@@ -531,10 +532,11 @@ static int finish(sheets_work *w, const uint8_t *ct, const frame *f, float *h, u
             w->st[i] = m[(int64_t)a * C + b] ? a * C + b : w->ny[i] * C + w->nx[i];
         }
     const float hi = (float)(C - 1);
+    const uint8_t *cl = w->cv ? w->cv : ct;
     for (int q = 0; q < L; q++) {
         const float d = (float)(L / 2 - q);
         for (int64_t i = 0; i < C2; i++)
-            if (m[i]) t[i] = tri8(ct, C, fminf(fmaxf(P[i] + N[i] * d, 0), hi), fminf(fmaxf(P[C2 + i] + N[C2 + i] * d, 0), hi), fminf(fmaxf(P[2 * C2 + i] + N[2 * C2 + i] * d, 0), hi));
+            if (m[i]) t[i] = tri8(cl, C, fminf(fmaxf(P[i] + N[i] * d, 0), hi), fminf(fmaxf(P[C2 + i] + N[C2 + i] * d, 0), hi), fminf(fmaxf(P[2 * C2 + i] + N[2 * C2 + i] * d, 0), hi));
         uint8_t *o = img + q * C2;
         for (int64_t i = 0; i < C2; i++) o[i] = (uint8_t)fminf(fmaxf(t[w->st[i]] + .5f, 0), 255);
     }
@@ -700,6 +702,35 @@ static int planes(sheets_work *w, double nv[][3], double gs[][3], double at[][3]
         for (int d = 0; d < 3 && sw[j] > 0; d++) at[j][d] /= sw[j];
     return k;
 }
+/* w->cv: v + sharp (v - g), g the mean of the crop's nonzero voxels round it by a gaussian of 1 voxel; a zero stays zero, no other becomes one */
+static void version(sheets_work *w, const uint8_t *ct)
+{
+    enum { R = 3 };
+    const int C = w->c.C;
+    const int64_t C2 = (int64_t)C * C, C3 = C2 * C, st[3] = {1, C, C2};
+    float k[R + 1], *a = xm(4 * (size_t)C3), *b = xm(4 * (size_t)C3), *t = xm(4 * (size_t)C3);
+    for (int i = 0; i <= R; i++) k[i] = expf(-.5f * (float)(i * i));
+    for (int64_t i = 0; i < C3; i++) a[i] = ct[i], b[i] = ct[i] != 0;
+    for (int h = 0; h < 2; h++) {
+        float *p = h ? b : a, *q = t;
+        for (int d = 0; d < 3; d++) {
+            for (int64_t i = 0; i < C3; i++) {
+                const int c = (int)(i / st[d] % C);
+                float s = k[0] * p[i];
+                for (int r = 1; r <= R; r++) s += k[r] * ((c >= r ? p[i - r * st[d]] : 0) + (c + r < C ? p[i + r * st[d]] : 0));
+                q[i] = s;
+            }
+            float *x = p;
+            p = q, q = x;
+        }
+        if (h) b = p, t = q;
+        else a = p, t = q;
+    }
+    if (!w->cv) w->cv = xm((size_t)C3);
+    const float S = (float)w->c.sharp;
+    for (int64_t i = 0; i < C3; i++) w->cv[i] = ct[i] ? (uint8_t)fminf(fmaxf((float)ct[i] + S * ((float)ct[i] - a[i] / b[i]) + .5f, 1), 255) : 0;
+    free(a), free(b), free(t);
+}
 int sheets_crop(sheets_work *w, const int64_t o[3], const uint8_t *ct, const sheets_tile t[8], const double umb[2], sheet **out, int *nout, double *coh, double *ali)
 {
     const int C = w->c.C, n = C / 2, MA = w->c.minarea;
@@ -709,6 +740,7 @@ int sheets_crop(sheets_work *w, const int64_t o[3], const uint8_t *ct, const she
     for (int64_t i = 0; i < C3; i++) nz += ct[i] != 0;
     if ((double)nz < .05 * (double)C3) return SHEETS_EMPTY;
     if (!join(w, t)) return SHEETS_NOFIELD;
+    if (w->c.sharp != 0) version(w, ct);
     /* the band's mean phase; the main normal: the first axis of the gradients' directions */
     const int BN = w->c.norm;
     int64_t nb = 0;

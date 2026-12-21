@@ -102,7 +102,7 @@ for C, G in ((224, 96), (192, 128)):
     X = [*A, "--only", l, "--turn", "1"]; run(v, d + "r1", *X); run(hv, d + "r2", *X); r1, r2 = files(d + "r1"), files(d + "r2")
     check(t + " turned to the fibres: the same voxels, other ink, nothing from outside the crop", r1 == r2 != a and rep(d + "r1")["voxels_predicted"] == rep(d + "1")["voxels_predicted"])
     run(v, d + "r3", *A, "--only", l, "--turn", "1", "--turn-from", "46,0"); check(t + " a crop under the limits is read as without --turn: the same bytes", files(d + "r3") == a)
-    for k, X in (("d", ["--deep", "4"]), ("dt", ["--deep", "4", "--turn", "1"])):
+    for k, X in (("d", ["--deep", "4"]), ("dt", ["--deep", "4", "--turn", "1"]), ("sp", ["--sharp", "1"]), ("sm", ["--sharp", "-1"])):
         run(v, d + k + "1", *A, "--only", l, *X); run(hv, d + k + "2", *A, "--only", l, *X); r2 = files(d + k + "1")
         check(t + " " + " ".join(X) + ": the same voxels, other ink, nothing from outside the crop", r2 == files(d + k + "2") and r2 not in (a, r1) and rep(d + k + "1")["voxels_predicted"] == rep(d + "1")["voxels_predicted"])
     if C == 224:   # an umbilicus file as the challenge publishes them, out of order here; one of another scan's voxels
