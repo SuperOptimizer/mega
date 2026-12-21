@@ -925,7 +925,7 @@ int cmd_sheetink(int argc, char **argv)
     const char *cache = nullptr, *source = nullptr, *lattice = "cubic", *list = nullptr, *umb = nullptr;
     int64_t Z0 = 0, Z1 = INT64_MAX, si = 0, sn = 1, step = 192;
     int force = 0;
-    r.c = SHEETS_DEFAULT, r.dir = INK_REVERSE, r.batch = 1, r.nw = 4, r.out = 4, r.in = 4, r.cap = 1, r.wsmin = WSM_VILLA;
+    r.c = SHEETS_DEFAULT, r.dir = INK_REVERSE, r.batch = 1, r.nw = 4, r.out = 4, r.in = 4, r.cap = 1, r.wsmin = WSM_VILLA, r.turn = 1, r.tdeg = 30, r.tstr = .05;
     for (int i = 6; i < argc; i++) {
         const int m = i + 1 < argc;
         if (!strcmp(argv[i], "--z") && i + 2 < argc) Z0 = atoll(argv[i + 1]), Z1 = atoll(argv[i + 2]), i += 2;
@@ -962,13 +962,14 @@ int cmd_sheetink(int argc, char **argv)
     const int even = !strcmp(lattice, "even"), body = !strcmp(lattice, "body");
     if (argc < 6 || !umb || (!even && !body && strcmp(lattice, "cubic")))
         return fprintf(stderr, "usage: mega sheetink WSM.pt.zst READER.pth ZARR|URL OUTDIR --umb Y,X|FILE [--z Z0 Z1] [--slab I/N] [--crop 288] [--step 192] [--lattice cubic|even|body] [--only FILE]\n"
-                               "       [--ink OUT,IN] [--cap 0|1] [--tiles 8|4] [--wsm-in villa|zscore|nonzero] [--minarea N] [--band J,N,C] [--fold F] [--split 1|0] [--sheets 0|1] [--turn 0|1] [--turn-from DEG,STRENGTH] [--search V] [--batch B] [--rtile T] [--jobs N] [--cache DIR] [--source URL] [--allow-mismatch] [--flip]\n"
+                               "       [--ink OUT,IN] [--cap 0|1] [--tiles 8|4] [--wsm-in villa|zscore|nonzero] [--minarea N] [--band J,N,C] [--fold F] [--split 1|0] [--sheets 0|1] [--turn 1|0] [--turn-from DEG,STRENGTH] [--search V] [--batch B] [--rtile T] [--jobs N] [--cache DIR] [--source URL] [--allow-mismatch] [--flip]\n"
                                "  the crops' corners on multiples of --step: all of them; even: those whose three multiples sum to an even number; body: all even or all odd\n"
                                "  --umb FILE: \"z y x\" lines or json with \"control_points\", linear in z. --flip: the reader is shown each sheet's layers the other way round (a control: ink should go)\n"
                                "  --split 1 (default): a folded crop's sheets are found over up to four planes; 0: the crop is dropped. 1 covers more papyrus (PHerc0211: 93 to 97%%)\n"
                                "    and changes unfolded crops not at all. Ink read in folds is not validated, and about 1 folded plane in 7 may be read from the wrong side\n"
                                "  --sheets 1: the crops' sheets and their ink, read in both layer orders, kept in OUTDIR/sheets (one unbroken run; the second order is a control)\n"
-                               "  --turn 1: the reader sees a crop's sheets turned to the papyrus's fibres (it reads letters turned some 45 degrees badly); --turn-from: only from that angle and strength up\n"
+                               "  --turn 1 (default): the reader sees a crop's sheets turned to the papyrus's fibres (it reads letters turned some 45 degrees badly) where these stand\n"
+                               "    --turn-from DEG,STRENGTH (30,.05) or more off the tile's axes; 0: never\n"
                                "  --rtile: the reader's tile, the crop's square with its mirror image round it (the crop rounded up to 32)\n"), 2;
     s->T = r.c.C, r.RT = r.RT ? r.RT : (r.c.C + 31) / 32 * 32;
     if (r.turn && r.RT % 32 == 0) r.RTT = mx(r.RT + 32, mn(384, r.c.C * 3 / 64 * 32));   /* (a side of its own: which reader a crop goes to hangs on it) */

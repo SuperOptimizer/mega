@@ -56,6 +56,12 @@ along it (`--split 1`, the default; `--split 0` drops such a crop whole, as befo
 papyrus instead of 92.9%, with no harm on two segments below the reserved thirds. What it does not show: ink read in folds is not
 validated, and about 1 folded plane in 7 may be read from the wrong side (the umbilicus was right on 85% of 46 checked in PHerc0358).
 
+**Turned papyrus.** The reader reads letters turned by some 45 degrees badly, and a crop's sheets stand with z up whichever way the papyrus
+lies. Where the fibres, measured on the crop's own CT, stand 30 degrees or more off the axes, the reader sees the sheets turned to them, on a
+384 px tile instead of 288, and its ink is turned back (`--turn 0`: never; `--turn-from DEG,STRENGTH`: other limits). On PHerc0358 this keeps
+.485 of the labelled ink instead of .398 (mean of three surfaces); no crop of the PHerc1447 and PHerc0211 segments we test on is turned. What it
+does not show: the limits were chosen on PHerc0358 itself, whose labels were drawn from models' maps, and no other tilted scroll was tested.
+
 The umbilicus says which face of a sheet is the inner one, nothing else. Its file is the challenge's own
 (`SCROLL/representations/umbilicus/*.json` in the open-data bucket: `control_points`, each an x, y, z), or, made by hand, a text file of
 one point a line:
