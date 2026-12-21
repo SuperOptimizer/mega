@@ -15,6 +15,17 @@ trace + JIT neural-net compiler (pinned as the `third_party/nwc` submodule).
     make nwc MCC=...                         # third_party/nwc/build/libnwc.a
     make test
 
+## Ink over a scan (`mega infer --stream`)
+
+    build/mega infer CKPT ZARR_OR_URL OUTDIR --stream                    # the whole scan
+    build/mega infer CKPT ZARR_OR_URL OUTDIR --stream --z 0 6400         # a z-range (rounded outwards to 128)
+    build/mega infer CKPT ZARR_OR_URL OUTDIR --stream --slab 0/2         # the first of two parts, one a GPU; no seam between them
+
+ZARR is a local array directory or the http(s) URL of one level (`.../scan.zarr/0`). The same command goes on after an interruption.
+`OUTDIR/ink.zarr` holds the ink probability (u8, 255 = certain) aligned with the scan; `windows.u8` and `coverage.u8` say where the
+net ran and where there was no papyrus to read; `infer.json` and `run-*.json` record the settings and the run. src/stream.c has the
+details. `make teststream` checks it on the CPU (about 4 minutes).
+
 ## Reserved-region check
 
     echo "PHerc0139 20250728140407 15000 0 0 15256 256 256" | build/reserved -      # ok
