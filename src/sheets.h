@@ -1,0 +1,39 @@
+/* sheets.c: the papyrus sheets of one crop, from that crop's voxels alone (WSM v2's phase and band, and the CT) */
+#ifndef SHEETS_H
+#define SHEETS_H
+#include <stdint.h>
+
+enum { SHEET_LAYERS = 17, SHEET_TILE = 192, SHEET_HALF = SHEET_TILE / 2 };   /* the reader's layers; a WSM tile's side, and its outputs' */
+typedef struct {
+    int C;                 /* the crop's side, even; 192, or up to 384: then 2^3 tiles, one at each corner */
+    int minarea;           /* a sheet's pixels at least */
+    int join, norm, cross; /* the band (0..255) over which a voxel counts: joining the tiles' phases, the main normal, a sheet's crossing */
+    double fold;           /* the main normal's share of the gradients at least, else the crop is dropped as folded */
+    int search;            /* the CT's sheet centre: at most this far from the phase's, voxels */
+    int snap;              /* 0: the phase's surface as it is */
+} sheets_cfg;
+extern const sheets_cfg SHEETS_DEFAULT;
+typedef struct {           /* one WSM tile's outputs on its 2-voxel grid [96^3]: the phase in turns x 2048, the band, any nonzero CT */
+    const int16_t *ph;
+    const uint8_t *bd, *fg;
+} sheets_tile;
+typedef struct {
+    int k, area;           /* the turn (within the crop), the mask's pixels */
+    float con, shift;      /* median of centre minus gap in the CT; median move from the phase's surface to the CT's sheet centre */
+    uint8_t *img;          /* [17][C][C], layer 0 toward the umbilicus, mirrored inward outside the mask */
+    uint8_t *m;            /* [C][C] */
+    float *f;              /* [C][C]: the inner face along the normal, voxels from the surface */
+    float *P, *N;          /* [3][C][C] z y x: the surface (crop voxels), the unit normal toward the umbilicus */
+} sheet;
+enum { SHEETS_OK, SHEETS_EMPTY, SHEETS_NOFIELD, SHEETS_NOBAND, SHEETS_FOLDED };
+extern const char *const SHEETS_WHY[];
+typedef struct sheets_work sheets_work;
+sheets_work *sheets_work_new(const sheets_cfg *c);
+void sheets_work_free(sheets_work *w);
+/* The crop of side C at o (scan voxels z y x), its CT ct [C^3], its tiles t[8] (corner (z y x) bit 4 2 1; C = 192: t[0]), the umbilicus's
+   (y, x) at the crop's middle: SHEETS_OK and *out, *n sheets (free with sheets_free), else why not. coh, ali: the band's agreement in
+   phase, the normal's share */
+int sheets_crop(sheets_work *w, const int64_t o[3], const uint8_t *ct, const sheets_tile t[8], const double umb[2], sheet **out, int *n, double *coh, double *ali);
+void sheets_free(sheet *s, int n);
+int cmd_sheets(int argc, char **argv);
+#endif

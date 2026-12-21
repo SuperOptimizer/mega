@@ -35,6 +35,7 @@
 #include "nt_data.h"
 #include "resenc.h"
 #include "mega.h"
+#include "sheets.h"
 #include "aug/volume.h"
 #include "aug2.h"
 
@@ -1767,6 +1768,7 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "pair")) return cmd_pair(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "feed")) return cmd_feed(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "infer")) return cmd_infer(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "sheets")) return cmd_sheets(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "wsmref")) return cmd_wsmref(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "wsm")) return cmd_wsm(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "upinfer")) return cmd_upinfer(argc, argv);
