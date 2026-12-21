@@ -20,7 +20,7 @@
 #include "mega.h"
 #include "sheets.h"
 
-const sheets_cfg SHEETS_DEFAULT = {.C = 288, .minarea = 5000, .join = 100, .norm = 90, .cross = 40, .fold = .6, .search = 6, .snap = 1};
+const sheets_cfg SHEETS_DEFAULT = {.C = 288, .tiles = 8, .minarea = 5000, .join = 100, .norm = 90, .cross = 40, .fold = .6, .search = 6, .snap = 1};
 const char *const SHEETS_WHY[] = {"ok", "empty", "nofield", "noband", "folded"};
 enum { ND = 29, NCAND = 256 };   /* the CT's profile: -14..14 voxels */
 
@@ -305,6 +305,7 @@ static int join(sheets_work *w, const sheets_tile t[8])
     int64_t *hist = calloc((size_t)HB, sizeof *hist);
     for (int i = 0; i < 8; i++)
         for (int j = 0; j < i; j++) {
+            if (!sheets_uses(&w->c, i) || !sheets_uses(&w->c, j)) continue;
             int lo[3], hi[3];
             const int di[3] = {(i >> 2 & 1) * s, (i >> 1 & 1) * s, (i & 1) * s}, dj[3] = {(j >> 2 & 1) * s, (j >> 1 & 1) * s, (j & 1) * s};
             for (int a = 0; a < 3; a++) lo[a] = di[a] > dj[a] ? di[a] : dj[a], hi[a] = (di[a] < dj[a] ? di[a] : dj[a]) + H;
@@ -350,7 +351,7 @@ static int join(sheets_work *w, const sheets_tile t[8])
     for (int i = 0; i < H; i++) h[i] = .5 - .5 * cos(2 * M_PI * (i + 1) / 97);
     memset(w->acc, 0, sizeof(double) * (size_t)n3), memset(w->wac, 0, sizeof(double) * (size_t)n3), memset(w->bd, 0, (size_t)n3);
     for (int i = 0; i < 8; i++)
-        for (int z = 0; z < H; z++)
+        for (int z = 0; z < H && sheets_uses(&w->c, i); z++)
             for (int y = 0; y < H; y++) {
                 const int64_t q = ((int64_t)z * H + y) * H, p = ((int64_t)(z + (i >> 2 & 1) * s) * n + y + (i >> 1 & 1) * s) * n + (i & 1) * s;
                 const double hh = h[z] * h[y];
@@ -361,6 +362,18 @@ static int join(sheets_work *w, const sheets_tile t[8])
                 }
             }
     for (int64_t i = 0; i < n3; i++) w->ph[i] = (float)(w->acc[i] / fmax(w->wac[i], 1e-6));
+    for (int i = 0; i < 8; i++)   /* a corner no tile sees: no band, the phase of the nearest voxel one does see (the filters reach over the edge) */
+        for (int z = 0; z < s && !sheets_uses(&w->c, i); z++)
+            for (int y = 0; y < s; y++)
+                for (int x = 0; x < s; x++) {
+                    /* (z, y, x: how far from the crop's corner i; the first seen voxel along the axis with least to go) */
+                    int q[3] = {z, y, x}, a = z >= y && z >= x ? 0 : y >= x ? 1 : 2, r[3];
+                    int64_t to = 0, from = 0;
+                    for (int d = 0; d < 3; d++) r[d] = i >> (2 - d) & 1 ? n - 1 - q[d] : q[d], to = to * n + r[d];
+                    q[a] = s;
+                    for (int d = 0; d < 3; d++) r[d] = i >> (2 - d) & 1 ? n - 1 - q[d] : q[d], from = from * n + r[d];
+                    w->ph[to] = w->ph[from], w->bd[to] = 0;
+                }
     return 1;
 }
 
@@ -735,6 +748,7 @@ static void *sworker(void *v)
         sheets_tile t[8];
         int miss = 0, bad = 0, n = 0;
         for (int i = 0; i < nt; i++) {
+            if (!sheets_uses(&r->c, i)) continue;
             const tilerow k = {{o[0] + (i >> 2 & 1) * (C - SHEET_TILE), o[1] + (i >> 1 & 1) * (C - SHEET_TILE), o[2] + (i & 1) * (C - SHEET_TILE)}, 0};
             const tilerow *f = bsearch(&k, r->t, (size_t)r->nt, sizeof k, cmpt);
             if (!f) { miss = 1; break; }
@@ -780,6 +794,7 @@ int cmd_sheets(int argc, char **argv)
             if (sscanf(argv[++i], "%lf,%lf", &r.umb[0], &r.umb[1]) != 2) r.umb[0] = -1;
         } else if (!strcmp(argv[i], "--list") && i + 1 < argc) lf = argv[++i];
         else if (!strcmp(argv[i], "--crop") && i + 1 < argc) r.c.C = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--tiles") && i + 1 < argc) r.c.tiles = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--minarea") && i + 1 < argc) r.c.minarea = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--jobs") && i + 1 < argc) jobs = atoi(argv[++i]);
         else return fprintf(stderr, "mega sheets: unknown option %s\n", argv[i]), 2;

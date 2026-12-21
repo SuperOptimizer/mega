@@ -82,6 +82,8 @@ for C, G in ((224, 96), (192, 128)):
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(H, directory=D)); threading.Thread(target=srv.serve_forever, daemon=True).start()
     run("http://127.0.0.1:%d/ct.zarr" % srv.server_port, d + "h", *A)
     run("http://127.0.0.1:%d/ct.zarr" % srv.server_port, d + "e", *A, "--lattice", "body"); run(v, d + "el", *A, "--lattice", "body"); srv.shutdown()
+    run(v, d + "t4", *A, "--tiles", "4"); q4 = rep(d + "t4")
+    check(t + " four tiles a crop: half the tiles, most of the ink", q4["wsm_tiles"] * 2 == R["wsm_tiles"] and q4["voxels_predicted"] > .8 * R["voxels_predicted"], str((q4["wsm_tiles"], q4["voxels_predicted"], q4["sheets"])))
     check(t + " body lattice: HTTP = local, other than cubic", files(d + "e") == files(d + "el") != ref and files(d + "e")["crops.u8"].count(6) > 0)
     left = [f for r_, _, fs in os.walk(d + "h/ct-cache-0-1") for f in fs if f not in (".zarray", "url.txt") and not f.startswith("curl")]
     check(t + " over HTTP = local, cache emptied", files(d + "h") == ref and not left, str(left[:3]))

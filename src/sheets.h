@@ -6,12 +6,14 @@
 enum { SHEET_LAYERS = 17, SHEET_TILE = 192, SHEET_HALF = SHEET_TILE / 2 };   /* the reader's layers; a WSM tile's side, and its outputs' */
 typedef struct {
     int C;                 /* the crop's side, even; 192, or up to 384: then 2^3 tiles, one at each corner */
+    int tiles;             /* the corner tiles of 192 looked at: all 8, or the 4 of an even corner (four corner cubes of C - 192 without phase) */
     int minarea;           /* a sheet's pixels at least */
     int join, norm, cross; /* the band (0..255) over which a voxel counts: joining the tiles' phases, the main normal, a sheet's crossing */
     double fold;           /* the main normal's share of the gradients at least, else the crop is dropped as folded */
     int search;            /* the CT's sheet centre: at most this far from the phase's, voxels */
     int snap;              /* 0: the phase's surface as it is */
 } sheets_cfg;
+static inline int sheets_uses(const sheets_cfg *c, int i) { return c->tiles != 4 || !((i >> 2 ^ i >> 1 ^ i) & 1); }
 extern const sheets_cfg SHEETS_DEFAULT;
 typedef struct {           /* one WSM tile's outputs on its 2-voxel grid [96^3]: the phase in turns x 2048, the band, any nonzero CT */
     const int16_t *ph;
