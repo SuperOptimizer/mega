@@ -18,6 +18,7 @@ from numcodecs import Blosc
 from scipy import ndimage as ni
 a = sys.argv; arg = lambda k, d: a[a.index(k) + 1] if k in a else d
 SEG, OUT, S, SCAN = a[1].split(","), a[2], arg("--scroll", ""), arg("--scan", "")
+DU = "--dark-unknown" in a   # sheet the readers left dark: no target, not "no ink" (on an unseen wrap they miss about a third of the strokes); air stays no ink
 K, E, WT = int(arg("--boxes", 12)), int(arg("--box", 320)), arg("--weight", "1"); AV = [list(map(int, b.split(":"))) for b in arg("--avoid", "").split(",") if b]
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 row = [l.rstrip("\n").split("\t") for l in open(ROOT + "/data/sslsources.tsv") if l.startswith(f"{S}-{SCAN}\t")][0]; assert row[4] == "0"
@@ -94,7 +95,7 @@ def cut(b):
         s_ = LL == 0
         for e in np.arange(-6, .51, .5): z = s_ & ((R + e >= PK - 1) | (e >= -2)); g, k_ = put((R + e)[z], z); NG[tuple(g)] = True
         for e in np.arange(-10, 10.01, .5): g, k_ = put(np.full(X.shape[1], e, np.float32), slice(None)); AIR[tuple(g)] |= sm[tuple(g)] < GP[k_]
-    t = np.where(C > 0, 1 + np.rint(254 * T / np.maximum(C, 1)), np.where(NG, 1, 0)).astype(np.uint8); t[AIR] = 1
+    t = np.where(C > 0, 1 + np.rint(254 * T / np.maximum(C, 1)), np.where(NG & (not DU), 1, 0)).astype(np.uint8); t[AIR] = 1
     od = f"{OUT}-b{b}"; os.makedirs(od, exist_ok=True)
     for nm, r in (("vol9.zarr", v), ("irtarget.zarr", t)): z = zarr.open(f"{od}/{nm}", mode="w", shape=tuple(map(int, sh)), chunks=(128,) * 3, dtype="u1", compressor=comp, zarr_format=2); z[:] = r
     f = lambda q: (q[1] / np.maximum(q[0], 1), np.sqrt(np.maximum(q[2] / np.maximum(q[0], 1) - (q[1] / np.maximum(q[0], 1)) ** 2, 1e-6))); (m0, s0), (m1, _) = f(prof[0]), f(prof[1]); con = ((m1 - m0) / s0)[:13].round(2).tolist()
