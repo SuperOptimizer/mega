@@ -29,6 +29,16 @@ ZARR is a local array directory or the http(s) URL of one level (`.../scan.zarr/
 net ran and where there was no papyrus to read; `infer.json` and `run-*.json` record the settings and the run. src/stream.c has the
 details. `make teststream` checks it on the CPU (about 4 minutes).
 
+## Ink from the sheets of each crop (`sheetink.sh`, `mega sheetink`)
+
+    MODELS=dir ./sheetink.sh ZARR_OR_URL OUTDIR Y,X                      # a whole scan; Y,X or a file of points: the umbilicus
+    MODELS=dir ./sheetink.sh ZARR_OR_URL OUTDIR umbilicus.json 5120 6144 # a z range
+
+Each crop of at most 2.5 mm is worked on alone: WSM v2 on its corners, the papyrus sheets its phase and the CT show, a 2D ink reader
+on each sheet flattened, and that ink put back round the sheet's inner face (4 voxels out, 1 in: `--ink`). Crops meet only in a
+weighted mean. It reads, resumes and splits as `mega infer --stream` does. `OUTDIR/ink.zarr`: 0 not predicted, v = 1 + 254 p
+otherwise, p the reader's probability, not rescaled. `FAST=1` runs both nets in 8 bits. `make testsheetink` (CPU, 3 minutes).
+
 ## Reserved-region check
 
     echo "PHerc0139 20250728140407 15000 0 0 15256 256 256" | build/reserved -      # ok
