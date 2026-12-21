@@ -44,5 +44,6 @@ int sheets_crop(sheets_work *w, const int64_t o[3], const uint8_t *ct, const she
 void sheets_caps(sheet *s, int n, int C);   /* every s[i].cap; sheets_crop leaves them nullptr */
 double sheets_turn(sheets_work *w, const sheet *s, int n, double *strength);   /* the fibres' angle against the tiles' axes, radians within +-pi/4 */
 void sheets_free(sheet *s, int n);
+int sheets_save(const char *dir, const int64_t o[3], const sheet *s, int n, int C, int all);   /* DIR/geo/Z_Y_X.npz: P, N, m of each; all: f and the caps as well */
 int cmd_sheets(int argc, char **argv);
 #endif

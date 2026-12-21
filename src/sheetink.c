@@ -63,7 +63,7 @@ typedef struct {
     float *x, *y;       /* the reader's input [n][17][T][T] and output [n][T][T] */
     uint8_t *has;       /* a sheet with any CT in it */
     int64_t T;          /* its reader tiles' side: RT, or RTT where they are turned */
-    double b;           /* the turn its tiles were read at (--turn) */
+    double b, str;      /* the turn its tiles were read at (--turn), and the fibres' strength */
 } crop;
 typedef struct {
     int st;             /* 0 free, 1 to run, 2 run */
@@ -81,6 +81,9 @@ typedef struct run {
     double tdeg, tstr;  /* a crop is turned from this angle (degrees) and this strength up; else it is read as it stands */
     int dir, batch, nw, nc, fake, turn;
     double out, in;     /* voxels written from the inner face into the sheet, and toward the umbilicus */
+    int keep;           /* --sheets 1: the crops' sheets kept in OUTDIR/sheets with their ink, read in both layer orders */
+    int64_t nkeep;
+    FILE *kix, *kr, *kf;
     int cap;            /* neither past half way to the crop's next sheet */
     double (*umb)[3];   /* z y x, z rising */
     int numb;
@@ -346,12 +349,13 @@ static void *sheeter(void *v)
             if (r->cap) sheets_caps(q->s, q->n, cs);
             q->why = (int[]){CK_RUN, CK_EMPTY, CK_NOFIELD, CK_NOBAND, CK_FOLDED}[why];
             double str = 0;
-            q->b = r->turn && q->n ? sheets_turn(wk, q->s, q->n, &str) : 0;
+            q->b = r->turn && q->n ? sheets_turn(wk, q->s, q->n, &str) : 0, q->str = str;
             const int turn = r->turn && q->n && fabs(q->b) * 180 / M_PI >= r->tdeg && str >= r->tstr, T = (int)(turn ? r->RTT : r->RT);
             const int64_t T2 = (int64_t)T * T, tv = SHEET_LAYERS * T2;
             q->T = T;
             if (turn) turn_map(tm, T, cs, q->b);
-            q->x = xm(sizeof(float) * (size_t)(q->n * tv)), q->y = xm(sizeof(float) * (size_t)(q->n * T2)), q->has = xm((size_t)q->n);
+            const int nr = r->keep ? 2 : 1;   /* (then sheet i's other layer order is tile n + i) */
+            q->x = xm(sizeof(float) * (size_t)(q->n * nr * tv)), q->y = xm(sizeof(float) * (size_t)(q->n * nr * T2)), q->has = xm((size_t)q->n);
             for (int i = 0; i < q->n; i++) {
                 for (int z = 0; z < SHEET_LAYERS && turn; z++) {
                     const uint8_t *a = q->s[i].img + (int64_t)z * cs * cs;
@@ -370,6 +374,10 @@ static void *sheeter(void *v)
                     for (int64_t k = 0; k < tv; k++) x[k] = t[k];
                 } else q->has[i] = ink_prepare_tile(turn ? r->mt : r->m, t, SHEET_LAYERS, T, T, r->dir, 0, 0, x) == 1;
                 if (!q->has[i]) memset(x, 0, sizeof(float) * (size_t)tv);
+                if (r->keep) {
+                    float *o = x + q->n * tv;
+                    for (int z = 0; z < SHEET_LAYERS; z++) memcpy(o + z * T2, x + (SHEET_LAYERS - 1 - z) * T2, sizeof(float) * (size_t)T2);
+                }
                 free(q->s[i].img), q->s[i].img = nullptr;
             }
         }
@@ -435,11 +443,12 @@ static void gpu(run *r)   /* the two nets, on the thread that made them: a crop'
         if (q) {
             const int64_t T2 = q->T * q->T, tv = SHEET_LAYERS * T2;
             const int turn = q->T == r->RTT;
+            const int64_t n = q->n * (r->keep ? 2 : 1);
             if (r->fake)
-                for (int64_t i = 0; i < q->n; i++)
+                for (int64_t i = 0; i < n; i++)
                     for (int64_t k = 0; k < T2; k++) q->y[i * T2 + k] = (q->x[i * tv + 8 * T2 + k] + q->x[i * tv + 5 * T2 + k]) / 512;
-            else ink_run_tiles(turn ? r->mt : r->m, q->x, q->n, q->y);
-            for (int64_t i = 0; turn && i < q->n; i++) turn_back(q->y + i * T2, tmp, (int)q->T, r->c.C, q->b);
+            else ink_run_tiles(turn ? r->mt : r->m, q->x, n, q->y);
+            for (int64_t i = 0; turn && i < n; i++) turn_back(q->y + i * T2, tmp, (int)q->T, r->c.C, q->b);
             r->tread += now() - t1;
         } else {
             if (r->fake) fake_wsm(r, b);
@@ -650,6 +659,31 @@ static void retire(run *r, int64_t iz, int64_t iy)
     if (s->http) drop_chunks(s, A, B, Y);
     r->tretire += now() - t0;
 }
+/* a crop's sheets to OUTDIR/sheets: `mega sheets`' index.tsv and geo, ink-r.u8 and ink-f.u8 [n][C][C] (255 x the probability): the layers from
+   the outer side in, and the other way round (a control) */
+static int keep_sheets(run *r, const crop *q)
+{
+    char d[1300];
+    const int C = r->c.C, o = (int)(q->T - C) / 2;
+    uint8_t *u = xm((size_t)C);
+    snprintf(d, sizeof d, "%s/sheets", r->s.dir);
+    int bad = sheets_save(d, q->o, q->s, q->n, C, 0);
+    for (int i = 0; i < q->n; i++) {
+        const sheet *s = q->s + i;
+        fprintf(r->kix, "%lld\t%lld\t%lld\t%lld\t%d\t%d\t%.1f\t%.2f\tok\t%.1f\t%.3f\n", (long long)r->nkeep++, (long long)q->o[0], (long long)q->o[1], (long long)q->o[2], s->k + 1000 * s->fr, s->area,
+                (double)s->con, (double)s->shift, q->b * 180 / M_PI, q->str);
+        for (int f = 0; f < 2; f++)
+            for (int y = 0; y < C; y++) {
+                const float *p = q->y + (i + f * q->n) * q->T * q->T + (y + o) * q->T + o;
+                for (int x = 0; x < C; x++) u[x] = q->has[i] ? (uint8_t)(fminf(fmaxf(p[x], 0), 1) * 255 + .5f) : 0;
+                fwrite(u, 1, (size_t)C, f ? r->kf : r->kr);
+            }
+    }
+    free(u);
+    bad |= ferror(r->kix) || ferror(r->kr) || ferror(r->kf);
+    if (bad) fprintf(stderr, "mega sheetink: cannot write in %s\n", d);
+    return bad;
+}
 static void *blender(void *v)
 {
     run *r = v;
@@ -679,6 +713,7 @@ static void *blender(void *v)
             if (s->http) pthread_mutex_lock(&s->mu), s->crow = mx(s->crow, row), pthread_cond_broadcast(&s->fcv), pthread_mutex_unlock(&s->mu);
         }
         put(r, q);
+        if (r->keep && q->n && keep_sheets(r, q)) s->bad = 1;
         r->stat[w] = (uint8_t)q->why, r->ncrop[q->why]++;
         if (q->why == CK_RUN)   /* (its chunks count as looked at) */
             for (int64_t z = mx(q->o[0], s->z0) / C; z * C < mn(q->o[0] + s->T, s->z1); z++)
@@ -902,6 +937,7 @@ int cmd_sheetink(int argc, char **argv)
         else if (!strcmp(argv[i], "--cap") && m) r.cap = atoi(argv[++i]) != 0;
         else if (!strcmp(argv[i], "--turn") && m) r.turn = atoi(argv[++i]) != 0;
         else if (!strcmp(argv[i], "--turn-from") && m && sscanf(argv[i + 1], "%lf,%lf", &r.tdeg, &r.tstr) == 2) i++;
+        else if (!strcmp(argv[i], "--sheets") && m) r.keep = atoi(argv[++i]) != 0;
         else if (!strcmp(argv[i], "--split") && m) r.c.split = atoi(argv[++i]) != 0;
         else if (!strcmp(argv[i], "--tiles") && m) r.c.tiles = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--minarea") && m) r.c.minarea = atoi(argv[++i]);
@@ -921,11 +957,12 @@ int cmd_sheetink(int argc, char **argv)
     const int even = !strcmp(lattice, "even"), body = !strcmp(lattice, "body");
     if (argc < 6 || !umb || (!even && !body && strcmp(lattice, "cubic")))
         return fprintf(stderr, "usage: mega sheetink WSM.pt.zst READER.pth ZARR|URL OUTDIR --umb Y,X|FILE [--z Z0 Z1] [--slab I/N] [--crop 288] [--step 192] [--lattice cubic|even|body] [--only FILE]\n"
-                               "       [--ink OUT,IN] [--cap 0|1] [--tiles 8|4] [--minarea N] [--band J,N,C] [--fold F] [--split 1|0] [--turn 0|1] [--turn-from DEG,STRENGTH] [--search V] [--batch B] [--rtile T] [--jobs N] [--cache DIR] [--source URL] [--allow-mismatch] [--flip]\n"
+                               "       [--ink OUT,IN] [--cap 0|1] [--tiles 8|4] [--minarea N] [--band J,N,C] [--fold F] [--split 1|0] [--sheets 0|1] [--turn 0|1] [--turn-from DEG,STRENGTH] [--search V] [--batch B] [--rtile T] [--jobs N] [--cache DIR] [--source URL] [--allow-mismatch] [--flip]\n"
                                "  the crops' corners on multiples of --step: all of them; even: those whose three multiples sum to an even number; body: all even or all odd\n"
                                "  --umb FILE: \"z y x\" lines or json with \"control_points\", linear in z. --flip: the reader is shown each sheet's layers the other way round (a control: ink should go)\n"
                                "  --split 1 (default): a folded crop's sheets are found over up to four planes; 0: the crop is dropped. 1 covers more papyrus (PHerc0211: 93 to 97%%)\n"
                                "    and changes unfolded crops not at all. Ink read in folds is not validated, and about 1 folded plane in 7 may be read from the wrong side\n"
+                               "  --sheets 1: the crops' sheets and their ink, read in both layer orders, kept in OUTDIR/sheets (one unbroken run; the second order is a control)\n"
                                "  --turn 1: the reader sees a crop's sheets turned to the papyrus's fibres (it reads letters turned some 45 degrees badly); --turn-from: only from that angle and strength up\n"
                                "  --rtile: the reader's tile, the crop's square with its mirror image round it (the crop rounded up to 32)\n"), 2;
     s->T = r.c.C, r.RT = r.RT ? r.RT : (r.c.C + 31) / 32 * 32;
@@ -1033,6 +1070,13 @@ int cmd_sheetink(int argc, char **argv)
     if (pread(s->flay, ld, (size_t)s->nc[0], 0) != s->nc[0]) return 1;
     int64_t was = 0;
     for (int64_t c = c0; c < c1; c++) was += ld[c];
+    if (r.keep) {
+        char kd[1300], kp[1400];
+        if (was || r.dir != INK_REVERSE) return fprintf(stderr, "mega sheetink: --sheets 1 needs a fresh OUTDIR and no --flip\n"), 1;
+        snprintf(kd, sizeof kd, "%s/sheets", s->dir), mkdir(kd, 0777), snprintf(kp, sizeof kp, "%s/geo", kd), mkdir(kp, 0777);
+        snprintf(kp, sizeof kp, "%s/index.tsv", kd), r.kix = fopen(kp, "w"), snprintf(kp, sizeof kp, "%s/ink-r.u8", kd), r.kr = fopen(kp, "wb"), snprintf(kp, sizeof kp, "%s/ink-f.u8", kd), r.kf = fopen(kp, "wb");
+        if (!r.kix || !r.kr || !r.kf) return fprintf(stderr, "mega sheetink: cannot write in %s\n", kd), 1;
+    }
     if (was) printf("mega sheetink: %lld of %lld chunk layers finished before, kept\n", (long long)was, (long long)(c1 - c0));
     status_open("sheetink", nullptr);
     status_line("start", "\"cfg\": {\"zarr\": \"%s\", \"z\": [%lld, %lld]}", zarr, (long long)(c0 * C), (long long)mn(c1 * C, s->sh[0]));
@@ -1044,6 +1088,7 @@ int cmd_sheetink(int argc, char **argv)
         if (pass(&r, c, e)) return status_line("error", "\"msg\": \"sheetink failed\""), fprintf(stderr, "mega sheetink: failed; the same command goes on from the last finished layer\n"), 1;
         c = e;
     }
+    if (r.keep && (fclose(r.kix) | fclose(r.kr) | fclose(r.kf))) return fprintf(stderr, "mega sheetink: %s/sheets: not all written\n", s->dir), 1;
     const double t = now() - t0;
     if (s->http) http_forget(s);
     struct rusage ru;

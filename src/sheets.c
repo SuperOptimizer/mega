@@ -879,12 +879,12 @@ static int cmpt(const void *a, const void *b)
         if (x->o[i] != y->o[i]) return x->o[i] < y->o[i] ? -1 : 1;
     return 0;
 }
-static int geo(const srun *r, const int64_t o[3], const sheet *s, int n)
+int sheets_save(const char *dir, const int64_t o[3], const sheet *s, int n, int C, int all)
 {
-    const int C = r->c.C, h = C / 2;
+    const int h = C / 2;
     const size_t C2 = (size_t)C * (size_t)C, h2 = (size_t)h * (size_t)h;
     char p[1300], nm[32], s3[48], s2[32];
-    snprintf(p, sizeof p, "%s/geo/%lld_%lld_%lld.npz", r->out, (long long)o[0], (long long)o[1], (long long)o[2]);
+    snprintf(p, sizeof p, "%s/geo/%lld_%lld_%lld.npz", dir, (long long)o[0], (long long)o[1], (long long)o[2]);
     npz z = {.f = fopen(p, "wb")};
     if (!z.f) return 1;
     snprintf(s3, sizeof s3, "3, %d, %d", h, h), snprintf(s2, sizeof s2, "%d, %d", C, C);
@@ -900,6 +900,7 @@ static int geo(const srun *r, const int64_t o[3], const sheet *s, int n)
         snprintf(nm, sizeof nm, "%d_P.npy", s[i].k + 1000 * s[i].fr), npz_add(&z, nm, "<f4", s3, P, 12 * h2);
         snprintf(nm, sizeof nm, "%d_N.npy", s[i].k + 1000 * s[i].fr), npz_add(&z, nm, "<f2", s3, H, 6 * h2);
         snprintf(nm, sizeof nm, "%d_m.npy", s[i].k + 1000 * s[i].fr), npz_add(&z, nm, "|b1", s2, s[i].m, C2);
+        if (!all) continue;
         for (size_t q = 0; q < C2; q++) H[q] = half(s[i].f[q]);
         snprintf(nm, sizeof nm, "%d_f.npy", s[i].k + 1000 * s[i].fr), npz_add(&z, nm, "<f2", s2, H, 2 * C2);
         for (int e = 0; e < 2; e++) {   /* how far ink may go from the face: into the sheet (a), toward the umbilicus (b) */
@@ -953,7 +954,7 @@ static void *sworker(void *v)
         sheets_caps(s, n, C);
         if (n) turn = sheets_turn(w, s, n, &str);
         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t1);
-        if (n && geo(r, o, s, n)) bad = 1, fprintf(stderr, "mega sheets: cannot write a crop's geometry\n");
+        if (n && sheets_save(r->out, o, s, n, C, 1)) bad = 1, fprintf(stderr, "mega sheets: cannot write a crop's geometry\n");
         pthread_mutex_lock(&r->mu);
         r->cpu += (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec);
         r->r[q].s = s, r->r[q].n = n, r->r[q].why = why, r->r[q].coh = coh, r->r[q].ali = ali, r->r[q].turn = turn, r->r[q].str = str, r->r[q].ready = 1, r->fail |= bad;
