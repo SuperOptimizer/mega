@@ -1,5 +1,5 @@
 /* uw sync TILEDIR OUT [--umb none | Y,X | --umb-curve FILE] [--cut-angle RAD] [--iters 8] [--huber 0.25] [--zw 1] [--keep 1 --seed 1] [--tz Z0,Z1] [--i16]
-        [--one-cut]
+        [--one-cut] [--circ] [--whole] [--vote R]
    Stages 2 and 3 of villa atlas_surface infer_volume.py (78180bea4) on `mega wsm`'s tiles (every TILEDIR/tiles*.tsv): per-tile
    signs (Z2 sync from the overlaps' phase-gradient agreement), the umbilicus (villa's Helmholtz estimate from the sign-synced
    gradients; OUT.umb), per-tile offsets (robust Huber graph sync of the overlaps' phase differences, ridge-locked tiles snapped to
@@ -8,6 +8,9 @@
    sigma phi_96 + offset (each tile only on its own side of the cut) into one half-resolution phase volume of the box (box / 2
    voxels, C order): f32 (NaN without CT), or --i16 int16 round(128 phase) (-32768 without CT; +-256 turns). OUT.tsv: idx sign
    offset per tile. Streams in tile rows: two z rows of tiles in memory for the edges, then one output z band at a time.
+   --whole: ridge-locked tiles get whole-turn offsets (an overlap votes for its turn; the solve is rounded, then improved by moves of one tile
+   or one group). --circ: overlaps blended modulo a turn, on the turn of the tile that weighs most: right for a user that wraps the steps of
+   the phase (phisolve), wrong for one that reads it as it is: whole-turn jumps stay. --vote R (with --circ): see stage 3.
    --umb none: no branch cut; --umb Y,X a fixed umbilicus; --umb-curve FILE lines z y x (box voxels, z ascending).
    --zw W: offset edges between tiles stacked in z weighted W times. Perturbations for `uw judge --cmp`: --keep P --seed S (a hash
    subsample of the offset edges), --tz Z0,Z1 (only the tiles whose origin z is in [Z0, Z1)). OUT ending in .zst: written through
@@ -68,6 +71,107 @@ static double huber_offset(const double *d, const double *w, int64_t n)   /* _we
     return 0.5 * (lo + hi);
 }
 
+static int locked(const uwtile *t) { return t->sw > 4 && hypot(t->re, t->im) / fmax(t->sw, 1e-8) >= 0.30; }
+/* the whole turn most of the overlap's weight sits on, and *m: its share less the runner-up's */
+static double turn_vote(const double *d, const double *w, int64_t n, double *m)
+{
+    double h[65] = {0}, s = 0;
+    const double c = round(huber_offset(d, w, n));
+    int a = 32, b = -1;
+    for (int64_t i = 0; i < n; i++)
+        if (w[i] > 0) h[(int)fmin(fmax(round(d[i] - c) + 32, 0), 64)] += w[i], s += w[i];
+    for (int i = 0; i < 65; i++)
+        if (h[i] > h[a]) a = i;
+    for (int i = 0; i < 65; i++)
+        if (i != a && (b < 0 || h[i] > h[b])) b = i;
+    *m = s > 0 ? (h[a] - h[b]) / s : 0;
+    return c + a - 32;
+}
+/* whole-turn offsets for the locked tiles, from the real-valued solve k: rounded, then moves that lower sum w min(|k_v - k_u - d|, 2):
+   one tile, or one whole group of tiles whose edges agree, by a turn or two. Free (unlocked) tiles: their edges' weighted median. */
+static double turn_cost(double r) { return fmin(fabs(r), 2); }
+static int uf_root(int *u, int i) { while (u[i] != i) i = u[i] = u[u[i]]; return i; }
+static void whole_turns(int n, int m, const int *u, const int *v, const double *d, const double *w, const uint8_t *lk, double *k)
+{
+    int *at = calloc((size_t)n + 2, sizeof *at), *in = malloc(sizeof *in * (size_t)(2 * m + 1)), *uf = malloc(sizeof *uf * (size_t)n);
+    double (*g)[4] = malloc(sizeof *g * (size_t)n), c0 = 0, c1 = 0, a0 = 0, a1 = 0, sw = 0;
+    static const double mv[4] = {-2, -1, 1, 2};
+    for (int e = 0; e < m; e++) at[u[e] + 2]++, at[v[e] + 2]++, c0 += w[e] * turn_cost(k[v[e]] - k[u[e]] - d[e]), a0 += w[e] * (fabs(k[v[e]] - k[u[e]] - d[e]) < 0.25), sw += w[e];
+    for (int i = 0; i < n; i++) at[i + 2] += at[i + 1];
+    for (int e = 0; e < m; e++) in[at[u[e] + 1]++] = e, in[at[v[e] + 1]++] = e;
+    for (int i = 0; i < n; i++)
+        if (lk[i]) k[i] = round(k[i]);
+    int moved = 1, it = 0, groups = 0;
+    for (; it < 200 && moved; it++) {
+        moved = 0;
+        for (int sweep = 0, ch = 1; sweep < 50 && ch; sweep++) {
+            ch = 0;
+            for (int i = 0; i < n; i++) {
+                double best = 0, bk = k[i];
+                for (int q = at[i]; q < at[i + 1]; q++) best += w[in[q]] * turn_cost(k[v[in[q]]] - k[u[in[q]]] - d[in[q]]);
+                const double old = best;
+                for (int q = at[i]; q < at[i + 1]; q++) {   /* the best offset puts one of its edges right */
+                    const int e = in[q];
+                    double t = u[e] == i ? k[v[e]] - d[e] : k[u[e]] + d[e], c = 0;
+                    if (lk[i]) t = round(t);
+                    if (t == k[i]) continue;
+                    for (int r = at[i]; r < at[i + 1]; r++) c += w[in[r]] * turn_cost(u[in[r]] == i ? k[v[in[r]]] - t - d[in[r]] : t - k[u[in[r]]] - d[in[r]]);
+                    if (c < best - 1e-6 * (1 + old)) best = c, bk = t;
+                }
+                if (bk != k[i]) k[i] = bk, ch++, moved++;
+            }
+        }
+        for (int i = 0; i < n; i++) uf[i] = i, g[i][0] = g[i][1] = g[i][2] = g[i][3] = 0;
+        for (int e = 0; e < m; e++)
+            if (w[e] > 0 && fabs(k[v[e]] - k[u[e]] - d[e]) < 0.25) uf[uf_root(uf, u[e])] = uf_root(uf, v[e]);
+        for (int e = 0; e < m; e++) {
+            const int a = uf_root(uf, u[e]), b = uf_root(uf, v[e]);
+            const double r = k[v[e]] - k[u[e]] - d[e];
+            if (a != b)
+                for (int q = 0; q < 4; q++) g[a][q] += w[e] * (turn_cost(r - mv[q]) - turn_cost(r)), g[b][q] += w[e] * (turn_cost(r + mv[q]) - turn_cost(r));
+        }
+        int bi = -1, bq = 0;   /* (the best group move only: the others' gains change with it) */
+        for (int i = 0; i < n; i++)
+            for (int q = 0; q < 4; q++)
+                if (g[i][q] < -1e-3 && (bi < 0 || g[i][q] < g[bi][bq])) bi = i, bq = q;
+        if (bi >= 0) {
+            for (int i = 0; i < n; i++)
+                if (uf_root(uf, i) == bi) k[i] += mv[bq];
+            groups++, moved++;
+        }
+    }
+    for (int e = 0; e < m; e++) c1 += w[e] * turn_cost(k[v[e]] - k[u[e]] - d[e]), a1 += w[e] * (fabs(k[v[e]] - k[u[e]] - d[e]) < 0.25);
+    printf("uw sync: whole turns: %d rounds, %d group moves; cost %.4g -> %.4g, edge weight in agreement %.1f%% -> %.1f%%\n", it, groups, c0, c1, 100 * a0 / fmax(sw, 1e-9),
+           100 * a1 / fmax(sw, 1e-9));
+    free(at), free(in), free(uf), free(g);
+}
+/* how well a tile's phase sits on its own ridges near each voxel: the mean of cos(2 pi phi) (1 on a ridge of a locked tile) weighted by
+   the ridge probability squared, over a box of +-R half-res voxels, 0..1; 0.5 where there is little ridge. Where a tile counts one sheet
+   too many or too few its phase runs off the ridges. */
+static void ridge_fit(const uwtile *t, int64_t H, int R, float *q)
+{
+    const int64_t n = H * H * H, st[3] = {H * H, H, 1};
+    float *a = malloc(sizeof *a * (size_t)n), *c = malloc(sizeof *c * (size_t)n), *pre = malloc(sizeof *pre * (size_t)(H + 1));
+    for (int64_t v = 0; v < n; v++) {
+        const float b = t->fg[v] ? t->b[v] / 255.f : 0;
+        c[v] = b * b, a[v] = c[v] * cosf((float)(2 * M_PI) * (t->phi[v] - floorf(t->phi[v])));
+    }
+    for (int f = 0; f < 2; f++)
+        for (int ax = 0; ax < 3; ax++) {
+            float *g = f ? c : a;
+            for (int64_t v = 0; v < n; v++) {
+                if ((v / st[ax]) % H) continue;
+                pre[0] = 0;
+                for (int64_t i = 0; i < H; i++) pre[i + 1] = pre[i] + g[v + i * st[ax]];
+                for (int64_t i = 0; i < H; i++) {
+                    const int64_t l = i - R < 0 ? 0 : i - R, h = i + R + 1 > H ? H : i + R + 1;
+                    g[v + i * st[ax]] = (pre[h] - pre[l]) / (float)(h - l);
+                }
+            }
+        }
+    for (int64_t v = 0; v < n; v++) q[v] = fmaxf(0, (a[v] + 0.005f) / (c[v] + 0.01f));
+    free(a), free(c), free(pre);
+}
 static double wrap_pi(double a) { a = fmod(a + M_PI, 2 * M_PI); return (a < 0 ? a + 2 * M_PI : a) - M_PI; }
 static int g_nc;
 static double (*g_curve)[3];
@@ -177,16 +281,19 @@ static void load_one(int64_t q, void *p)
 
 int cmd_sync(int argc, char **argv)
 {
-    if (argc < 4) return fprintf(stderr, "usage: uw sync TILEDIR OUT [--umb none | Y,X | --umb-curve FILE] [--cut-angle RAD] [--iters 8] [--huber 0.25] [--zw 1] [--keep 1 --seed 1] [--tz Z0,Z1] [--i16] [--one-cut]\n"), 2;
+    if (argc < 4) return fprintf(stderr, "usage: uw sync TILEDIR OUT [--umb none | Y,X | --umb-curve FILE] [--cut-angle RAD] [--iters 8] [--huber 0.25] [--zw 1] [--keep 1 --seed 1] [--tz Z0,Z1] [--i16] [--one-cut] [--circ] [--whole] [--vote R]\n"), 2;
     const char *dir = g_dir = argv[2];
     double uy = NAN, ux = NAN, cut = 0, huber = 0.25, zew = 1;
-    int iters = 8, noauto = 0, i16 = 0, onecut = 0;
+    int iters = 8, noauto = 0, i16 = 0, onecut = 0, mean = 1, whole = 0, vote = 0;
     double keep = 1;   /* --keep P --seed S: a hash-subsampled offset edge set (perturbation runs for uw judge --cmp) */
     unsigned long long seed = 1;
     long long tz0 = LLONG_MIN, tz1 = LLONG_MAX;   /* --tz Z0,Z1: only tiles whose origin z (box voxels) is in [Z0, Z1) */
     for (int i = 4; i < argc; i++) {
         if (!strcmp(argv[i], "--i16")) i16 = 1;
         else if (!strcmp(argv[i], "--one-cut")) onecut = 1;
+        else if (!strcmp(argv[i], "--circ")) mean = 0;
+        else if (!strcmp(argv[i], "--whole")) whole = 1;
+        else if (!strcmp(argv[i], "--vote") && i + 1 < argc) vote = atoi(argv[++i]);
         else if (i + 1 >= argc) break;
         else if (!strcmp(argv[i], "--umb") && !strcmp(argv[i + 1], "none")) noauto = 1, i++;
         else if (!strcmp(argv[i], "--umb")) sscanf(argv[++i], "%lf,%lf", &uy, &ux);
@@ -318,7 +425,10 @@ int cmd_sync(int argc, char **argv)
                 if (mr == capr)
                     capr *= 2, ru = realloc(ru, sizeof *ru * (size_t)capr), rv = realloc(rv, sizeof *rv * (size_t)capr), rs = realloc(rs, (size_t)capr),
                     rd = realloc(rd, sizeof *rd * (size_t)capr), rw = realloc(rw, sizeof *rw * (size_t)capr);
-                ru[mr] = i, rv[mr] = j, rs[mr] = (int8_t)s, rd[mr] = huber_offset(dbuf, wbuf, k), rw[mr++] = wfs;
+                ru[mr] = i, rv[mr] = j, rs[mr] = (int8_t)s, rw[mr] = wfs;
+                double mg = 1;
+                rd[mr] = whole && locked(&T[i]) && locked(&T[j]) ? turn_vote(dbuf, wbuf, k, &mg) : huber_offset(dbuf, wbuf, k);
+                rw[mr++] *= fmax(mg, 1e-3);
             }
         for (int i = prev0; i < cur0; i++) tile_free(&T[i]);
         prev0 = cur0, cur0 = cur1;
@@ -346,8 +456,7 @@ int cmd_sync(int argc, char **argv)
     double *fa = malloc(sizeof *fa * (size_t)n);
     int nlk = 0;
     for (int i = 0; i < n; i++) {
-        const double r = hypot(T[i].re, T[i].im) / fmax(T[i].sw, 1e-8);
-        lk[i] = T[i].sw > 4 && r >= 0.30, nlk += lk[i];
+        lk[i] = locked(&T[i]), nlk += lk[i];
         fa[i] = lk[i] ? -atan2(sg[i] * T[i].im, T[i].re) / (2 * M_PI) : 0;
     }
     int *eu = malloc(sizeof *eu * (size_t)(mr + 1)), *ev = malloc(sizeof *ev * (size_t)(mr + 1)), me = 0, nfr = 0, ncut = 0, nsnap = 0;
@@ -408,6 +517,7 @@ int cmd_sync(int argc, char **argv)
                     kk[i] += ci;
                     if (lk[i] && fabs(kk[i] - round(kk[i])) < 0.25) kk[i] = round(kk[i]);
                 }
+                if (whole && last) whole_turns(n, me, eu, ev, ed, ew, lk, kk);
             } else
                 for (int i = n - 1; i >= 0; i--) kk[i] -= kk[0];
         }
@@ -454,19 +564,34 @@ int cmd_sync(int argc, char **argv)
     const int64_t on[3] = {(cn[0] + 1) / 2, (cn[1] + 1) / 2, (cn[2] + 1) / 2}, PL = on[1] * on[2];
     const int64_t BZ = 64;
     float *num = malloc(sizeof *num * (size_t)(BZ * PL)), *den = malloc(sizeof *den * (size_t)(BZ * PL));
+    /* --circ: the overlaps are averaged modulo a turn: two tiles that agree on the sheets often count the turns between them differently over part
+       of the overlap, and a plain mean spreads that whole turn over the taper: a ramp, where neither tile has one */
+    float *nsi = mean ? nullptr : malloc(sizeof *nsi * (size_t)(BZ * PL)), *bw = mean ? nullptr : malloc(sizeof *bw * (size_t)(BZ * PL)), *bq = mean ? nullptr : malloc(sizeof *bq * (size_t)(BZ * PL));
     uint8_t *fgm = malloc((size_t)(BZ * PL));
     int16_t *q16 = i16 ? malloc(sizeof *q16 * (size_t)(BZ * PL)) : nullptr;
     float *tp3 = taper3(H, (int)fmax(1, ov / 2));
     FILE *of = uw_open(argv[3], 1);
     if (!of) return fprintf(stderr, "uw sync: cannot write %s\n", argv[3]), 1;
     size_t nv = 0;
+    /* --vote R: each tile weighs by its ridge fit to the 4th as well, and OUT.w.zst (int16 x128) says how far the result can be trusted:
+       the fit of what was blended x how well the tiles agree, squared */
+    float *fq = vote ? malloc(sizeof *fq * (size_t)H3) : nullptr, *nq = vote ? malloc(sizeof *nq * (size_t)(BZ * PL)) : nullptr;
+    int16_t *w16 = vote ? malloc(sizeof *w16 * (size_t)(BZ * PL)) : nullptr;
+    char wp[1300];
+    snprintf(wp, sizeof wp, "%s.w.zst", argv[3]);
+    FILE *wf = vote ? uw_open(wp, 1) : nullptr;
+    if (vote && !wf) return fprintf(stderr, "uw sync: cannot write %s\n", wp), 1;
+    if (vote && mean) return fprintf(stderr, "uw sync: --vote needs --circ\n"), 2;
     for (int64_t z0 = 0; z0 < on[0]; z0 += BZ) {
         const int64_t z1 = z0 + BZ < on[0] ? z0 + BZ : on[0];
         memset(num, 0, sizeof *num * (size_t)(BZ * PL)), memset(den, 0, sizeof *den * (size_t)(BZ * PL)), memset(fgm, 0, (size_t)(BZ * PL));
+        if (!mean) memset(nsi, 0, sizeof *nsi * (size_t)(BZ * PL)), memset(bw, 0, sizeof *bw * (size_t)(BZ * PL));
+        if (vote) memset(nq, 0, sizeof *nq * (size_t)(BZ * PL));
         for (int i = 0; i < n; i++) {
             const int64_t po[3] = {T[i].o[0] / 2, T[i].o[1] / 2, T[i].o[2] / 2};
             if (po[0] >= z1 || po[0] + H <= z0) continue;
             if (tile_load(&T[i], 0)) return 1;
+            if (vote) ridge_fit(&T[i], H, vote, fq);
             const double off = k[i] + fa[i] + cg;
             int bm = 0;   /* the tile straddles the cut: voxels on the other side than its centre get no weight */
             const double cy = po[1] + 0.5 * H, cx = po[2] + 0.5 * H;
@@ -494,8 +619,16 @@ int cmd_sync(int argc, char **argv)
                             }
                         }
                         const int64_t v = (a * H + b) * H + c, o = (po[0] + a - z0) * PL + y * on[2] + x;
-                        const float w = tp3[v] + 1e-4f;
-                        num[o] += w * (float)(sg[i] * T[i].phi[v] + offv), den[o] += w, fgm[o] |= T[i].fg[v];
+                        const float f2 = vote ? fq[v] * fq[v] : 1, w = (tp3[v] + 1e-4f) * (vote ? f2 * f2 + 1e-3f : 1);
+                        if (vote) nq[o] += w * fq[v];
+                        const float q = (float)(sg[i] * T[i].phi[v] + offv);
+                        den[o] += w, fgm[o] |= T[i].fg[v];
+                        if (mean) num[o] += w * q;
+                        else {
+                            const float an = (float)(2 * M_PI) * (q - floorf(q));
+                            num[o] += w * cosf(an), nsi[o] += w * sinf(an);
+                            if (w > bw[o]) bw[o] = w, bq[o] = q;
+                        }
                     }
             }
             tile_free(&T[i]);
@@ -503,12 +636,25 @@ int cmd_sync(int argc, char **argv)
         const int64_t NB = (z1 - z0) * PL;
         for (int64_t o = 0; o < NB; o++) {
             const int ok = fgm[o] && den[o] > 0;
-            num[o] = ok ? num[o] / den[o] : NAN, nv += ok;
+            if (ok && !mean) {   /* the circular mean, on the turn of the tile that weighs most here */
+                if (vote) {
+                    const float R2 = (num[o] * num[o] + nsi[o] * nsi[o]) / (den[o] * den[o]);
+                    w16[o] = (int16_t)lrintf(128 * fminf(1, nq[o] / den[o] * R2));
+                }
+                const float fr = atan2f(nsi[o], num[o]) / (float)(2 * M_PI) - bq[o];
+                num[o] = bq[o] + fr - roundf(fr);
+            } else {
+                num[o] = ok ? num[o] / den[o] : NAN;
+                if (vote) w16[o] = 0;
+            }
+            nv += ok;
             if (i16) q16[o] = ok ? (int16_t)lrintf(fminf(fmaxf(num[o] * 128, -32767), 32767)) : INT16_MIN;
         }
+        if (vote && fwrite(w16, sizeof *w16, (size_t)NB, wf) != (size_t)NB) return fprintf(stderr, "uw sync: cannot write %s\n", wp), 1;
         if (i16 ? fwrite(q16, sizeof *q16, (size_t)NB, of) != (size_t)NB : fwrite(num, sizeof *num, (size_t)NB, of) != (size_t)NB)
             return fprintf(stderr, "uw sync: cannot write %s\n", argv[3]), 1;
     }
+    if (vote && uw_close(wf, wp)) return fprintf(stderr, "uw sync: cannot write %s\n", wp), 1;
     if (uw_close(of, argv[3])) return fprintf(stderr, "uw sync: cannot write %s\n", argv[3]), 1;
     printf("uw sync: phase %lld x %lld x %lld (half resolution of the box, %s), %.4f with CT -> %s\n", (long long)on[0], (long long)on[1], (long long)on[2],
            i16 ? "int16 x128" : "f32", (double)nv / (double)(on[0] * PL), argv[3]);
