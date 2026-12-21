@@ -638,6 +638,25 @@ void mega_wsm_heads(nt fg, nt *band, nt *Q, nt *phi96, nt *dphi, nt *phic, nt *c
     *phic = nt_add(u, wup2(d96));
 }
 
+/* atlas-mini-h (github Qualzz/atlas-mini-h, MIT; a trial model, not prize data: Qualzz20/atlas-mini-h is trained on ATLAS-15k without
+   the 3D Ink Prize flag filter) on the last wsm_forward's backbone outputs (the DINOvol base with its fine-tuned blocks 6-9 and norm,
+   loaded as "teacher" by tools/atlasextract.py's file): its Decoder - tokens 1^3 -> 120 (GN 8, SiLU) + Block; per level ConvTranspose
+   2^3 up, concat a 1^3-projected stage skip (128 -> 88, 64 -> 56, 32 -> 32, the last with the standardised CT), Block (conv3 GN SiLU,
+   conv3 GN, + 1^3 skip conv, SiLU); refine Block; band = 1^3 conv (logits); normal = conv3 GN SiLU, 1^3 conv to 3, L2-normalised
+   (eps 1e-6). [B][1][S^3] and [B][3][S^3] (x, y, z; up to sign). */
+void mega_atlas_dec(nt *band, nt *normal)
+{
+    nt tok = WSM_TOK, x = WSM_X, sk[3] = {WSM_SK0, WSM_SK1, WSM_SK2};
+    nt h = wblock(wproj(tok, "decoder.tokens", 120), "decoder.bottom", 120);
+    h = wblock(nt_concat(2, (nt[]){bconvT2(h, "decoder.up2", 88), wproj(sk[2], "decoder.skip2", 88)}, 1), "decoder.block2", 88);
+    h = wblock(nt_concat(2, (nt[]){bconvT2(h, "decoder.up1", 56), wproj(sk[1], "decoder.skip1", 56)}, 1), "decoder.block1", 56);
+    h = wblock(nt_concat(3, (nt[]){bconvT2(h, "decoder.up0", 32), wproj(sk[0], "decoder.skip0", 32), x}, 1), "decoder.block0", 32);
+    h = wblock(h, "decoder.refine", 32);
+    *band = wconv(h, "decoder.band", 1, 1, 1, 1);
+    nt n = wconv(wgn(wconv(h, "decoder.normal.0", 32, 3, 1, 0), "decoder.normal.1", 1), "decoder.normal.3", 3, 1, 1, 1);
+    nt r = nt_sqrt(nt_sum(nt_square(n), 1u << 1, 1));
+    *normal = nt_div(n, nt_max(r, nt_full(NT_F32, 5, (int64_t[]){nt_dim(n, 0), 1, nt_dim(n, 2), nt_dim(n, 3), nt_dim(n, 4)}, 1e-6)));
+}
 /* DinoVol (g256 compassrope qknorm, the WSM v2 backbone's architecture) as a second teacher: the backbone again with every parameter
    named dv.<name> (a file of dv.-prefixed names: tools/dvprefix.py), x mad_norm's; its normed patch tokens [B][480][S/8^3]. The
    WSM_* globals of the last WSM forward are kept. */

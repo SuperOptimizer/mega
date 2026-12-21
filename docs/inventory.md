@@ -261,3 +261,8 @@ The rule for using them: 5 and 6 stay held out; 0500P2 is ink9um validation and 
 Prior work (read only, never modify: /vesuvius is scroll data): /vesuvius/ufsm/ufsm2/fragir (registration of label canvases
 to CT: faces.py, reg2d.py, warp_label.py, render_mesh.py, verify.py, regmap.py) and /vesuvius/ultra/fragir (*.fill: binary labels
 projected into a band below the papyrus face). To be ported to mega/tools/fragir.
+
+## Sheet tracers of the atlas-mini-h shape (test and scoring only, never training data)
+- vincentl065/prism (DINOvol + a decoder, trained on SS3D blocks + ATLAS-15k) and vincentl065/ss3d-zero (SS3D blocks only), CC BY-NC 4.0; Qualzz20/atlas-mini-h, MIT.
+- One runner for the three: tools/atlasextract.py makes the checkpoint, `mega atlas` runs it over a zarr's chunks (sheet band, normals; no turns).
+- Checked on one 128^3 crop on the CPU against PyTorch (tools/atlasref.py, `mega atlasref`): band within 4.5e-5 (prism) and 4.8e-5 (ss3d-zero), normals |cos| >= .9998.

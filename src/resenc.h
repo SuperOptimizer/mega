@@ -48,6 +48,7 @@ extern nt WSM_FEAT, WSM_TOK;
 extern nt WSM_Y24, WSM_Y48, WSM_Y96;   /* mega_wsm_dec's levels: y_24 [B][256][S/8^3], y_48 [128][S/4^3], y_96 [64][S/2^3] (atlas_surface's names) */
 extern int MEGA_NO_INK;   /* wsmb: resenc_forward stops after the backbone (heads[0] null) */
 nt mega_wsm_dec(void);    /* WSM's CleanTrilinearDecoder on the last forward's backbone -> [B][32][S^3] */
+void mega_atlas_dec(nt *band, nt *normal);   /* atlas-mini-h's decoder on the last backbone forward (resenc.c; trial model) */
 void mega_wsm_heads(nt fg, nt *band, nt *Q, nt *phi96, nt *dphi, nt *phic, nt *cs);   /* WSM's band, Q, phase and pooled-phasor heads (resenc.c) */
 const char *mega_base_name(void);
 nt dinovol_tokens(nt x);   /* DinoVol's normed patch tokens [B][480][S/8^3] (parameters dv.*; x mad_norm's) */
