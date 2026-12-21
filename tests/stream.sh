@@ -118,6 +118,8 @@ for i, (sh, ch, sep, T) in enumerate([([517, 390, 333], 128, "/", 64), ([420, 30
     run(ck, u, d + "ht", "--stream", "--tile", T)
     left = [f for r, _, fs in os.walk(d + "ht/ct-cache-0-1") for f in fs if f not in (".zarray", "url.txt", "curl.cfg")]
     check(t + " over HTTP with 503s = in memory, cache emptied", ink(d + "ht", sh) == ref and not left, str(left[:3]))
+    run(ck, u, d + "hn", "--stream", "--tile", T, env={"MEGA_SCANNORM": "1", "MEGA_SCANSTAT_DIR": d + "hn"})
+    check(t + " over HTTP with whole-scan statistics = in memory", ink(d + "hn", sh) == n_)
     # a server that dies on the way: the run fails, no zeros written for what it could not read; then goes on
     H.dead = False; H.n = 0; o = d + "hd"; stop = 60
     get = H.do_GET

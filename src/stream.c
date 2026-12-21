@@ -386,19 +386,23 @@ static char *ckey(const strm *s, int64_t z, int64_t y, int64_t x)
     snprintf(b, sizeof b, "%lld%c%lld%c%lld", (long long)z, s->sep, (long long)y, s->sep, (long long)x);
     return strdup(b);
 }
-/* the chunks of a box not here yet */
-static int fetch_box(strm *s, const int64_t o[3], const int64_t n[3])
+/* the chunks of nb boxes (o, of n voxels) not here yet, in one go */
+static int fetch_boxes(strm *s, const int64_t (*o)[3], int64_t nb, const int64_t n[3])
 {
-    int64_t a[3], b[3];
-    for (int k = 0; k < 3; k++) a[k] = o[k] / s->cch[k], b[k] = (mn(o[k] + n[k], s->sh[k]) - 1) / s->cch[k];
-    char **ks = malloc(sizeof *ks * (size_t)((b[0] - a[0] + 1) * (b[1] - a[1] + 1) * (b[2] - a[2] + 1)));
-    int64_t m = 0;
-    for (int64_t z = a[0]; z <= b[0]; z++)
-        for (int64_t y = a[1]; y <= b[1]; y++)
-            for (int64_t x = a[2]; x <= b[2]; x++) {
-                uint8_t *h = &s->have[(z * s->cnc[1] + y) * s->cnc[2] + x];
-                if (!*h) *h = 1, ks[m++] = ckey(s, z, y, x);
-            }
+    char **ks = nullptr;
+    int64_t m = 0, cap = 0;
+    for (int64_t q = 0; q < nb; q++) {
+        int64_t a[3], b[3];
+        for (int k = 0; k < 3; k++) a[k] = o[q][k] / s->cch[k], b[k] = (mn(o[q][k] + n[k], s->sh[k]) - 1) / s->cch[k];
+        for (int64_t z = a[0]; z <= b[0]; z++)
+            for (int64_t y = a[1]; y <= b[1]; y++)
+                for (int64_t x = a[2]; x <= b[2]; x++) {
+                    uint8_t *h = &s->have[(z * s->cnc[1] + y) * s->cnc[2] + x];
+                    if (*h) continue;
+                    if (m == cap) ks = realloc(ks, sizeof *ks * (size_t)(cap = cap ? 2 * cap : 1024));
+                    *h = 1, ks[m++] = ckey(s, z, y, x);
+                }
+    }
     const int r = m ? fetch_keys(s, ks, m) : 0;
     free(ks);
     return r;
@@ -413,7 +417,7 @@ static void *fetch_main(void *arg)
         const int q = s->fquit || s->bad;
         pthread_mutex_unlock(&s->mu);
         if (q) break;
-        const int e = fetch_box(s, (int64_t[]){s->pos[0][s->iz0 + r / s->ng[1]], s->pos[1][r % s->ng[1]], 0}, (int64_t[]){s->T, s->T, s->sh[2]});
+        const int e = fetch_boxes(s, (int64_t[][3]){{s->pos[0][s->iz0 + r / s->ng[1]], s->pos[1][r % s->ng[1]], 0}}, 1, (int64_t[]){s->T, s->T, s->sh[2]});
         pthread_mutex_lock(&s->mu);
         if (e) s->bad = 1;
         else s->frow = r + 1;
@@ -660,14 +664,13 @@ int infer_stream(int argc, char **argv)
     mega_set_base(ckpt);
     const char *e1 = getenv("MEGA_SCANNORM");
     if (s.http && ((e1 && !strcmp(e1, "1")) || scanstat_field_on())) {   /* (scanstat.c reads 8^3 boxes of 64^3: their chunks first) */
-        for (int64_t i = 0; i < 512; i++) {
-            int64_t o[3], n[3];
+        int64_t o[512][3];
+        for (int64_t i = 0; i < 512; i++)
             for (int k = 0; k < 3; k++) {
                 const int64_t e = k == 0 ? i / 64 : k == 1 ? i / 8 % 8 : i % 8, gk = mn((s.sh[k] + 63) / 64, 8);
-                n[k] = 64, o[k] = gk > 1 ? (int64_t)llround((double)mn(e, gk - 1) * (double)(s.sh[k] - 64) / (double)(gk - 1)) : 0;
+                o[i][k] = gk > 1 ? (int64_t)llround((double)mn(e, gk - 1) * (double)(s.sh[k] - 64) / (double)(gk - 1)) : 0;
             }
-            if (fetch_box(&s, o, n)) return 1;
-        }
+        if (fetch_boxes(&s, (const int64_t(*)[3])o, 512, (int64_t[]){64, 64, 64})) return 1;
     }
     char norm[300];
     if (infer_norm_setup(a, in, norm, sizeof norm)) return 1;
