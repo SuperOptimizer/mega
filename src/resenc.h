@@ -14,10 +14,15 @@ typedef struct {
     int nheads;
     const char *head[RESENC_MAXH];  /* task_heads.<head> */
     int hout[RESENC_MAXH];
+    int s3[RESENC_MAXS][3];         /* per-axis strides (z y x) where a stage's differ (zero: stride[] on every axis) */
+    const char *enc, *dec;          /* parameter name prefixes (null: shared_encoder, shared_decoder) */
+    int headabs;                    /* heads named head[h] itself (else task_heads.<head>) */
 } resenc_cfg;
 
 /* ink_3d_dino_guided (scrollprize HF, ckpt_78k_fullsup.pth): autoconfigured for 256^3, 141.9M parameters, one ink head */
 extern const resenc_cfg RESENC_DINO_GUIDED;
+/* qual's AFV fibre model V2 (afv.c: mega afv / afvref) */
+extern const resenc_cfg RESENC_AFV;
 
 /* x [N][1][D][H][W] (D, H, W multiples of the total stride, 64 here; at least 128 so the bottleneck has more than one voxel);
    heads[h]: [N][hout][D][H][W] logits. Returns the last decoder features [N][feat0][D][H][W]. */

@@ -140,6 +140,8 @@ static int wr_cmp(const char *what, const float *a, const float *r, int64_t n)
     printf("  %-20s max |d| %.3e (max |ref| %.3e, max rel %.3e)  rel rms %.3e %s\n", what, md, mr, md / (mr > 0 ? mr : 1), rel, rel < 1e-3 ? "ok" : "FAIL");
     return rel < 1e-3 ? 0 : 1;
 }
+int cmd_afvref(int argc, char **argv);   /* afv.c */
+int cmd_afv(int argc, char **argv);
 static int cmd_wsmref(int argc, char **argv)
 {
     if (argc < 4) return fprintf(stderr, "usage: mega wsmref CKPT DIR [nonzero]\n"), 2;
@@ -1829,6 +1831,8 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "sheetink")) return cmd_sheetink(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "sheets")) return cmd_sheets(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "wsmref")) return cmd_wsmref(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "afvref")) return cmd_afvref(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "afv")) return cmd_afv(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "wsm")) return cmd_wsm(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "upinfer")) return cmd_upinfer(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "ft")) return cmd_ft(argc, argv);

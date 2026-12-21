@@ -65,57 +65,78 @@ static nt chanv(nt v, int rank)   /* [C] -> [1][C][1...] */
     return nt_reshape(v, rank, s);
 }
 static nt lrelu(nt x) { return nt_max(x, nt_muls(x, 0.01)); }
-static nt conv3(nt x, const char *pre, int64_t co, int k, int s, int bias)
+static nt conv3v(nt x, const char *pre, int64_t co, int k, const int *s, int bias)   /* s: the stride per axis (z y x) */
 {
     const int64_t ci = nt_dim(x, 1);
     nt w = P(5, (int64_t[]){co, ci, k, k, k}, sqrt(2.0 / (double)(ci * k * k * k)), "%s.weight", pre);
-    nt y = nt_conv(x, w, (int[]){s, s, s}, (int[]){k / 2, k / 2, k / 2}, nullptr, 1);
+    nt y = nt_conv(x, w, s, (int[]){k / 2, k / 2, k / 2}, nullptr, 1);
     return bias ? nt_add(y, chanv(P(1, (int64_t[]){co}, 0, "%s.bias", pre), 5)) : y;
 }
+static nt conv3(nt x, const char *pre, int64_t co, int k, int s, int bias) { return conv3v(x, pre, co, k, (int[]){s, s, s}, bias); }
 static nt inorm(nt x, const char *pre)   /* InstanceNorm3d(affine, eps 1e-5) */
 {
     const int64_t c = nt_dim(x, 1);
     return nt_group_norm(x, (int)c, P(1, (int64_t[]){c}, -1, "%s.weight", pre), P(1, (int64_t[]){c}, 0, "%s.bias", pre), 1e-5);
 }
-static nt cnl(nt x, const char *pre, int64_t co, int k, int s, int bias, int act)   /* ConvDropoutNormReLU: pre.conv, pre.norm */
+static nt cnlv(nt x, const char *pre, int64_t co, int k, const int *s, int bias, int act)   /* ConvDropoutNormReLU: pre.conv, pre.norm */
 {
     char a[200], b[200];
     snprintf(a, sizeof a, "%s.conv", pre), snprintf(b, sizeof b, "%s.norm", pre);
-    nt y = inorm(conv3(x, a, co, k, s, bias), b);
+    nt y = inorm(conv3v(x, a, co, k, s, bias), b);
     return act ? lrelu(y) : y;
 }
-static nt block_d(nt x, const char *pre, int64_t co, int s)   /* BasicBlockD: skip = AvgPool (stride) + 1^3 conv + IN (channels) */
+static nt cnl(nt x, const char *pre, int64_t co, int k, int s, int bias, int act) { return cnlv(x, pre, co, k, (int[]){s, s, s}, bias, act); }
+static nt block_dv(nt x, const char *pre, int64_t co, const int *s)   /* BasicBlockD: skip = AvgPool (stride) + 1^3 conv + IN (channels) */
 {
     char nm[200];
+    const int st = s[0] != 1 || s[1] != 1 || s[2] != 1;
     snprintf(nm, sizeof nm, "%s.conv1", pre);
-    nt o = cnl(x, nm, co, 3, s, 1, 1);
+    nt o = cnlv(x, nm, co, 3, s, 1, 1);
     snprintf(nm, sizeof nm, "%s.conv2", pre);
     o = cnl(o, nm, co, 3, 1, 1, 0);
     nt r = x;
-    if (s != 1) r = nt_avg_pool(r, (int[]){s, s, s}, (int[]){s, s, s}, nullptr);
+    if (st) r = nt_avg_pool(r, s, s, nullptr);
     if (nt_dim(x, 1) != co) {
-        snprintf(nm, sizeof nm, "%s.skip.%d", pre, s != 1);
+        snprintf(nm, sizeof nm, "%s.skip.%d", pre, st);
         r = cnl(r, nm, co, 1, 1, 0, 0);
     }
     return lrelu(nt_add(o, r));
 }
-static nt transp(nt x, const char *pre, int64_t co, int s)   /* ConvTranspose3d(kernel = stride = s): 1^3 conv to co s^3, shuffle */
+static nt transpv(nt x, const char *pre, int64_t co, const int *s)   /* ConvTranspose3d(kernel = stride = s): 1^3 conv to co s^3, shuffle */
 {
-    const int64_t ci = nt_dim(x, 1), s3 = (int64_t)s * s * s;
-    nt w = P(5, (int64_t[]){ci, co, s, s, s}, sqrt(1.0 / (double)(co * s3)), "%s.weight", pre);
+    const int64_t ci = nt_dim(x, 1), s3 = (int64_t)s[0] * s[1] * s[2];
+    nt w = P(5, (int64_t[]){ci, co, s[0], s[1], s[2]}, sqrt(1.0 / (double)(co * s3)), "%s.weight", pre);
     const char *cm = getenv("MEGA_UPCM");   /* (inference: mega.c infer_prec) */
-    if (s != 1 && cm && !strcmp(cm, "1")) {   /* (the same values, channels in voxel order: nwc then reads a voxel's co as one run) */
+    if (s3 != 1 && cm && !strcmp(cm, "1")) {   /* (the same values, channels in voxel order: nwc then reads a voxel's co as one run) */
         const int64_t *d = (int64_t[]){nt_dim(x, 0), co, nt_dim(x, 2), nt_dim(x, 3), nt_dim(x, 4)};
         nt w3 = nt_reshape(nt_permute(w, (int[]){2, 3, 4, 1, 0}), 5, (int64_t[]){s3 * co, ci, 1, 1, 1});
-        nt u = nt_reshape(nt_conv(x, w3, nullptr, nullptr, nullptr, 1), 8, (int64_t[]){d[0], s, s, s, co, d[2], d[3], d[4]});
-        u = nt_reshape(nt_permute(u, (int[]){0, 4, 5, 1, 6, 2, 7, 3}), 5, (int64_t[]){d[0], co, s * d[2], s * d[3], s * d[4]});
+        nt u = nt_reshape(nt_conv(x, w3, nullptr, nullptr, nullptr, 1), 8, (int64_t[]){d[0], s[0], s[1], s[2], co, d[2], d[3], d[4]});
+        u = nt_reshape(nt_permute(u, (int[]){0, 4, 5, 1, 6, 2, 7, 3}), 5, (int64_t[]){d[0], co, s[0] * d[2], s[1] * d[3], s[2] * d[4]});
         return nt_add(u, chanv(P(1, (int64_t[]){co}, 0, "%s.bias", pre), 5));
     }
     nt w2 = nt_reshape(nt_permute(w, (int[]){1, 2, 3, 4, 0}), 5, (int64_t[]){co * s3, ci, 1, 1, 1});
     nt y = nt_conv(x, w2, nullptr, nullptr, nullptr, 1);
-    if (s != 1) y = nt_pixel_shuffle(y, (int[]){s, s, s});
+    if (s3 != 1) y = nt_pixel_shuffle(y, s);
     return nt_add(y, chanv(P(1, (int64_t[]){co}, 0, "%s.bias", pre), 5));
 }
+
+/* qual's AFV fibre model V2 (HF Qualzz20/afv_fiber_9um_v2, Apache-2.0): nnU-Net's ResidualEncoderUNet, the last stage stride
+   (2, 2, 1); its checkpoint's network_weights as encoder.* / decoder.*, auxiliary_weights centre / affinity / direction; heads
+   seg (background, vertical, horizontal, intersection logits; decoder.seg_layers.5), centre 1, affinity 6, direction 3 (x y z) */
+const resenc_cfg RESENC_AFV = {
+    .ns = 7,
+    .feat = {32, 64, 128, 256, 320, 320, 320},
+    .blocks = {1, 3, 4, 6, 6, 6, 6},
+    .stride = {1, 2, 2, 2, 2, 2, 2},
+    .s3 = {{1, 1, 1}, {2, 2, 2}, {2, 2, 2}, {2, 2, 2}, {2, 2, 2}, {2, 2, 2}, {2, 2, 1}},
+    .dconv = 1,
+    .nheads = 4,
+    .head = {"decoder.seg_layers.5", "centre", "affinity", "direction"},
+    .hout = {4, 1, 6, 3},
+    .enc = "encoder",
+    .dec = "decoder",
+    .headabs = 1,
+};
 
 const resenc_cfg RESENC_DINO_GUIDED = {
     .ns = 7,
@@ -131,33 +152,39 @@ const resenc_cfg RESENC_DINO_GUIDED = {
 static nt wsm_forward(nt x, nt *heads);
 nt resenc_forward(const resenc_cfg *c, nt x, nt *heads)
 {
-    if (mega_wsm()) return wsm_forward(x, heads);
+    if (c != &RESENC_AFV && mega_wsm()) return wsm_forward(x, heads);
     char nm[200];
-    nt y = cnl(x, "shared_encoder.stem.convs.0", c->feat[0], 3, 1, 1, 1);
+    const char *enc = c->enc ? c->enc : "shared_encoder", *dec = c->dec ? c->dec : "shared_decoder";
+    int st[RESENC_MAXS][3];
+    for (int s = 0; s < c->ns; s++)
+        for (int a = 0; a < 3; a++) st[s][a] = c->s3[s][0] ? c->s3[s][a] : c->stride[s];
+    snprintf(nm, sizeof nm, "%s.stem.convs.0", enc);
+    nt y = cnl(x, nm, c->feat[0], 3, 1, 1, 1);
     nt sk[RESENC_MAXS];
     for (int s = 0; s < c->ns; s++) {
         for (int b = 0; b < c->blocks[s]; b++) {
-            snprintf(nm, sizeof nm, "shared_encoder.stages.%d.blocks.%d", s, b);
-            y = block_d(y, nm, c->feat[s], b ? 1 : c->stride[s]);
+            snprintf(nm, sizeof nm, "%s.stages.%d.blocks.%d", enc, s, b);
+            y = block_dv(y, nm, c->feat[s], b ? (int[]){1, 1, 1} : st[s]);
         }
         sk[s] = y;
     }
     nt lr = sk[c->ns - 1];
     for (int s = 0; s < c->ns - 1; s++) {
         const int lo = c->ns - 1 - s;   /* the level below */
-        snprintf(nm, sizeof nm, "shared_decoder.transpconvs.%d", s);
-        nt u = nt_concat(2, (nt[]){transp(lr, nm, c->feat[lo - 1], c->stride[lo]), sk[lo - 1]}, 1);
+        snprintf(nm, sizeof nm, "%s.transpconvs.%d", dec, s);
+        nt u = nt_concat(2, (nt[]){transpv(lr, nm, c->feat[lo - 1], st[lo]), sk[lo - 1]}, 1);
         for (int k = 0; k < c->dconv; k++) {
-            snprintf(nm, sizeof nm, "shared_decoder.stages.%d.convs.%d", s, k);
+            snprintf(nm, sizeof nm, "%s.stages.%d.convs.%d", dec, s, k);
             u = cnl(u, nm, c->feat[lo - 1], 3, 1, 1, 1);
         }
         lr = u;
     }
     for (int h = 0; h < c->nheads; h++) {
-        snprintf(nm, sizeof nm, "task_heads.%s", c->head[h]);
+        if (c->headabs) snprintf(nm, sizeof nm, "%s", c->head[h]);
+        else snprintf(nm, sizeof nm, "task_heads.%s", c->head[h]);
         heads[h] = conv3(lr, nm, c->hout[h], 1, 1, 1);
     }
-    if (resenc_ctprior() && c->nheads) {   /* MEGA_CTPRIOR=S (M4's CT-prior arm; S scales its output, 1 plain): the input and its 9^3 / 25^3 box means (separable, zero-padded) through
+    if (resenc_ctprior() && c->nheads && c != &RESENC_AFV) {   /* MEGA_CTPRIOR=S (M4's CT-prior arm; S scales its output, 1 plain): the input and its 9^3 / 25^3 box means (separable, zero-padded) through
                                  a per-voxel 3 -> 8 -> 1 MLP, added to the first head's logits; the last layer starts at zero (the net's
                                  output unchanged at step 0): a direct path for coarse density, which the net's texture features miss */
         static float box[25];   /* (box means as fixed separable convs: nt_avg_pool's 25-tap chains fused into one kernel past mcc's parameter limit) */

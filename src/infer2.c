@@ -343,6 +343,8 @@ int cmd_infer2(int argc, char **argv)
     if (argc < 6)
         return fprintf(stderr, "usage: mega infer2 CKPT SR4.nwc ZARR OUTDIR [--box Z Y X DZ DY DX] [--cube 256] [--margin 16] [--p 256] [--step 0.75] "
                                "[--sr-tile 64] [--sr-ov 16] [--cubes FILE] [--um 9.362]\n"), 2;
+    for (int i = 6; i < argc; i++)
+        if (!strcmp(argv[i], "--heads")) return infer2_heads(argc, argv);   /* (src/infer2h.c: the sheet heads on a 2.4 um array as it is) */
     const char *ck = argv[2], *srck = argv[3], *zp = argv[4], *od = argv[5], *cf = nullptr;
     const int SDIR = !strncmp(srck, "dir:", 4);   /* (SR4 "dir:D": each cube's 4x from D/c<kz>_<ky>_<kx>.zarr, made elsewhere - SR 2.0's gate) */
     const int TRI = !strcmp(srck, "-") || SDIR;   /* (SR4 "-": trilinear 4x instead of sr4; SDIR: no sr4 net either) */
