@@ -30,6 +30,7 @@ struct sheets_work {
     float *F[8];                      /* unused below 193 */
     float *ph, *g3, *t3, *pf;         /* [n^3] the joined phase, smoothed; the phase on the (h, v, u) grid */
     double *acc, *wac;
+    uint8_t *spr;
     uint8_t *bd, *bf, *own;           /* own: a folded crop's band voxels by frame (.split) */
     float *a, *b, *d, *e, *S, *line;  /* 2D scratch [C^2], the profile [ND][n^2] */
     float *P, *N, *q0, *q1;
@@ -37,6 +38,7 @@ struct sheets_work {
     int *lab, *st, *ny, *nx, *jy;
     float *sel;
 };
+static double SX(const char *n, double d) { const char *v = getenv(n); return v ? atof(v) : d; }   /* (experiment) */
 static void *xm(size_t n)
 {
     void *p = malloc(n ? n : 1);
@@ -47,20 +49,21 @@ sheets_work *sheets_work_new(const sheets_cfg *c)
 {
     sheets_work *w = calloc(1, sizeof *w);
     w->c = *c;
-    const size_t C = (size_t)c->C, C2 = C * C, n = C / 2, n3 = n * n * n, nh = (size_t)(2 * (int)(c->C * .8) / 2 + 2);
-    w->ph = xm(4 * n3), w->g3 = xm(4 * n3), w->t3 = xm(4 * n3), w->acc = xm(8 * n3), w->wac = xm(8 * n3), w->bd = xm(n3);
-    w->pf = xm(4 * nh * n * n), w->bf = xm(nh * n * n), w->own = c->split ? xm(n3) : nullptr;
-    w->a = xm(4 * C2), w->b = xm(4 * C2), w->d = xm(4 * C2), w->e = xm(4 * C2), w->S = xm(4 * ND * n * n), w->line = xm(sizeof(float) * (3 * C + 256));
+    if (!w->c.G) w->c.G = c->C;
+    const size_t C = (size_t)c->C, G = (size_t)w->c.G, C2 = G * G, g = G / 2, n = C / 2, n3 = n * n * n, nh = (size_t)(2 * (int)(c->C * .8) / 2 + 2);
+    w->ph = xm(4 * n3), w->g3 = xm(4 * n3), w->t3 = xm(4 * n3), w->acc = xm(8 * n3), w->wac = xm(8 * n3), w->bd = xm(n3), w->spr = calloc(n3, 1);
+    w->pf = xm(4 * nh * g * g), w->bf = xm(nh * g * g), w->own = c->split ? xm(n3) : nullptr;
+    w->a = xm(4 * C2), w->b = xm(4 * C2), w->d = xm(4 * C2), w->e = xm(4 * C2), w->S = xm(4 * ND * g * g), w->line = xm(sizeof(float) * (3 * G + 256));
     w->P = xm(12 * C2), w->N = xm(12 * C2), w->q0 = xm(4 * C2), w->q1 = xm(4 * C2);
     w->m = xm(C2), w->m0 = xm(C2), w->m1 = xm(C2);
     w->lab = xm(sizeof(int) * C2), w->st = xm(sizeof(int) * C2), w->ny = xm(sizeof(int) * C2), w->nx = xm(sizeof(int) * C2), w->jy = xm(sizeof(int) * C2);
-    w->sel = xm(4 * (n3 / 4 + C2));
+    w->sel = xm(4 * (nh * g * g / 9 + n3 / 4 + C2));
     return w;
 }
 void sheets_work_free(sheets_work *w)
 {
     if (!w) return;
-    free(w->ph), free(w->g3), free(w->t3), free(w->acc), free(w->wac), free(w->bd), free(w->pf), free(w->bf), free(w->own), free(w->a), free(w->b), free(w->d), free(w->e);
+    free(w->spr), free(w->ph), free(w->g3), free(w->t3), free(w->acc), free(w->wac), free(w->bd), free(w->pf), free(w->bf), free(w->own), free(w->a), free(w->b), free(w->d), free(w->e);
     free(w->S), free(w->line), free(w->P), free(w->N), free(w->q0), free(w->q1), free(w->m), free(w->m0), free(w->m1), free(w->lab), free(w->st), free(w->ny);
     free(w->nx), free(w->jy), free(w->sel), free(w);
 }
@@ -388,6 +391,31 @@ static int join(sheets_work *w, const sheets_tile t[8])
                 }
             }
     for (int64_t i = 0; i < n3; i++) w->ph[i] = (float)(w->acc[i] / fmax(w->wac[i], 1e-6));
+    memset(w->spr, 0, (size_t)n3);
+    const double rob = SX("SX_ROB", 0);
+    for (int z = 0; z < n; z++)
+        for (int y = 0; y < n; y++)
+            for (int x = 0; x < n; x++) {
+                const int64_t p = ((int64_t)z * n + y) * n + x;
+                double v[8], g[8], gb = 0, vb = 0, sp = 0, a = 0, c = 0;
+                int m = 0;
+                for (int i = 0; i < 8; i++) {
+                    const int q[3] = {z - (i >> 2 & 1) * s, y - (i >> 1 & 1) * s, x - (i & 1) * s};
+                    if (!sheets_uses(&w->c, i) || q[0] < 0 || q[1] < 0 || q[2] < 0 || q[0] >= H || q[1] >= H || q[2] >= H) continue;
+                    const int64_t e = ((int64_t)q[0] * H + q[1]) * H + q[2];
+                    if (!t[i].fg[e]) continue;
+                    v[m] = t[i].ph[e] / 2048. - of[i], g[m] = h[q[0]] * h[q[1]] * h[q[2]] + 1e-4;
+                    if (g[m] > gb) gb = g[m], vb = v[m];
+                    m++;
+                }
+                for (int i = 0; i < m; i++) {
+                    const double d = fabs(v[i] - vb);
+                    if (g[i] > .1 * gb && d > sp) sp = d;
+                    if (d < rob) a += g[i] * v[i], c += g[i];
+                }
+                w->spr[p] = (uint8_t)fmin(255, 100 * sp);
+                if (rob > 0 && c > 0) w->ph[p] = (float)(a / c);
+            }
     for (int i = 0; i < 8; i++)   /* a corner no tile sees: no band, the phase of the nearest voxel one does see (the filters reach over the edge) */
         for (int z = 0; z < s && !sheets_uses(&w->c, i); z++)
             for (int y = 0; y < s; y++)
@@ -408,18 +436,18 @@ typedef struct { float n[3], r[3], c[3]; } frame;
 /* the surface of a height map h [C^2]: its points P (crop voxels) and unit normals N, every step-th pixel */
 static void surface(sheets_work *w, const float *h, const frame *f, int step, float *P, float *N)
 {
-    const int C = w->c.C, n = C / step;
+    const int C = w->c.G, n = C / step;
     const int64_t n2 = (int64_t)n * n;
     float *g = w->e;
     gauss2(h, g, C, C, 4, 4, w->q1, w->line);
-    const float mid = (float)C / 2 - .5f;
+    const float mid = (float)C / 2 - .5f, cm = (float)w->c.C / 2 - .5f;
     for (int i = 0; i < n; i++)
         for (int j = 0; j < n; j++) {
             const int y = i * step, x = j * step, y0 = y ? y - 1 : y, y1 = y < C - 1 ? y + 1 : y, x0 = x ? x - 1 : x, x1 = x < C - 1 ? x + 1 : x;
             const float hv = (g[(int64_t)y1 * C + x] - g[(int64_t)y0 * C + x]) / (float)(y1 - y0), hu = (g[(int64_t)y * C + x1] - g[(int64_t)y * C + x0]) / (float)(x1 - x0);
             const float u = (float)x - mid, v = (float)y - mid, z = h[(int64_t)y * C + x], l = 1 / sqrtf(1 + hv * hv + hu * hu);
             const int64_t q = (int64_t)i * n + j;
-            for (int a = 0; a < 3; a++) P[a * n2 + q] = mid + f->c[a] * u + f->r[a] * v + f->n[a] * z, N[a * n2 + q] = (f->n[a] - f->r[a] * hv - f->c[a] * hu) * l;
+            for (int a = 0; a < 3; a++) P[a * n2 + q] = cm + f->c[a] * u + f->r[a] * v + f->n[a] * z, N[a * n2 + q] = (f->n[a] - f->r[a] * hv - f->c[a] * hu) * l;
         }
 }
 static int inside(const float p[3], float e, int C)
@@ -430,7 +458,7 @@ static int inside(const float p[3], float e, int C)
 /* the per-pixel field x [n^2] (n = C / 2) made whole and smooth: filled off the mask, every 4th pixel's 9 x 9 median, linear between */
 static void smoothfield(sheets_work *w, float *x, const uint8_t *m, float *out)
 {
-    const int C = w->c.C, n = C / 2, k = (n + 3) / 4;
+    const int C = w->c.G, n = C / 2, k = (n + 3) / 4;
     fillnear(w, x, m, n, n, w->q0);
     for (int i = 0; i < k; i++)
         for (int j = 0; j < k; j++) w->q0[i * k + j] = x[(int64_t)(4 * i) * n + 4 * j];
@@ -438,19 +466,26 @@ static void smoothfield(sheets_work *w, float *x, const uint8_t *m, float *out)
     upsample(w->q1, k, out, C, 0, 8 * k);
 }
 /* the height map h [C^2], valid where m: the finished sheet, 0 if too little is left */
-static int finish(sheets_work *w, const uint8_t *ct, const frame *f, float *h, uint8_t *m, int k, sheet *out)
+static int finish(sheets_work *w, const uint8_t *ct, const frame *f, float *h, uint8_t *m, int k, int rank, sheet *out)
 {
-    const int C = w->c.C, n = C / 2, MA = w->c.minarea;
+    const int C = w->c.G, CC = w->c.C, n = C / 2, MA = w->c.minarea;
     const int64_t C2 = (int64_t)C * C, n2 = (int64_t)n * n;
     /* the largest piece of the opened mask, its holes filled */
     morph(m, w->m0, C, 0), morph(w->m0, w->m1, C, 0), morph(w->m1, w->m0, C, 1), morph(w->m0, w->m1, C, 1);
     memset(w->lab, 0, sizeof(int) * (size_t)C2);
     int nl = 0, best = 0, bs = 0;
+    static thread_local int sz[4096];
     for (int i = 0; i < C2; i++)
         if (w->m1[i] && !w->lab[i]) {
             const int c = flood(w, w->m1, C, i, 1, ++nl);
+            if (nl < 4096) sz[nl] = c;
             if (c > bs) bs = c, best = nl;
         }
+    for (int j = 0; j < rank && bs; j++) {
+        sz[best] = 0, bs = 0;
+        for (int l = 1; l <= nl && l < 4096; l++)
+            if (sz[l] > bs) bs = sz[l], best = l;
+    }
     if (!bs || bs < MA) return 0;
     for (int64_t i = 0; i < C2; i++) m[i] = w->lab[i] == best;
     memset(w->lab, 0, sizeof(int) * (size_t)C2);
@@ -474,8 +509,8 @@ static int finish(sheets_work *w, const uint8_t *ct, const frame *f, float *h, u
         const float d = (float)(q - ND / 2);
         for (int64_t i = 0; i < n2; i++) {
             const float p[3] = {w->P[i] + w->N[i] * d, w->P[n2 + i] + w->N[n2 + i] * d, w->P[2 * n2 + i] + w->N[2 * n2 + i] * d};
-            const int ok = m2[i] && inside(p, 0, C);
-            w->a[i] = (float)ok, w->b[i] = ok ? tri8(ct, C, p[0], p[1], p[2]) : 0;
+            const int ok = m2[i] && inside(p, 0, CC);
+            w->a[i] = (float)ok, w->b[i] = ok ? tri8(ct, CC, p[0], p[1], p[2]) : 0;
         }
         gauss2(w->a, w->d, n, n, 4, 3, w->q1, w->line), gauss2(w->b, w->e, n, n, 4, 3, w->q1, w->line);
         for (int64_t i = 0; i < n2; i++) w->S[q * n2 + i] = w->e[i] / fmaxf(w->d[i], .02f);
@@ -514,7 +549,7 @@ static int finish(sheets_work *w, const uint8_t *ct, const frame *f, float *h, u
     nm = 0;
     for (int64_t i = 0; i < C2; i++) {
         const float p[3] = {P[i], P[C2 + i], P[2 * C2 + i]};
-        m[i] = m[i] && inside(p, 4, C);
+        m[i] = m[i] && inside(p, 4, CC);
         if (m[i]) area++, w->sel[nm++] = mv[i];
     }
     if (area < MA || !area) return free(face), free(P), free(N), 0;
@@ -529,11 +564,11 @@ static int finish(sheets_work *w, const uint8_t *ct, const frame *f, float *h, u
             a = a < 0 ? 0 : a > C - 1 ? C - 1 : a, b = b < 0 ? 0 : b > C - 1 ? C - 1 : b;
             w->st[i] = m[(int64_t)a * C + b] ? a * C + b : w->ny[i] * C + w->nx[i];
         }
-    const float hi = (float)(C - 1);
+    const float hi = (float)(CC - 1);
     for (int q = 0; q < SHEET_LAYERS; q++) {
         const float d = (float)(SHEET_LAYERS / 2 - q);
         for (int64_t i = 0; i < C2; i++)
-            if (m[i]) t[i] = tri8(ct, C, fminf(fmaxf(P[i] + N[i] * d, 0), hi), fminf(fmaxf(P[C2 + i] + N[C2 + i] * d, 0), hi), fminf(fmaxf(P[2 * C2 + i] + N[2 * C2 + i] * d, 0), hi));
+            if (m[i]) t[i] = tri8(ct, CC, fminf(fmaxf(P[i] + N[i] * d, 0), hi), fminf(fmaxf(P[C2 + i] + N[C2 + i] * d, 0), hi), fminf(fmaxf(P[2 * C2 + i] + N[2 * C2 + i] * d, 0), hi));
         uint8_t *o = img + q * C2;
         for (int64_t i = 0; i < C2; i++) o[i] = (uint8_t)fminf(fmaxf(t[w->st[i]] + .5f, 0), 255);
     }
@@ -551,7 +586,7 @@ static void *xmr(void *p, size_t n)
 }
 static int plane(sheets_work *w, const uint8_t *ct, const uint8_t *bd, const double nv[3], double c0, double s2, int fr, sheet **out, int *nout)
 {
-    const int C = w->c.C, n = C / 2, MA = w->c.minarea;
+    const int CC = w->c.C, nc = CC / 2, C = w->c.G, n = C / 2, MA = w->c.minarea;
     const int64_t n2 = (int64_t)n * n;
     double r[3] = {1 - nv[0] * nv[0], -nv[0] * nv[1], -nv[0] * nv[2]};
     const double rl = sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
@@ -561,28 +596,31 @@ static int plane(sheets_work *w, const uint8_t *ct, const uint8_t *bd, const dou
     frame f;
     for (int d = 0; d < 3; d++) f.n[d] = (float)nv[d], f.r[d] = (float)r[d], f.c[d] = (float)cc[d];
     /* the phase and band on the frame's grid: heights 2 voxels apart, every second pixel */
-    const int h0 = -(int)(C * .8), nh = (2 * -h0 + 2) / 2;
+    const int h0 = -(int)(CC * .8), nh = (2 * -h0 + 2) / 2;
     int64_t ns = 0;
+    const int pieces = (int)SX("SX_PIECES", 1);
+    const float cut = (float)SX("SX_CUT", 3);
     for (int i = 0; i < nh; i++) {
         const float x = (float)(h0 + 2 * i);
         for (int v = 0; v < n; v++)
             for (int u = 0; u < n; u++) {
                 const float U = (float)(2 * u + 1 - n), V = (float)(2 * v + 1 - n);
                 float p[3];
-                for (int d = 0; d < 3; d++) p[d] = (f.c[d] * U + f.r[d] * V + ((float)n - .5f) + f.n[d] * x - .5f) / 2;
+                for (int d = 0; d < 3; d++) p[d] = (f.c[d] * U + f.r[d] * V + ((float)nc - .5f) + f.n[d] * x - .5f) / 2;
                 const int64_t q = (i * (int64_t)n + v) * n + u;
-                if (inside(p, 0, n)) {
-                    w->pf[q] = (trif(w->g3, n, p[0], p[1], p[2]) - (float)c0) * (float)s2, w->bf[q] = (uint8_t)tri8(bd, n, p[0], p[1], p[2]);
+                if (inside(p, 0, nc)) {
+                    w->pf[q] = (trif(w->g3, nc, p[0], p[1], p[2]) - (float)c0) * (float)s2, w->bf[q] = (uint8_t)tri8(bd, nc, p[0], p[1], p[2]);
                     if (i % 2 == 0 && v % 3 == 0 && u % 3 == 0) w->sel[ns++] = w->pf[q];
                 } else w->pf[q] = 1e9f, w->bf[q] = 0;   /* (outside the crop) */
             }
     }
     if (!ns) return 0;
     const int klo = (int)ceil(percentile(w->sel, ns, 1)), khi = (int)floor(percentile(w->sel, ns, 99));
-    sheet *S = *out = xmr(*out, sizeof *S * (size_t)(*nout + (khi >= klo ? khi - klo + 1 : 1)));
+    sheet *S = *out = xmr(*out, sizeof *S * (size_t)(*nout + (khi >= klo ? khi - klo + 1 : 1) * (size_t)pieces));
     int nsh = *nout;
     float *h = xm(sizeof(float) * (size_t)((int64_t)C * C)), *hq = xm(sizeof(float) * (size_t)n2), *hm = xm(sizeof(float) * (size_t)n2);
-    uint8_t *mq = xm((size_t)n2);
+    uint8_t *mq = xm((size_t)n2), *ms = xm((size_t)((int64_t)C * C));
+    float *hs = xm(sizeof(float) * (size_t)((int64_t)C * C));
     for (int k = klo; k <= khi; k++) {
         const float fk = (float)k;
         int64_t c = 0;
@@ -605,14 +643,19 @@ static int plane(sheets_work *w, const uint8_t *ct, const uint8_t *bd, const dou
         for (int64_t q = 0; q < n2; q++)
             if (!mq[q]) hq[q] = md;
         medfilt(hq, hm, n, n, 5);
-        for (int64_t q = 0; q < n2; q++) mq[q] = mq[q] && fabsf(hq[q] - hm[q]) < 3;
+        for (int64_t q = 0; q < n2; q++) mq[q] = mq[q] && fabsf(hq[q] - hm[q]) < cut;
         fillnear(w, hq, mq, n, n, w->q0);
         upsample(hq, n, h, C, 1, C);
         for (int y = 0; y < C; y++)
             for (int x = 0; x < C; x++) w->m[(int64_t)y * C + x] = mq[(int64_t)(y / 2) * n + x / 2];
-        if (finish(w, ct, &f, h, w->m, k, S + nsh)) S[nsh++].fr = fr;
+        memcpy(hs, h, sizeof(float) * (size_t)((int64_t)C * C)), memcpy(ms, w->m, (size_t)((int64_t)C * C));
+        for (int j = 0; j < pieces; j++) {
+            if (j) memcpy(h, hs, sizeof(float) * (size_t)((int64_t)C * C)), memcpy(w->m, ms, (size_t)((int64_t)C * C));
+            if (!finish(w, ct, &f, h, w->m, k, j, S + nsh)) { if (j) break; else continue; }
+            S[nsh++].fr = fr + 10 * j;
+        }
     }
-    free(h), free(hq), free(hm), free(mq);
+    free(h), free(hq), free(hm), free(mq), free(ms), free(hs);
     *nout = nsh;
     return 1;
 }
@@ -746,9 +789,28 @@ int sheets_crop(sheets_work *w, const int64_t o[3], const uint8_t *ct, const she
     double nv[SHEET_FRAMES][3] = {{nm[0], nm[1], nm[2]}}, G[SHEET_FRAMES][3] = {{gs[0], gs[1], gs[2]}}, at[SHEET_FRAMES][3] = {{C / 2., C / 2., C / 2.}}, wt[SHEET_FRAMES] = {0};
     const int flat = sqrt(fmax(0, 1 - nm[0] * nm[0])) < .3, fold = flat || !(*ali >= w->c.fold);
     if (fold && !w->c.split) return SHEETS_FOLDED;
-    const int np = fold ? planes(w, nv, G, at, wt) : 1;
+    int np = fold ? planes(w, nv, G, at, wt) : 1;
+    const int soft = (int)SX("SX_SOFT", 0);          /* degrees: a plane's band is every voxel within them, not only those nearest to it */
+    const int extra = !fold && SX("SX_EXTRA", 0) > 0;   /* degrees: planes for the band that lies further than them off a crop's one plane */
+    if (extra) {
+        double v2[SHEET_FRAMES][3], g2[SHEET_FRAMES][3], a2[SHEET_FRAMES][3], w2[SHEET_FRAMES] = {0}, all = 0;
+        const int m = planes(w, v2, g2, a2, w2);
+        for (int j = 0; j < m; j++) all += w2[j];
+        for (int j = 0; j < m && np < SHEET_FRAMES; j++)
+            if (w2[j] >= .05 * all && fabs(v2[j][0] * nm[0] + v2[j][1] * nm[1] + v2[j][2] * nm[2]) < cos(35 * M_PI / 180)) {
+                memcpy(nv[np], v2[j], sizeof v2[j]), memcpy(G[np], g2[j], sizeof g2[j]), memcpy(at[np], a2[j], sizeof a2[j]), np++;
+            }
+    }
+    if (getenv("SX_DUMP")) {
+        char p[1300];
+        snprintf(p, sizeof p, "%s/%lld_%lld_%lld.f", getenv("SX_DUMP"), (long long)o[0], (long long)o[1], (long long)o[2]);
+        FILE *g = fopen(p, "wb");
+        const double hd[8] = {c0, nm[0], nm[1], nm[2], *coh, *ali, fold, np};
+        if (g) fwrite(hd, 8, 8, g), fwrite(nv, 8, 12, g), fwrite(w->ph, 4, (size_t)n3, g), fwrite(w->bd, 1, (size_t)n3, g), fwrite(w->spr, 1, (size_t)n3, g), fclose(g);
+    }
     gauss3(w->ph, w->g3, n, .7, w->t3, w->line);
-    uint8_t *bd = fold ? xm((size_t)n3) : w->bd;
+    const int cut = fold || np > 1;
+    uint8_t *bd = cut ? xm((size_t)n3) : w->bd;
     int any = 0;
     for (int j = 0; j < np; j++) {
         const double tw[3] = {0, umb[0] - ((double)o[1] + at[j][1]), umb[1] - ((double)o[2] + at[j][2])};
@@ -757,11 +819,23 @@ int sheets_crop(sheets_work *w, const int64_t o[3], const uint8_t *ct, const she
         if (nv[j][0] * tw[0] + nv[j][1] * tw[1] + nv[j][2] * tw[2] < 0)
             for (int d = 0; d < 3; d++) nv[j][d] = -nv[j][d];
         const double s2 = G[j][0] * nv[j][0] + G[j][1] * nv[j][1] + G[j][2] * nv[j][2] < 0 ? -1 : 1;
-        if (fold)
+        if (fold && !soft)
             for (int64_t i = 0; i < n3; i++) bd[i] = w->own[i] == 1 + j ? w->bd[i] : 0;
-        any |= plane(w, ct, bd, nv[j], c0, s2, fold ? 1 + j : 0, out, nout);
+        else if (cut && !fold && !j) memcpy(bd, w->bd, (size_t)n3);
+        else if (cut) {
+            const double c = cos((fold ? soft : 53) * M_PI / 180), cm = cos(SX("SX_EXTRA", 0) * M_PI / 180);
+            for (int z = 0; z < n; z++)
+                for (int y = 0; y < n; y++)
+                    for (int x = 0; x < n; x++) {
+                        const int64_t i = ((int64_t)z * n + y) * n + x;
+                        double v[3];
+                        bd[i] = w->bd[i] > w->c.cross && voxdir(w, z, y, x, v) && fabs(v[0] * nv[j][0] + v[1] * nv[j][1] + v[2] * nv[j][2]) > c &&
+                                (fold || fabs(v[0] * nm[0] + v[1] * nm[1] + v[2] * nm[2]) < cm) ? w->bd[i] : 0;
+                    }
+        }
+        any |= plane(w, ct, bd, nv[j], c0, s2, fold ? 1 + j : j, out, nout);
     }
-    if (fold) free(bd);
+    if (cut) free(bd);
     return fold && !any ? SHEETS_FOLDED : SHEETS_OK;
 }
 
@@ -770,7 +844,7 @@ int sheets_crop(sheets_work *w, const int64_t o[3], const uint8_t *ct, const she
    times its layer's mean; *strength: how far they agree, 0 to 1; CT only, inside the masks less 6 pixels */
 double sheets_turn(sheets_work *w, const sheet *s, int n, double *strength)
 {
-    const int C = w->c.C;
+    const int C = w->c.G;
     const int64_t C2 = (int64_t)C * C;
     double zr = 0, zi = 0, all = 0;
     for (int i = 0; i < n; i++) {
@@ -931,7 +1005,7 @@ static void *sworker(void *v)
             if (!sheets_uses(&r->c, i)) continue;
             const tilerow k = {{o[0] + (i >> 2 & 1) * (C - SHEET_TILE), o[1] + (i >> 1 & 1) * (C - SHEET_TILE), o[2] + (i & 1) * (C - SHEET_TILE)}, 0};
             const tilerow *f = bsearch(&k, r->t, (size_t)r->nt, sizeof k, cmpt);
-            if (!f) { miss = 1; break; }
+            if (!f) { memset(tb + (size_t)i * 4 * H3, 0, 4 * H3), t[i] = (sheets_tile){(const int16_t *)(tb + (size_t)i * 4 * H3), tb + (size_t)i * 4 * H3 + 2 * H3, tb + (size_t)i * 4 * H3 + 3 * H3}; continue; }
             char p[1300];
             snprintf(p, sizeof p, "%s/t%07lld.bin", r->td, (long long)f->idx);
             FILE *g = fopen(p, "rb");
@@ -951,10 +1025,10 @@ static void *sworker(void *v)
         struct timespec t0, t1;
         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t0);
         if (!bad && !miss) why = sheets_crop(w, o, ct, t, r->umb, &s, &n, &coh, &ali);
-        sheets_caps(s, n, C);
+        sheets_caps(s, n, w->c.G);
         if (n) turn = sheets_turn(w, s, n, &str);
         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t1);
-        if (n && sheets_save(r->out, o, s, n, C, 1)) bad = 1, fprintf(stderr, "mega sheets: cannot write a crop's geometry\n");
+        if (n && sheets_save(r->out, o, s, n, w->c.G, 1)) bad = 1, fprintf(stderr, "mega sheets: cannot write a crop's geometry\n");
         pthread_mutex_lock(&r->mu);
         r->cpu += (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec);
         r->r[q].s = s, r->r[q].n = n, r->r[q].why = why, r->r[q].coh = coh, r->r[q].ali = ali, r->r[q].turn = turn, r->r[q].str = str, r->r[q].ready = 1, r->fail |= bad;
@@ -980,6 +1054,10 @@ int cmd_sheets(int argc, char **argv)
         else if (!strcmp(argv[i], "--minarea") && i + 1 < argc) r.c.minarea = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--split") && i + 1 < argc) r.c.split = atoi(argv[++i]) != 0;
         else if (!strcmp(argv[i], "--fold") && i + 1 < argc) r.c.fold = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--grid") && i + 1 < argc) r.c.G = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--snap") && i + 1 < argc) r.c.snap = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--search") && i + 1 < argc) r.c.search = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--band") && i + 1 < argc && sscanf(argv[i + 1], "%d,%d,%d", &r.c.join, &r.c.norm, &r.c.cross) == 3) i++;
         else if (!strcmp(argv[i], "--jobs") && i + 1 < argc) jobs = atoi(argv[++i]);
         else return fprintf(stderr, "mega sheets: unknown option %s\n", argv[i]), 2;
     }
@@ -1032,7 +1110,7 @@ int cmd_sheets(int argc, char **argv)
         if (stop) break;
         for (int i = 0; i < r.r[q].n; i++) {
             const sheet *s = r.r[q].s + i;
-            fwrite(s->img, 1, (size_t)SHEET_LAYERS * (size_t)C * (size_t)C, ti);
+            fwrite(s->img, 1, (size_t)SHEET_LAYERS * (size_t)(r.c.G ? r.c.G : C) * (size_t)(r.c.G ? r.c.G : C), ti);
             fprintf(ix, "%lld\t%lld\t%lld\t%lld\t%d\t%d\t%.1f\t%.2f\tok_coh_%.2f_ali_%.2f\t%.1f\t%.3f\n", (long long)ns++, (long long)r.o[q][0], (long long)r.o[q][1], (long long)r.o[q][2],
                     s->k + 1000 * s->fr, s->area, (double)s->con, (double)s->shift, r.r[q].coh, r.r[q].ali, r.r[q].turn * 180 / 3.14159265358979, r.r[q].str);
         }

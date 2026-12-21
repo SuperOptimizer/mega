@@ -5,6 +5,7 @@
 
 enum { SHEET_LAYERS = 17, SHEET_TILE = 192, SHEET_HALF = SHEET_TILE / 2 };   /* the reader's layers; a WSM tile's side, and its outputs' */
 typedef struct {
+    int G;                 /* the sheets' own side in pixels, at least C (0: C): a plane that lies aslant in the crop needs more to reach its corners */
     int C;                 /* the crop's side, even; 192, or up to 384: then 2^3 tiles, one at each corner */
     int tiles;             /* the corner tiles of 192 looked at: all 8, or the 4 of an even corner (four corner cubes of C - 192 without phase) */
     int minarea;           /* a sheet's pixels at least */
