@@ -13,7 +13,7 @@ NWCLIB = $(NWC)/build/libnwc.a
 AUG = third_party/augmentations
 SRC = src/resenc.c src/afv.c src/pair.c src/status.c src/feed.c src/infer.c src/stream.c src/diloco.c src/allow.c src/aug2.c src/unet2.c src/distill.c src/ft2.c src/infer2.c src/infer2h.c src/scanstat.c src/sheets.c src/sheetink.c $(AUG)/src/crush.c $(AUG)/src/deform.c $(AUG)/src/volume.c
 
-all: $(B)/reserved $(B)/mega $(B)/uw
+all: $(B)/reserved $(B)/mega $(B)/uw $(B)/synscroll
 
 # With microbuild on PATH or in ~/.local/bin (github.com/SuperOptimizer/microbuild; or MB=path) and B=build, the two
 # programs come from BUILD (the same commands and bytes, cached by content); MB= or not installed: the rules below.
@@ -43,6 +43,11 @@ $(B)/uw: $(UWSRC) tools/uw/*.h tools/uw/*.inc $(NWCLIB) Makefile
 
 endif
 
+# synthetic scrolls with exact labels (synscroll/README.md): one file, no library; no -march=native or -ffast-math, so the same bytes everywhere
+$(B)/synscroll: synscroll/synscroll.c
+	@mkdir -p $(B)
+	$(MCC) -static -std=c23 -Wall -Wextra -Wconversion -Werror -O2 -g -pthread -D_GNU_SOURCE -march=x86-64-v3 -ffp-contract=off $< -lm -lpthread -o $@
+
 # nwc's library: its own Makefile (the same mcc) decides what is stale, every build
 $(NWCLIB): FORCE
 	$(MAKE) -C $(NWC) MCC=$(MCC) B=build build/libnwc.a
@@ -59,8 +64,11 @@ testsheetink: $(B)/mega
 # mega wsm --list's checks (CPU, seconds)
 testwsmlist: $(B)/mega
 	sh tests/wsmlist.sh $(B)/mega
+# synthetic scrolls: order, no pattern on a fixed grid, the turn line does not show (CPU, 10 min; python3 with numpy, scipy)
+testsynscroll: $(B)/synscroll
+	sh tests/synscroll.sh $(B)/synscroll
 $(B)/mega-streamtest: $(B)/mega
 	$(MCC) $(CFLAGS) -DSTREAM_TEST -DMEGA_SHA='"test"' -DNWC_SHA='"test"' -o $@ src/mega.c $(SRC) $(NWCLIB) $(LIBS)
 
 -include $(B)/*.d
-.PHONY: all test teststream testsheetink testwsmlist FORCE
+.PHONY: all test teststream testsheetink testwsmlist testsynscroll FORCE

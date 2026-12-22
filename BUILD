@@ -27,6 +27,9 @@ c_binary(name = "uw", cc = MCC, onestep = True, srcs = UWSRC,
          copts = ["-static", "-std=c23", "-Wall", "-Wextra", "-Werror", "-O2", "-march=native", "-g", "-pthread", "-D_GNU_SOURCE", "-MMD",
                   "-I" + NWC + "/include", "-isystem", CUDA + "/include", "-isystem", EXT + "/include"],   # CFLAGS less -Wconversion, -ffast-math, -Isrc
          linkopts = [NWCLIB] + LIBS)
-filegroup(name = "default", srcs = [":reserved", ":mega", ":uw"])
+c_binary(name = "synscroll", cc = MCC, onestep = True, srcs = ["synscroll/synscroll.c"],   # (the Makefile's own rule makes it in `make`)
+         copts = ["-static", "-std=c23", "-Wall", "-Wextra", "-Wconversion", "-Werror", "-O2", "-g", "-pthread", "-D_GNU_SOURCE", "-march=x86-64-v3", "-ffp-contract=off"],
+         linkopts = ["-lm", "-lpthread"])
+filegroup(name = "default", srcs = [":reserved", ":mega", ":uw", ":synscroll"])
 
 test(name = "reserved_test", cmd = ["sh", "tests/reserved.sh"], data = [":reserved", "tests/reserved.sh"])

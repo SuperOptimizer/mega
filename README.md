@@ -6,6 +6,7 @@ trace + JIT neural-net compiler (pinned as the `third_party/nwc` submodule).
 
 - docs/plan.md: the plan, arms, labels, validation, benchmark and dates (deadline 2027-01-10 23:59 PT)
 - docs/inventory.md: scans, registrations, models, labels and their provenance against the reserved regions
+- synscroll/: synthetic scrolls with exact labels (sheet, turn, place in the sheet), for sheet finding and unrolling; its README has the known flaws
 - data/reserved.tsv + tools/reserved.c: the prize's reserved regions and the checker every training box goes through
 
 ## Build
