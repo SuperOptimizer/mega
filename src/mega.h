@@ -55,6 +55,7 @@ void feed_degrade(float *v, int64_t n, uint64_t *rng, uint8_t *out, float *tmp);
 int cmd_distill(int argc, char **argv);   /* src/distill.c */
 int cmd_ft2(int argc, char **argv);       /* src/ft2.c */
 int cmd_wsmtrain(int argc, char **argv);   /* src/wsmtrain.c: WSM v3 on synthetic blocks, with hints */
+int cmd_wsmreal(int argc, char **argv);   /* src/wsmtrain.c: real windows for it, labelled with v3's own band and direction */
 int cmd_wsmlink(int argc, char **argv);   /* src/wsmlink.c: a head on WSM v3 that points along the sheet */
 int cmd_wsmcmp(int argc, char **argv);     /* src/wsmc.c: what one net's tiles changed against another's */
 int cmd_wsmc(int argc, char **argv);       /* src/wsmc.c: WSM v3 with hints from the tiles beside */

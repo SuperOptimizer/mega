@@ -150,8 +150,8 @@ static int put(const char *out, const char *sub, int alone)
     return rc;
 }
 /* mega wsmcmp DIR1 DIR2: two nets' tiles of one box (mega wsm --i16 --q, the same grid): what the second changed. Over the first's sheet cells (band a half or
-   more, papyrus): band lost, Q's middle change of direction and size; over its other papyrus: band gained. Q's five numbers are taken as one vector: a turn of
-   the sheet's normal by a small angle turns it by sqrt 3 times that. */
+   more, papyrus): band lost, Q's middle change of direction and size; over its other papyrus: band gained. Q = n n' - 1/3 (zz yy zy zx yx):
+   the angle is the one between the two normals, from Q:P over |Q| |P| = (3 cos^2 - 1) / 2. */
 int cmd_wsmcmp(int argc, char **argv)
 {
     if (argc != 4) return fprintf(stderr, "usage: mega wsmcmp DIR1 DIR2 (mega wsm --i16 --q)\n"), 2;
@@ -180,9 +180,10 @@ int cmd_wsmcmp(int argc, char **argv)
             if (b0[i] < 128) { ot++, gain += b1[i] >= 128; continue; }
             sh++, lost += b1[i] < 128;
             double x = 0, y = 0, d = 0;
-            for (int c = 0; c < 5; c++) { const double u = (double)q0[c * H3 + i], v = (double)q1[c * H3 + i]; x += u * u, y += v * v, d += u * v; }
+            for (int c = 0; c < 5; c++) { const double u = (double)q0[c * H3 + i], v = (double)q1[c * H3 + i], k = c < 2 ? 1 : 2; x += k * u * u, y += k * v * v, d += k * u * v; }
+            { const double u = (double)q0[i] + (double)q0[H3 + i], v = (double)q1[i] + (double)q1[H3 + i]; x += u * u, y += v * v, d += u * v; }   /* (xx = - zz - yy) */
             if (x < 1e-8 || y < 1e-8) continue;
-            const double an = acos(fmin(fmax(d / sqrt(x * y), -1), 1)) * 180 / M_PI / sqrt(3), s = sqrt(y / x) - 1;
+            const double an = acos(sqrt(fmin(fmax((2 * d / sqrt(x * y) + 1) / 3, 0), 1))) * 180 / M_PI, s = sqrt(y / x) - 1;
             nq++, ha[(int)fmin(an * 10, 1800)]++, hs[(int)fmin(fabs(s) * 1000, 2000)]++;
         }
     }
