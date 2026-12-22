@@ -6,10 +6,11 @@ upsampled 2x trilinearly (4.68 um, the net's input scale), normalised to [0, 1] 
 (~600 um, as the 256^3 2.4 um parent), the net's 64^3 logits pooled 2x back to 9 um and the central 16^3 kept; sigmoid x 255.
 --native: the 9 um 64^3 crop fed as is (the net sees 2x coarser voxels than it was trained on; context the same voxels)."""
 import json, os, subprocess, sys
+MEGA_DATA = os.environ.get("MEGA_DATA", "mega-data")   # where our items, labels and checkpoints lie
 import numpy as np, torch, zarr
 import torch.nn.functional as F
 import importlib.util   # (student.py by path: the installed vesuvius has no ink_detection; its NetworkFromConfig builds the net)
-_sp = importlib.util.spec_from_file_location("gamb_student", os.environ.get("GAMB_SRC", "/data/mega/hf/src-gamb-c9ca2dc/vesuvius/src/vesuvius/ink_detection/paris4_3d_gambiarra") + "/student.py")
+_sp = importlib.util.spec_from_file_location("gamb_student", os.environ.get("GAMB_SRC", MEGA_DATA + "/hf/src-gamb-c9ca2dc/vesuvius/src/vesuvius/ink_detection/paris4_3d_gambiarra") + "/student.py")
 _st = importlib.util.module_from_spec(_sp); _sp.loader.exec_module(_st)
 build_network, load_weights = _st.build_network, _st.load_weights
 
@@ -20,7 +21,7 @@ items = [a for a in args if a not in ("--native", "--out", name)]
 dev = torch.device(os.environ.get("BASE_DEV", "cpu"))
 torch.set_num_threads(int(os.environ.get("BASE_THREADS", "16")))
 net = build_network(seed=27, deterministic_pool=False)
-load_weights(net, os.environ.get("GAMB_CKPT", "/data/mega/hf/ink_paris4_3d_4.8um_gambiarra/model.safetensors"))
+load_weights(net, os.environ.get("GAMB_CKPT", MEGA_DATA + "/hf/ink_paris4_3d_4.8um_gambiarra/model.safetensors"))
 net = net.to(dev).eval()
 C = 16
 for it in items:

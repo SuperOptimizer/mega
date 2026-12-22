@@ -4,17 +4,18 @@ qk_norm on, ema_model's backbone.* of the original WSM checkpoint loaded strictl
 robust-normalised as scripts/dvref.py (the old dinovol normalize_robust), CPU f32, eval: ct.u8 and the outputs as raw f32 in OUT,
 in dvref.py's names, which `megadv ref CKPT OUT` compares."""
 import importlib.util, os, sys
+MEGA_DATA = os.environ.get("MEGA_DATA", "mega-data")   # where our items, labels and checkpoints lie
 import numpy as np, torch
-sys.path.insert(0, os.environ.get("DINOVOL_SRC2", "/data/mega/wsm2/dinovol-src2"))
+sys.path.insert(0, os.environ.get("DINOVOL_SRC2", MEGA_DATA + "/wsm2/dinovol-src2"))
 from dinovol_2.model.backbone import build_backbone
-spec = importlib.util.spec_from_file_location("nrm", "/data/mega/dinovol-src/dinovol_2/dataset/normalization.py")
+spec = importlib.util.spec_from_file_location("nrm", MEGA_DATA + "/dinovol-src/dinovol_2/dataset/normalization.py")
 nrm = importlib.util.module_from_spec(spec); spec.loader.exec_module(nrm)
 out = sys.argv[1]; S = int(sys.argv[2]) if len(sys.argv) > 2 else 192; seed = int(sys.argv[3]) if len(sys.argv) > 3 else 1
 os.makedirs(out, exist_ok=True)
-dv = torch.load("/data/mega/hf/dinovol_8um_ps192_102126/teacher_step_640000.pt", map_location="cpu", weights_only=False, mmap=True)
+dv = torch.load(MEGA_DATA + "/hf/dinovol_8um_ps192_102126/teacher_step_640000.pt", map_location="cpu", weights_only=False, mmap=True)
 cfg = dict(dv["config"]["model"]); cfg["rope_type"] = "compass"; cfg["qk_norm"] = True
 bb = build_backbone(cfg)
-w = torch.load(os.environ.get("WSM_CKPT", "/data/mega/wsm2/wsm_v2_ckpt_025000.pt"), map_location="cpu", weights_only=False, mmap=True)
+w = torch.load(os.environ.get("WSM_CKPT", MEGA_DATA + "/wsm2/wsm_v2_ckpt_025000.pt"), map_location="cpu", weights_only=False, mmap=True)
 sd = {k[len("backbone."):]: v for k, v in w["ema_model"].items() if k.startswith("backbone.")}
 miss = bb.load_state_dict(sd, strict=False)
 print("missing", miss.missing_keys, "unexpected", miss.unexpected_keys)

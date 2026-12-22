@@ -7,7 +7,7 @@
 plan: the sources are tools/sr4pairs.py's (data/sslsources.tsv fine scans of >= 1 um: level 0, or level 1 of a 1.1 um scan; the
 0.5 um scans not). Each training scroll gets N blocks (fewer where its papyrus is small), the held scrolls (PHerc0814, PHerc1667)
 --held together; a scroll's share is split evenly over its scans. Papyrus candidates come from level 5 of the NAS volcomp copy
-(~/nas/volcomp, read only), or of S3 when the NAS lacks the scan. A scan's blocks are z-stratified over its candidates (block i
+(NAS_VOLCOMP, read only), or of S3 when the NAS lacks the scan. A scan's blocks are z-stratified over its candidates (block i
 from the i-th of n equal z-sorted slices). Each block is 512^3 HR voxels on the 128 grid, below zmax, clear of p4h in every Paris 4
 scan (sr4pairs.p4h_hits), and passed by build/reserved -r (logged to OUT/boxes.log) before it is planned. OUT/plan.tsv: k name
 held level z y x (HR-level voxels), k in a seeded shuffle so every shard mixes the scrolls.
@@ -124,7 +124,7 @@ def cmd_build(out, workers, shard, ahead, up, kmin, kmax):
     old = os.umask(0o077)
     if os.environ.get("BANK2_HDR"): shutil.copyfile(os.environ["BANK2_HDR"], hh)   # (an "Authorization: Bearer" line: a pod's -S hf file)
     else:
-        with open(hh, "w") as f: f.write("Authorization: Bearer %s\n" % open(os.path.expanduser("~/huggingface")).read().strip())
+        with open(hh, "w") as f: f.write("Authorization: Bearer %s\n" % open(os.environ["HF_TOKEN_FILE"]).read().strip())
     os.umask(old)
     stats = dict(bytes=0, t0=time.time(), ok=0, drop=0)
 

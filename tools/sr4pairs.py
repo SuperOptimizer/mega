@@ -12,7 +12,7 @@ harness both stay clean) is 'held', the rest 'train'. Every box read is checked 
 OUT/boxes.log before it is fetched; the Paris 4 harness band (sslsources zex) and each scan's zmax are excluded when sampling.
 
   sr4pairs.py deg OUT [--per-scan N (40)] [--seed S (1)] [--scans S1,S2,...] [--workers W (6)] [--nas [--hr-src s3|nas] [--hr-q Q (1)]]
-                (--nas: crops from the NAS volcomp copies (NAS_VOLCOMP, ~/nas/volcomp; read only), z-stratified over each scan's
+                (--nas: crops from the NAS volcomp copies (NAS_VOLCOMP; read only), z-stratified over each scan's
                  papyrus, the held scrolls skipped, p4h kept out of every Paris 4 scan, hr written as volcomp at Q; sr4 r2.
                  --hr-src s3 (default): the HR box raw from S3, SR4_FETCH_THREADS (8) curls at once over all W workers; nas: the
                  NAS's lossy copy)
@@ -23,6 +23,7 @@ OUT/boxes.log before it is fetched; the Paris 4 harness band (sslsources zex) an
 A pair: OUT/<kind>/<name>/lr.u8.zst (64^3), hr.u8.zst (256^3) (zstd frames of u8, C order z y x) and meta.json (its boxes, um, seed).
 Run on the desk under nice 19, from the mega checkout (build/reserved). Never reads a reserved box: the check runs before the fetch."""
 import json, math, os, shutil, subprocess, sys, time
+MEGA_DATA = os.environ.get("MEGA_DATA", "mega-data")   # where our items, labels and checkpoints lie
 import numpy as np
 from concurrent.futures import ThreadPoolExecutor
 
@@ -33,7 +34,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 HELD = {"PHerc0814", "PHerc1667"}
 N_LR, F = 64, 4
-TRANSFORMS = "/data/mega/transforms"
+TRANSFORMS = MEGA_DATA + "/transforms"
 
 def zst_write(path, a):
     from numcodecs import Zstd
@@ -126,7 +127,7 @@ def fetch_box(url, z0, y0, x0, n, c=128):
 
 # --nas: the NAS mirror (NAS_ROOT/<scroll>/volumes/<scan>-<um>um-*.zarr, OME-Zarr v3, read only: never written), its levels sharded
 # (sharding_indexed, index at the end: u64 offset + u64 size per inner chunk, then a crc32c) with volcomp inner chunks of 128^3
-NAS_ROOT = os.path.expanduser(os.environ.get("NAS_VOLCOMP", "~/nas/volcomp"))
+NAS_ROOT = os.environ.get("NAS_VOLCOMP", MEGA_DATA + "/volcomp")
 
 class NasArr:
     """one level of a NAS volcomp array: shape, and box() like fetch_box (absent chunks 0)"""

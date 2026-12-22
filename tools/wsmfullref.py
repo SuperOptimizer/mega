@@ -5,19 +5,20 @@ Paris 4 held-out box b0 at 68 68 68), the original checkpoint's ema_model loaded
 dec_y24, dec_y48, dec_y96, dec_feat (the decoder's outputs) and the heads' outputs (band logits, Q, phi_96, phasor_delta_96, phi_192),
 for mega's WSM net check (`mega wsmref`)."""
 import os, sys
+MEGA_DATA = os.environ.get("MEGA_DATA", "mega-data")   # where our items, labels and checkpoints lie
 import numpy as np, torch
-S_ = os.environ.get("WSM_SRC", "/data/mega/wsm2/src78180bea")
+S_ = os.environ.get("WSM_SRC", MEGA_DATA + "/wsm2/src78180bea")
 sys.path[:0] = [S_ + "/vesuvius/src", S_ + "/dinovol"]
 from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasV9Model
 try: from vesuvius.neural_tracing.winding_models.atlas_surface.model import normalize_ct   # (villa 4aedfb258 on; needs its vc_reader)
 except ImportError:
     from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import standardise; normalize_ct = None
 out = sys.argv[1]; os.makedirs(out, exist_ok=True)
-zp, z0, y0, x0 = (sys.argv[2], *map(int, sys.argv[3:6])) if len(sys.argv) > 5 else ("/data/mega/p4h/b0/vol9.zarr", 68, 68, 68)
+zp, z0, y0, x0 = (sys.argv[2], *map(int, sys.argv[3:6])) if len(sys.argv) > 5 else (MEGA_DATA + "/p4h/b0/vol9.zarr", 68, 68, 68)
 S = 192
 if zp.endswith(".u8"): u8 = np.fromfile(zp, np.uint8).reshape(S, S, S)   # a raw 192^3 tile (Z Y X given but not used)
 else: import zarr; u8 = np.ascontiguousarray(np.asarray(zarr.open(zp, mode="r")[z0:z0 + S, y0:y0 + S, x0:x0 + S]), dtype=np.uint8)
-ck = torch.load(os.environ.get("WSM_CKPT", "/data/mega/wsm2/wsm_v2_ckpt_025000.pt"), map_location="cpu", weights_only=False, mmap=True)
+ck = torch.load(os.environ.get("WSM_CKPT", MEGA_DATA + "/wsm2/wsm_v2_ckpt_025000.pt"), map_location="cpu", weights_only=False, mmap=True)
 cfg = ck["cfg"]
 m = AtlasV9Model(init_backbone="none", pooled_phasor_grid=int(cfg.get("pooled_phasor_grid", 0)),
                  pooled_phasor_max_turns=float(cfg.get("pooled_phasor_max_turns", 0.55)), vit_attention_mode=cfg.get("vit_attention_mode", "full"),

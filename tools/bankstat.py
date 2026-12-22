@@ -14,18 +14,19 @@ TSV...: bank plans / indexes ("k NAME ..."; NAME = sslsources.tsv's first column
            view b / c (degraded to 9.362 um) sees it.
 The MAPPING (mega2's input, train and inference alike): x = (u8 - mu) / sd with the stats of the scan the voxels come from; at inference
 the u8 is sr4's output for a 9 um scan (sr4 keeps its input's intensity scale), with the 9 um scan's own stats from this tool.
-Cached per scan in /data/mega/scanstat/NAME-coarse.json. OUT.tsv: name level um chunks used reserved t mu sd mu0 sd0 npapyrus mu_d sd_d.
+Cached per scan in $MEGA_DATA/scanstat/NAME-coarse.json. OUT.tsv: name level um chunks used reserved t mu sd mu0 sd0 npapyrus mu_d sd_d.
 --item ZARR...: each item's sidecar ZARR.wscan.txt ("wscan 1 MU SD NAME MODE", src/scanstat.c wscan_get: ft2 MEGA_WSCAN=1 and infer2 for a
 m2.meta.norm 1 checkpoint) from its source scan's row: native / real items mu sd, items degraded from a 2.4 um scan mu_d sd_d.
 Run from a mega checkout on the desk (build/reserved), niced."""
 import json, math, os, subprocess, sys, urllib.request
+MEGA_DATA = os.environ.get("MEGA_DATA", "mega-data")   # where our items, labels and checkpoints lie
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from scanstat import otsu, moments, P4, P4H, P4BAND
 
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
-CACHE = "/data/mega/scanstat"
+CACHE = MEGA_DATA + "/scanstat"
 
 def sources():
     S = {}

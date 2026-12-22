@@ -1,7 +1,7 @@
 """pilotpreds.py STAGE TEACHDIR OUT ITEMS3D [EXTRA=DIR ...]: ink3d.py preds from a teach/pilot stage: each model's splat prob (0 where its
 weight is 0) and teach3d's teacher as OUT/<name>/{ink.u8.zst, infer.json (origin 0, the box shape, scale 3.90083: 2.4 um voxels per
 9.362 um item voxel)}, linked as pred-<name> into every item dir of ITEMS3D (pilotitems.py's); EXTRA=DIR links an existing pred dir
-(e.g. dg78k=/data/mega/p4train/b0/pred-dg78k, the upstream 3D model on the same box at 9.362 um). Prints the --pred list."""
+(e.g. dg78k=$MEGA_DATA/p4train/b0/pred-dg78k, the upstream 3D model on the same box at 9.362 um). Prints the --pred list."""
 import json, os, subprocess, sys
 import numpy as np, zarr
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

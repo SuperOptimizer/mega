@@ -2,8 +2,9 @@
 normal (FRAGDIR/surf.npz from tools/fragprep.py): AUC against the ink labels and mean p (ink / no ink) at each offset t = -10..+8
 voxels (9.362 um), on up to 400k surface points. A model that sees ink peaks near the papyrus face (t = -3..-2 on fragments); a flat
 profile means no localized signal. --feed merges the curve into the dashboard's profile feed ({"type":"series","x":"offset um",
-"series":{NAME:[[um, auc]]}}; default /data/coordinator/site/feeds/profile.json)."""
+"series":{NAME:[[um, auc]]}}; default $MEGA_DATA/profile.json)."""
 import json, os, subprocess, sys
+MEGA_DATA = os.environ.get("MEGA_DATA", "mega-data")   # where our items, labels and checkpoints lie
 import numpy as np
 from scipy.ndimage import map_coordinates
 a = sys.argv[1:]; name = feed = None
@@ -27,7 +28,7 @@ for t in range(-10, 9):
     A = auc(s, y); pts.append([round(t * 9.362, 1), round(float(A), 4)])
     print(f"  t {t:+3d}: AUC {A:.4f}  mean p ink {s[y].mean():.4f}  no ink {s[~y].mean():.4f}")
 if feed is not None:
-    f = feed or "/data/coordinator/site/feeds/profile.json"
+    f = feed or MEGA_DATA + "/profile.json"
     d = json.load(open(f)) if os.path.exists(f) else {"type": "series", "x": "offset um", "series": {}}
     d["series"][name] = pts
     json.dump(d, open(f + ".tmp", "w")); os.replace(f + ".tmp", f)

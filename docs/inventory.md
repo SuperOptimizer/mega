@@ -7,7 +7,7 @@ predictions, and the provenance of each with respect to the reserved regions.
 - Rules: scrollprize.org/prizes, read 2026-12-11.
 - Scan lists and shapes: the vesuvius-challenge-open-data bucket.
 - Models: huggingface.co/scrollprize. Checkpoint configs were read from the files themselves.
-- Transforms: dl.ash2txt.org/community-uploads/forrest/volcomp, mirrored to the desk's /data/mega/transforms.
+- Transforms: dl.ash2txt.org/community-uploads/forrest/volcomp.
 
 ## 1. Rules that shape the design
 
@@ -129,8 +129,8 @@ predictions, and the provenance of each with respect to the reserved regions.
 | dinovol_8um_ps192_102126 / teacher_step_640000.pt | 643 MB | v3, 'deeper' stem [32, 64, 128, 256], 480 wide, 10 blocks, 10 heads, mlp 7.2; 165.4M | 192^3 crops from 288^3, ~8-9.6 um | same as 101626: **saw the reserved thirds** |
 
 **Local copies on the desk:**
-- /data/mega/hf/{dinovol_ps8_9.6um_101626, dinovol_8um_ps192_102126}
-- /vesuvius/ultra/upstream/dinovol_v2_ps8_with_paris4_352500
+- dinovol_ps8_9.6um_101626, dinovol_8um_ps192_102126
+- dinovol_v2_ps8_with_paris4_352500
 
 **nwc support:**
 - examples/nets/dinovol.c is the 480-wide 'deeper' model.
@@ -143,16 +143,16 @@ predictions, and the provenance of each with respect to the reserved regions.
 
 ### Winding surface model v2 (mega's base from 2026-12-15, coordinator / user)
 
-- **Weights:** huggingface scrollprize/winding_surface_model_v2, wsm_v2_ckpt_025000.pt (the desk's /data/mega/wsm2/). Its ema_model:
+- **Weights:** huggingface scrollprize/winding_surface_model_v2, wsm_v2_ckpt_025000.pt. Its ema_model:
   the dinovol 'deeper' 480-wide backbone (as dinovol_8um above, 68.61M) with qk_norm and Compass RoPE, fine-tuned from
   g256_compassrope_qknorm_step_781000; CleanTrilinearDecoder + heads, 9.86M.
 - **Source pinned:** ScrollPrize/villa **78180bea4f664f1013445639daded9939ec523f7** ("Srf wind model updates", #3017),
   vesuvius/src/vesuvius/neural_tracing/winding_models/atlas_surface/ (model.py AtlasV9Model, configs/atlas_joint_192_v14_pseudo.json)
   and atlas_winding/atlas_mini_h.py (BACKBONE, standardise), with dinovol_2 at that commit. Read as data; staged on the desk at
-  /data/mega/wsm2/src78180bea (only those files; no install or setup run).
+  a checkout of 78180bea (only those files; no install or setup run).
 - **Input:** standardise(): (v - mean) / max(std, 1) per crop over all voxels, on the u8 scale (training's; infer_volume.py feeds u8 / 255,
   which training never saw). The backbone pads its convs with zeros.
-- **mega's copy:** tools/wsmextract.py -> /data/mega/wsm2/wsm2-enc.pt.zst ("teacher": backbone, Compass RoPE converted exactly to
+- **mega's copy:** tools/wsmextract.py -> wsm2-enc.pt.zst ("teacher": backbone, Compass RoPE converted exactly to
   mix_frequencies; "decoder": decoder + heads; "meta"). Checked against the real forward on a 192^3 crop on CPU (tools/wsmfullref.py):
   megadv's encoder (MEGADV_QKNORM=1 MEGADV_ZEROPAD=1 MEGADV_NORM=zscore) to the patch tokens, rel rms 8.8e-6; mega's WSM net
   (resenc.c, `mega wsmref`) to the 192^3 decoder features 4.3e-6 and the band logits 4.3e-6.
@@ -181,7 +181,7 @@ Teacher provenance is not pursued further; the notes above stay for the write-up
 
 ## 5. Labels and samples on the desk
 
-**/vesuvius/ultra/labels/ink-segments:** 2D ink labels on published segments (ink-labels + mesh). None from a Grand-Prize scroll.
+**ink-segments:** 2D ink labels on published segments (ink-labels + mesh). None from a Grand-Prize scroll.
 
 | scroll | segments |
 |---|---|
@@ -193,7 +193,7 @@ Teacher provenance is not pursued further; the notes above stay for the write-up
 | PHerc1667 | 6 |
 | PHercParis4 | 8 |
 
-**/vesuvius/ultra/samples:** ultra's 3D ink training samples, made by `ultra label`:
+**ultra's samples:** ultra's 3D ink training samples, made by `ultra label`:
 - Fragment-IR ink labels (fragir/*.fill: tifxyz mesh plus inklabels/mask) are projected along the mesh normal into a band below the CT-found papyrus face.
 - Encoding: ink 0 / 255, 128 = not labelled; dep = 128 + 4 x depth.
 - PHerc0343P 8.64 um: box lo (650, 2130, 1560), n (3155, 722, 1912), 274 mm^2 labelled, 18.3 mm^2 ink. The label band is +1..+3 voxels (AUC peak 0.60).
@@ -205,7 +205,7 @@ Teacher provenance is not pursued further; the notes above stay for the write-up
 - samples-dls: PHercParis2Fr47 DLS fragment at 3.24 / 6.48 / 8.64 um, with IR and published labels (a fragment, not a Grand-Prize scroll).
 
 **Other files:**
-- /vesuvius/ultra/upstream: the ps8_352500 backbone and g256_compassrope (2.6 GB).
+- ultra's upstream models: the ps8_352500 backbone and g256_compassrope (2.6 GB).
 - ink_3d_dino_guided embeddings: config only. The checkpoint is still to fetch.
 
 ## 6. Predictions to compare against (non-reserved, known text)
@@ -240,7 +240,7 @@ places, ink9um seam regions were masked in an earlier upload (re-uploaded 2026-0
 
 Never for training: our ink96 prediction volumes on dl.ash2txt of reserved scrolls (0358, 0800, 0813, 0826, 1203, 1447, 1545), and any
 higher-resolution scan of a Grand-Prize scroll or data derived from it (the rule's text), beyond the SSL regions `build/reserved`
-allows. Paris 4's current labels (/vesuvius/ultra/labels/ink-segments/PHercParis4, 8 segments with meshes on the 2.4 um scan) are in use.
+allows. Paris 4's current labels (8 segments with meshes on the 2.4 um scan) are in use.
 
 ## 8. Fragments with IR (for the IR-as-dense-target labels, M4) (2026-12-11, dl.ash2txt.org/fragments)
 
@@ -258,8 +258,8 @@ The rule for using them: 5 and 6 stay held out; 0500P2 is ink9um validation and 
 | PHerc0500P2 | ESRF 2.215 um + 4.317 um | 17-band multispectral | no | out (ink9um validation) |
 | PHerc0009B | 4.32 um TA | 17-band multispectral | no | out (no papyrus contrast in ultra; not a Grand Prize scroll: the prize page and reserved.tsv list the same 13 without it, checked 2026-12-20) |
 
-Prior work (read only, never modify: /vesuvius is scroll data): /vesuvius/ufsm/ufsm2/fragir (registration of label canvases
-to CT: faces.py, reg2d.py, warp_label.py, render_mesh.py, verify.py, regmap.py) and /vesuvius/ultra/fragir (*.fill: binary labels
+Prior work: ufsm2's fragir (registration of label canvases
+to CT: faces.py, reg2d.py, warp_label.py, render_mesh.py, verify.py, regmap.py) and ultra's fragir (*.fill: binary labels
 projected into a band below the papyrus face). To be ported to mega/tools/fragir.
 
 ## Sheet tracers of the atlas-mini-h shape (test and scoring only, never training data)

@@ -1,18 +1,19 @@
 #!/bin/sh
 # val.sh CKPT NAME [ITEMS]: mega's validation harness (M0) for a dino_guided-format checkpoint, from the mega checkout on the desk:
 # `mega infer` over each item (one gpurun -g mega call each, in a 60G systemd scope), then tools/fragscore.py (thin slab, k 0..4).
-# ITEMS (default "frag5 frag6 p4h"): frag5 / frag6 = fragments 5-6 (DLS 7.91 um -> 9.362 um, /data/mega/frag/fragN);
-# p4h = the Paris 4 held-out band's boxes (ESRF 2.4 um -> 9.362 um by M1, /data/mega/p4h/bK), pooled; ink9 = the official ink_9um
-# validation-mask segments on real 9.362 um scans (tools/ink9prep.py, /data/mega/ink9/CASE): PHerc0814
+# ITEMS (default "frag5 frag6 p4h"): frag5 / frag6 = fragments 5-6 (DLS 7.91 um -> 9.362 um, $MEGA_DATA/frag/fragN);
+# p4h = the Paris 4 held-out band's boxes (ESRF 2.4 um -> 9.362 um by M1, $MEGA_DATA/p4h/bK), pooled; ink9 = the official ink_9um
+# validation-mask segments on real 9.362 um scans (tools/ink9prep.py, $MEGA_DATA/ink9/CASE): PHerc0814
 # 46527 (PHerc1667's degraded boxes left out: its labels peak > 8 voxels off, tools/ink9check.py, 2026-12-14); each item's k 2
-# AUC also to /data/mega/val/NAME.items.txt (the two scrolls disagree: pooled hides it).
-# Predictions go to <item>/pred-NAME; the table to /data/mega/val/NAME.txt. INFER_ARGS: added to `mega infer` (e.g. "--step 0.75").
+# AUC also to $MEGA_DATA/val/NAME.items.txt (the two scrolls disagree: pooled hides it).
+# Predictions go to <item>/pred-NAME; the table to $MEGA_DATA/val/NAME.txt. INFER_ARGS: added to `mega infer` (e.g. "--step 0.75").
 # INFER=infer2 (G4, the prize-legal pipeline): `mega infer2 CKPT SR4 ...` (SR4, required: sr4's .nwc, or dir:D)
 # over the cores holding labelled surface points (tools/i2cubes.py, I2CORE = the core, default 224), the rest 0; INFER_ARGS go to infer2.
 # Precision: mega infer's default (fp8 activations, data/prec-infer.set, from 2026-12-14; MEGA_INFER_PREC=bf16 for the old harness numbers).
+: "${MEGA_DATA:?where our items, labels and checkpoints lie}"
 set -u
-export MCUDA_SASS_FALLBACKS=${MCUDA_SASS_FALLBACKS:-/data/mega/val/sass-fallbacks.log}   # (a950's audit: kernels that fell back to NVIDIA's compiler)
-C=$1 N=$2 ITEMS=${3:-frag5 frag6 p4h} D=/data/mega PY=${PY:-/data/inksdk-venv-villa/bin/python}
+export MCUDA_SASS_FALLBACKS=${MCUDA_SASS_FALLBACKS:-$MEGA_DATA/val/sass-fallbacks.log}   # (a950's audit: kernels that fell back to NVIDIA's compiler)
+C=$1 N=$2 ITEMS=${3:-frag5 frag6 p4h} D=$MEGA_DATA PY=${PY:-python3}
 G=${VAL_G:-sh third_party/nwc/scripts/gpurun.sh -g mega -e 2400}   # (VAL_G: another gpurun call, e.g. "env GPURUN_OWNER=mega sh third_party/nwc/scripts/gpurun.sh -g 1 -e 2400" to leave gpu0 to recon)
 if [ "${INFER:-infer}" = infer2 ]; then
     case ${SR4:-} in

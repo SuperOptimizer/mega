@@ -10,6 +10,7 @@ mask's pixels left out (pherc0814-46527 refused: mega's ink9 validation item). P
 nearest voxel; ink wins where both), only on the sheet (CT smoothed (sigma 1) above the box's Otsu threshold, or within 1 voxel of
 it); boxes.txt, prep.json; one items line printed (name, vol9, target, -, weight 1, irt, the prize filter's sources)."""
 import json, os, re, subprocess, sys, urllib.request
+MEGA_DATA = os.environ.get("MEGA_DATA", "mega-data")   # where our items, labels and checkpoints lie
 import numpy as np, tifffile, zarr
 from numcodecs import Blosc
 from scipy.ndimage import map_coordinates, gaussian_filter, distance_transform_edt
@@ -28,7 +29,7 @@ if CASE == "pherc0814-46527": sys.exit("segitems: pherc0814-46527 is mega's ink9
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 S3 = "https://vesuvius-challenge-open-data.s3.amazonaws.com"
 BK = "https://huggingface.co/buckets/scrollprize/datasets/resolve/ink_9um/labels/aligned-scrollprizeorg-21slices/" + CASE
-TR = "/data/mega/transforms"
+TR = MEGA_DATA + "/transforms"
 SRC = f"{OUT}-src"; os.makedirs(SRC, exist_ok=True)
 
 def get(url, dst=None):
@@ -162,8 +163,8 @@ if FROM:
             c = mc(vf, (pos + o * nr).T, order=1, mode="nearest"); acc[o][0].append(c[ik]); acc[o][1].append(c[~ik])
     ct = {o: float(np.concatenate(acc[o][0] + acc[o][1]).mean()) for o in os_}
     # the inner face (toward the umbilicus: the recto, user 2026-12-17): which sign of the label normal points to the published umbilicus
-    UMB = {("PHercParis4", "20260411134726"): "/data/mega/syn/umbP4.json", ("PHerc0139", "20260102150214"): "/data/mega/syn/umb0139.json",
-           ("PHerc1667", "20251217075048"): "/vesuvius/ufsm/umbilicus/PHerc1667/umbilicus-full-resolution.json"}
+    UMB = {("PHercParis4", "20260411134726"): MEGA_DATA + "/syn/umbP4.json", ("PHerc0139", "20260102150214"): MEGA_DATA + "/syn/umb0139.json",
+           ("PHerc1667", "20251217075048"): MEGA_DATA + "/syn/umb1667.json"}
     sgn, tow = 0, float("nan")
     if (SCROLL, MOVING) in UMB and os.path.exists(UMB[(SCROLL, MOVING)]):
         cp = json.load(open(UMB[(SCROLL, MOVING)]))["control_points"]; X = np.array([[q["x"], q["y"], q["z"]] for q in cp], float); X = X[np.argsort(X[:, 2])]

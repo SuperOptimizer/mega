@@ -12,18 +12,19 @@ An item's source (from its prep.json or its boxes.txt row):
 Boxes centred on papyrus (a coarse level's chunk mid-planes, one ranged read each, give the candidates: tools' candidates()), 64 for
 deg (~16 MB each at level 0) and 256 for real / native, stratified along z. Every box goes through build/reserved -r BEFORE it is fetched (the prize's reserved region is never read), and Paris 4's
 p4h box and harness band (z 50000-55000) are never sampled. Per source scan and mode the result is cached in
-/data/mega/scanstat/SCAN-MODE.json; the item file adds the item -> source map (origin, voxel scale) for the field.
+$MEGA_DATA/scanstat/SCAN-MODE.json; the item file adds the item -> source map (origin, voxel scale) for the field.
 Statistics as src/scanstat.c computes them: Otsu over the voxels > 0, papyrus = voxels > t, mean / std; voxels > 0's mean / std;
 the papyrus mean per 16 z x 12 radius (from the scan's y x centre) bin over the scan median, filled and 3x3 smoothed.
 Run from the mega checkout on the desk (build/reserved), niced."""
 import json, os, sys
+MEGA_DATA = os.environ.get("MEGA_DATA", "mega-data")   # where our items, labels and checkpoints lie
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sr4pairs import fetch_box, reserved_ok
 import degrade
 
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
-CACHE = "/data/mega/scanstat"
+CACHE = MEGA_DATA + "/scanstat"
 NZ, NR = 16, 12
 P4 = ("PHercParis4", "20260411134726")
 P4H = ((64512, 65024), (15360, 15872), (15872, 16384)); P4BAND = (50000, 55000)
@@ -46,7 +47,7 @@ def item_source(zp):
         return (P["scroll"], P["fixed"], "deg", P["origin_zyx_level0"], 9.362 / P["degraded_from_um"], "")
     if "origin_zyx_9um" in P: return (P["scroll"], P["fixed"], "real", P["origin_zyx_9um"], 1.0, "approx map (its transform ignored)")
     if os.path.basename(par) in ("p4train", "p4n") and k.startswith("b"):
-        bx = os.path.join("/data/mega/p4train/boxes.txt")
+        bx = os.path.join(MEGA_DATA + "/p4train/boxes.txt")
         f = open(bx).read().split("\n")[int(k[1:])].split()
         o = [int(x) for x in f[2:5]]; e = int(f[5]) - int(f[2])
         if os.path.basename(par) == "p4n": return (f[0], f[1], "native", o, 1.0, "")

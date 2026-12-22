@@ -1,11 +1,11 @@
 """hfup.py REPO DIR [PREFIX]: uploads DIR's files as they are (already compressed: .zst, .json, .txt) to the private HF dataset REPO
 (created if missing) under PREFIX (default DIR's basename), 10 files a commit, resumable (a file already there with its size is
-skipped), throttled to HFUP_KBPS (default 400 KB/s) so the desk's uplink keeps room. Token from ~/huggingface, never printed.
+skipped), throttled to HFUP_KBPS (default 400 KB/s) so the desk's uplink keeps room. Token from HF_TOKEN_FILE's file, never printed.
 (After nwc's scripts/vast/hfrefs.py.)"""
 import io, os, sys, time
 os.environ["HF_HUB_DISABLE_XET"] = "1"
 from huggingface_hub import HfApi, CommitOperationAdd
-api = HfApi(token=open(os.path.expanduser("~/huggingface")).read().strip())
+api = HfApi(token=open(os.environ["HF_TOKEN_FILE"]).read().strip())
 repo, d = sys.argv[1], sys.argv[2].rstrip("/")
 pre = sys.argv[3] if len(sys.argv) > 3 else os.path.basename(d)
 rate = int(os.environ.get("HFUP_KBPS", "400")) * 1024

@@ -1,15 +1,16 @@
 """bandsweep.py BAND ITEMS [LABEL]: where a rendered band's surface sits against the ink, along its normal. BAND: a2's band dir
 (geo.npy.zst: level-0 position and outward normal every 4th px); ITEMS: the lift prefix whose boxes (ITEMS-bK: vol9.zarr at 9.362 um,
 prep.json) cover it. Per offset o (-6..6 voxels at 9.362 um): mean CT on the surface points (where the sheet is) and the CT ink
-contrast k(o) = (mean on ink - mean on no ink) / sd on no ink, ink and no ink from the it5 teacher (/data/mega/teach/BANDNAME/it5-rev.npy:
+contrast k(o) = (mean on ink - mean on no ink) / sd on no ink, ink and no ink from the it5 teacher ($MEGA_DATA/teach/BANDNAME/it5-rev.npy:
 p >= 0.7 / p <= 0.3) and, where the band has one, the human label (255 / 110)."""
 import io, json, os, subprocess, sys
+MEGA_DATA = os.environ.get("MEGA_DATA", "mega-data")   # where our items, labels and checkpoints lie
 import numpy as np, zarr
 from PIL import Image
 from scipy.ndimage import map_coordinates
 Image.MAX_IMAGE_PIXELS = None
 BAND, ITEMS = sys.argv[1], sys.argv[2]
-TP = sys.argv[3] if len(sys.argv) > 3 else f"/data/mega/teach/{os.path.basename(BAND.rstrip('/'))}/it5-rev.npy"
+TP = sys.argv[3] if len(sys.argv) > 3 else f"{MEGA_DATA}/teach/{os.path.basename(BAND.rstrip('/'))}/it5-rev.npy"
 G = np.load(io.BytesIO(subprocess.run(["zstd", "-dqc", BAND + "/geo.npy.zst"], capture_output=True, check=True).stdout))
 tp = np.load(TP, mmap_mode="r")
 s = tp.shape[0] // G.shape[1]

@@ -1,5 +1,5 @@
 /* status lines for the desk status page (agreed with ad5a, 2026-12-11): one append-only JSONL file a run,
-   $MEGA_STATUS_DIR/RUN.jsonl (default /data/mega/status, falling back to ./status), one object a line, flushed at once.
+   $MEGA_STATUS_DIR/RUN.jsonl (default $MEGA_DATA/status, or ./status without that), one object a line, flushed at once.
    Always: t, run, kind, event (start | step | ckpt | probe | end | error); plus host, and nwcq (the scheduler's NWCQ_JOB) when set;
    the caller adds the rest (step, of, loss, sps, mvox_s, lr, gpu_s, vram_gb, ckpt, scores, cfg, msg) as a JSON fragment.
    RUN = KIND-YYYYMMDD-HHMMSS-host, characters kept to [A-Za-z0-9._-]. */
@@ -46,7 +46,9 @@ void status_open(const char *kind, const char *name)
     clean(srun);
     snprintf(skind, sizeof skind, "%s", kind);
     const char *d = getenv("MEGA_STATUS_DIR");
-    if (!d) d = access("/data/mega", W_OK) ? "status" : "/data/mega/status";
+    char dd[1024];
+    if (!d && (d = getenv("MEGA_DATA")) && *d) snprintf(dd, sizeof dd, "%s/status", d), d = dd;
+    if (!d || !*d) d = "status";
     mkdir(d, 0775);
     char p[512];
     snprintf(p, sizeof p, "%s/%s.jsonl", d, srun);

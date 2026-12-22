@@ -1,11 +1,12 @@
 """p4native.py OUT [--boxes B0,B1,...] [--guard G (512)]: mega2 ft2's native 2.4 um Paris 4 items2 rows from the labelled train boxes
-(/data/mega/p4train/boxes.txt: scan 20260411134726 level-0 voxels, 1280^3; bN/target.zarr their 9.362 um irt labels, 328^3).
+($MEGA_DATA/p4train/boxes.txt: scan 20260411134726 level-0 voxels, 1280^3; bN/target.zarr their 9.362 um irt labels, 328^3).
 Per box: the CT fetched from the open-data bucket (level 0, raw chunks) -> OUT/bN/ct.zarr, the labels upsampled (nearest, 2.403 / 9.362)
 -> OUT/bN/target.zarr (both zarr v2, chunks 128, blosc zstd); then OUT/items2-p4n.tsv (name ct coarse tg cf src w enc box).
 Never the eval regions: the p4h ink-eval box (z 64512-65024, y 15360-15872, x 15872-16384) and the Paris 4 harness band
 (sslsources zex, z 50000-55000), each grown by the guard; a box within them is skipped. Every box goes through build/reserved -r first.
 Run on the desk under nice 19 from the mega checkout."""
 import os, sys
+MEGA_DATA = os.environ.get("MEGA_DATA", "mega-data")   # where our items, labels and checkpoints lie
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sr4pairs import fetch_box, reserved_ok
@@ -33,7 +34,7 @@ def main():
         if a == "--guard": g = int(sys.argv[i + 1])
     os.makedirs(out, exist_ok=True)
     rows = []
-    for k, ln in enumerate(open("/data/mega/p4train/boxes.txt")):
+    for k, ln in enumerate(open(MEGA_DATA + "/p4train/boxes.txt")):
         f = ln.split()
         if len(f) < 8: continue
         name, lo, hi = f"b{k}", tuple(map(int, f[2:5])), tuple(map(int, f[5:8]))
@@ -48,7 +49,7 @@ def main():
             ct = fetch_box(URL, lo[0], lo[1], lo[2], n)
             zwrite(os.path.join(d, "ct.zarr"), ct)
             import zarr
-            t9 = zarr.open_array(f"/data/mega/p4train/{name}/target.zarr", mode="r")[:]
+            t9 = zarr.open_array(f"{MEGA_DATA}/p4train/{name}/target.zarr", mode="r")[:]
             ix = [np.minimum((np.arange(n[a]) * R).astype(np.int64), t9.shape[a] - 1) for a in range(3)]
             tg = t9[ix[0]][:, ix[1]][:, :, ix[2]]
             zwrite(os.path.join(d, "target.zarr"), tg)

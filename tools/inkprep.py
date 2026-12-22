@@ -21,6 +21,7 @@ host's surface by label-pixel offsets from the centre (known everywhere in the s
 and N / 2 real ink boxes (their own labels). Each item also gets ITEM-host256.u8.zst, the 256^3 CT box around it (the teacher's
 window; reserved-checked), and ITEM-sup.u8.zst, the shell voxels with a human label (the reference AUC's mask)."""
 import argparse, glob, json, os, subprocess, sys, urllib.request
+MEGA_DATA = os.environ.get("MEGA_DATA", "mega-data")   # where our items, labels and checkpoints lie
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np, tifffile, zarr
 from scipy.ndimage import map_coordinates, uniform_filter
@@ -29,13 +30,13 @@ from numcodecs import Blosc
 ap = argparse.ArgumentParser()
 ap.add_argument("labels"); ap.add_argument("out")
 ap.add_argument("--n", type=int, default=40); ap.add_argument("--side", type=int, default=96); ap.add_argument("--shell", type=float, default=8)
-ap.add_argument("--seed", type=int, default=0); ap.add_argument("--reserved", default="/data/mega/mega-src/build/reserved")
+ap.add_argument("--seed", type=int, default=0); ap.add_argument("--reserved", default=MEGA_DATA + "/mega-src/build/reserved")
 ap.add_argument("--insert", action="store_true")
 ap.add_argument("--ink", default="human", choices=("human", "dg-confident"))
 ap.add_argument("--ink-off", type=float, default=10)
-ap.add_argument("--umb", default="/data/mega/syn/umbP4.json")
+ap.add_argument("--umb", default=MEGA_DATA + "/syn/umbP4.json")
 ap.add_argument("--um", type=float, default=2.4, choices=(2.4, 9.362))
-ap.add_argument("--table", default="/data/mega/mega-src/data/reserved.tsv"); ap.add_argument("--segs", default="")
+ap.add_argument("--table", default=MEGA_DATA + "/mega-src/data/reserved.tsv"); ap.add_argument("--segs", default="")
 A = ap.parse_args()
 S3 = "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHercParis4"
 CT = S3 + "/volumes/20260411134726-2.400um-0.2m-78keV-masked.zarr/0"          # 128^3 raw chunks

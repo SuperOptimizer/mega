@@ -3,8 +3,9 @@ label and the it5 teacher. BAND: a2's band dir (geo.npy.zst: level-0 position an
 lift prefix whose boxes cover it (ITEMS-bK/prep.json, tools/lift25d.py) with each box's prediction at ITEMS-bK/pred-NAME/ink.u8.zst
 (mega infer over the box's vol9.zarr); PRED: NAMEs. Per geo pixel inside a box (16 voxels clear of its faces): the prediction's max
 over -K..K voxels (9.362 um, default 2) along the normal. AUC against the label (255 vs 110) and against the teacher (p >= 0.7 vs
-p <= 0.3, TEACH = /data/mega/teach/BANDNAME/it5-rev.npy), on the pixels the boxes cover."""
+p <= 0.3, TEACH = $MEGA_DATA/teach/BANDNAME/it5-rev.npy), on the pixels the boxes cover."""
 import io, json, os, subprocess, sys
+MEGA_DATA = os.environ.get("MEGA_DATA", "mega-data")   # where our items, labels and checkpoints lie
 import numpy as np
 from PIL import Image
 from scipy.ndimage import map_coordinates
@@ -15,7 +16,7 @@ pos_args = [x for i, x in enumerate(a[1:], 1) if not x.startswith("--") and a[i 
 BAND, ITEMS, NAMES = pos_args[0], pos_args[1], pos_args[2:]
 G = np.load(io.BytesIO(subprocess.run(["zstd", "-dqc", BAND + "/geo.npy.zst"], capture_output=True, check=True).stdout))
 L = np.asarray(Image.open(BAND + "/label.png"))
-TP = np.load(f"/data/mega/teach/{os.path.basename(BAND.rstrip('/'))}/it5-rev.npy", mmap_mode="r")
+TP = np.load(f"{MEGA_DATA}/teach/{os.path.basename(BAND.rstrip('/'))}/it5-rev.npy", mmap_mode="r")
 s = L.shape[0] // G.shape[1]
 ii, jj = np.mgrid[0:G.shape[1], 0:G.shape[2]]
 zyx = G[:3].reshape(3, -1).T.astype(np.float64); nrm = G[3:].reshape(3, -1).T.astype(np.float64)

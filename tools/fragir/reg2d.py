@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """fragir/reg2d.py: 2-D registration of a moving image to a fixed one by coarse-to-fine tile NCC of DoG images and a smooth field
-(robust neighbourhood local-affine fit). Ported from ufsm2's fragir (read only: /vesuvius/ufsm/ufsm2/fragir/reg2d.py; ufsm is
+(robust neighbourhood local-affine fit). Ported from ufsm2's fragir (ufsm is
 deprecated), where it put PHerc0343P's label canvas face on the CT's ray-cast face (CT to CT, p50 12.8 um). Unchanged but for the
 arguments: reg2d.py DIR dz dx [FIXED.npy [MOVING.npy [OUT.npz]]] [--um PX]: the moving image's (v, u) -> the fixed image's
 (v + dz, u + dx); px size PX um (default 8.86) for the residual print. Zero = outside either image."""

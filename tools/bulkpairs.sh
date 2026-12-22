@@ -7,7 +7,7 @@
 # GPURUN='nice -n 19', CPU only); every fixed box is checked against the reserved regions before it is built and
 # both boxes after; a region's moving chunks are deleted once it is built (the fixed ones are kept: small). Times go to OUT/bulk.log.
 set -u
-T=$1 O=$2 C=$3 PY=${PY:-/data/inksdk-venv-villa/bin/python} GPURUN=${GPURUN:-sh third_party/nwc/scripts/gpurun.sh -g mega -e 1800} MEM=${MEM:-36G}
+T=$1 O=$2 C=$3 PY=${PY:-python3} GPURUN=${GPURUN:-sh third_party/nwc/scripts/gpurun.sh -g mega -e 1800} MEM=${MEM:-36G}
 mkdir -p "$O"
 (   # fetcher
     while IFS="$(printf '\t')" read -r n s td fu mu cz cy cx r; do

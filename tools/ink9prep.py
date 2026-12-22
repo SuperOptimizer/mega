@@ -6,12 +6,13 @@ The labels (CASE_inklabels.zarr, CASE_validation_mask.zarr: [21][H][W] u8 on the
 2.4 um scan; channel 10 is the surface) are read only inside the validation mask. Their .zattrs give that surface volume: its
 segment and the 2.4 um scan (MOVING). The segment's mesh on MOVING (open-data .../segments/SEG/mesh/<id>-on-MOVING-<um>um.tifxyz,
 stored every 20 level-0 canvas px = every 5 label px, upsampled bilinearly as tools/p4prep.py does) gives each label pixel's
-position and normal on MOVING; the refined scan transform MOVING_to_FIXED (/data/mega/transforms/SCROLL/transforms: affine plus a
+position and normal on MOVING; the refined scan transform MOVING_to_FIXED ($MEGA_DATA/transforms/SCROLL/transforms: affine plus a
 residual field, p50 ~1 um; fixed -> moving m = A^-1 (p + D(p)) as src/pair.c, inverted here by fixed-point iteration
 p = A m - D(p)) carries them to the 9.362 um scan FIXED. That scan's chunks around the points are fetched into OUT/src/ct.zarr; OUT/
 vol9.zarr (the crop, u8), surf.npz (pos in vol9 voxels, nrm, ink = channel 10 > 0 (the labels are 0 / 1), ij = label px), prep.json. Score with
 tools/fragscore.py / surfprofile.py / val.sh as the other items. Validation only: never trained on."""
 import json, os, re, subprocess, sys, urllib.parse, urllib.request
+MEGA_DATA = os.environ.get("MEGA_DATA", "mega-data")   # where our items, labels and checkpoints lie
 import numpy as np, tifffile, zarr
 from numcodecs import Blosc
 
@@ -22,7 +23,7 @@ MAXP = int(a[a.index("--max-points") + 1]) if "--max-points" in a else 3_000_000
 S3 = "https://vesuvius-challenge-open-data.s3.amazonaws.com"
 BK = "https://huggingface.co/buckets/scrollprize/datasets/resolve/ink_9um/labels/aligned-scrollprizeorg-21slices/" + CASE
 BKAPI = "https://huggingface.co/api/buckets/scrollprize/datasets/tree/ink_9um/labels/aligned-scrollprizeorg-21slices/" + CASE
-TR = "/data/mega/transforms"
+TR = MEGA_DATA + "/transforms"
 os.makedirs(OUT + "/src", exist_ok=True)
 
 def get(url, dst=None):

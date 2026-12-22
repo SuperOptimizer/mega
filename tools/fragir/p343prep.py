@@ -1,7 +1,7 @@
 """fragir/p343prep.py DST: PHerc0343P's published IR (dl.ash2txt fragments/PHerc0343P/paths/2um_front_surface/343P_{ir,inklabels,mask}.png,
 a canvas of its own) onto the CT, as a fragment for tools/fragprep.py + irtarget.py.
 
-Ported from ufsm2's fragir (read only: /vesuvius/ufsm/ufsm2/fragir; ufsm is deprecated): its reg2d registered that label canvas
+Ported from ufsm2's fragir (ufsm is deprecated): its reg2d registered that label canvas
 to the published front-surface mesh (open-data PHerc0343P/segments/20250511003658, on the 2.215 um scan 20260304131111) by
 coarse-to-fine tile NCC of the canvas face against the CT's (residual p50 12.8 um, p90 27.7 um); its map (p343/MAP.npz: dz, dx on a
 16-px grid of level-2 px, the matched tiles) and the mesh (src/PHerc0343P-2.215um-111keV/tifxyz_raw) are used here as they are.
@@ -11,13 +11,14 @@ Writes DST/surfsrc.npz (xyz, nrm, ink, mask, ir, ij, shape: fragprep's input in 
 (the CT: the 2.215 um scan's level 2, 8.86 um) and fetches that level's chunks near the surface into DST/volsrc.zarr.
   p343prep.py DST [MAP.npz]   (default map: p343/map_mesh.npz; checked against fragir's own warped labels, src/.../inklabels_raw.tif)"""
 import json, os, subprocess, sys
+MEGA_DATA = os.environ.get("MEGA_DATA", "mega-data")   # where our items, labels and checkpoints lie
 import numpy as np
 import tifffile
 from PIL import Image
 from scipy import ndimage as ndi
 
 Image.MAX_IMAGE_PIXELS = None
-F = "/vesuvius/ufsm/ufsm2/fragir"
+F = os.environ.get("FRAGIR", MEGA_DATA + "/fragir")
 DST = sys.argv[1]; MAPF = sys.argv[2] if len(sys.argv) > 2 else f"{F}/p343/map_mesh.npz"
 MESH = f"{F}/src/PHerc0343P-2.215um-111keV/tifxyz_raw"
 U = "https://dl.ash2txt.org/fragments/PHerc0343P/paths/2um_front_surface"

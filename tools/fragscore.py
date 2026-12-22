@@ -56,9 +56,10 @@ for k in ks:
     if first is None: first = best
 # a probe line for the status page (MEGA_STATUS_RUN = the run's name; ITEM = MEGA_STATUS_ITEM, default the first dir's name)
 import os, socket, time
+MEGA_DATA = os.environ.get("MEGA_DATA", "mega-data")   # where our items, labels and checkpoints lie
 if os.environ.get("MEGA_STATUS_RUN"):
     best = max(rows, key=lambda r: r["auc"])
-    d = os.environ.get("MEGA_STATUS_DIR", "/data/mega/status"); os.makedirs(d, exist_ok=True)
+    d = os.environ.get("MEGA_STATUS_DIR", MEGA_DATA + "/status"); os.makedirs(d, exist_ok=True)
     run = "".join(c if c.isalnum() or c in "._-" else "-" for c in os.environ["MEGA_STATUS_RUN"])
     item = os.environ.get("MEGA_STATUS_ITEM", os.path.basename(args[0].rstrip("/")))
     line = {"t": round(time.time(), 1), "run": run, "kind": "val", "event": "probe", "host": socket.gethostname(),

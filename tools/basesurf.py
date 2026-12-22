@@ -5,13 +5,14 @@ level 0 (OUT/sv.zarr/0, [21][H][W] u8), and the model's own inference (villa mer
 from the staged copy KOINE, CPU, both layer directions) predicts the 2D map; each point's score is the map at its grid cell. Prints
 the AUC per direction and for their mean (the harness doesn't trust the normal's sign). Needs a 2D grid (p4h's points have none)."""
 import json, os, subprocess, sys
+MEGA_DATA = os.environ.get("MEGA_DATA", "mega-data")   # where our items, labels and checkpoints lie
 import numpy as np, zarr
 from scipy.ndimage import map_coordinates
 import tifffile
 
 item, ck, out = sys.argv[1:4]
 name = sys.argv[4] if len(sys.argv) > 4 else os.path.basename(item.rstrip("/"))
-K = os.environ.get("KOINE", "/data/mega/hf/src-koine-47a9c37/ink-detection")
+K = os.environ.get("KOINE", MEGA_DATA + "/hf/src-koine-47a9c37/ink-detection")
 os.makedirs(out, exist_ok=True)
 S = np.load(item + "/surf.npz")
 pos, nrm, ink, ij, sh = S["pos"].astype(np.float64), S["nrm"].astype(np.float64), S["ink"].astype(bool), S["ij"], tuple(S["shape"])

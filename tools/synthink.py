@@ -2,9 +2,9 @@
 synthetic ink helps (coordinator / user, 2026-12-17).
 
 Ink sources (each a 9.362 um box with an ink map; per source its ink contrast on the sheet, in units of the nearby no-ink sheet's sd):
-  Paris 4 training boxes (/data/mega/p4train/bK) with the upstream 3D ink model's prediction (pred-dg78k: ink_3d_dino_guided, base:dg,
+  Paris 4 training boxes ($MEGA_DATA/p4train/bK) with the upstream 3D ink model's prediction (pred-dg78k: ink_3d_dino_guided, base:dg,
   labels:dg-pseudo) and with their human labels (target.zarr, labels:vc-ink-human); the it5 teacher's lifted PHerc1667 boxes
-  (/data/mega/teach/items/T-*, labels:teach1667).
+  ($MEGA_DATA/teach/items/T-*, labels:teach1667).
 Footprints: letter-shaped crops of the real 2D labels (a2's PHerc1667 band labels, ink_9um's human labels: labels:vc-ink-human)
 resampled from 2.4 to 9.362 um.
 Hosts: ITEMS' irt items (allowed: not listed as excluded or pending in ALLOWTXT, a mega ft OUT/allow.txt), boxes up to 420 voxels a
@@ -19,6 +19,7 @@ Out: OUT/syn-NNN/{vol9.zarr, irtarget.zarr, prep.json (host, sources, footprints
 item plus its paired negative (neg-NNN: the untouched host, same weight). Sources: the host's own + the ink source's + the footprint
 labels + labels:synthetic-ink."""
 import argparse, glob, json, os, re, subprocess, sys
+MEGA_DATA = os.environ.get("MEGA_DATA", "mega-data")   # where our items, labels and checkpoints lie
 import numpy as np, zarr
 from numcodecs import Blosc
 from PIL import Image
@@ -68,7 +69,7 @@ def add_src(name, v, ink, no, toks):
     k, s = float(z.mean()), float(np.sqrt(max(z.var() - 1.0, 0.0)))
     src.append({"name": name, "k": k, "s": s, "toks": toks, "scroll": toks[0]}); cached[name] = src[-1]
     print(f"# source {name}: ink {int(I.sum())} vox, contrast k {k:+.3f} sd, extra spread {s:.3f}", file=sys.stderr)
-for b in sorted(glob.glob("/data/mega/p4train/b*/")):
+for b in sorted(glob.glob(MEGA_DATA + "/p4train/b*/")):
     v = rd(b + "vol9.zarr")
     pf = b + "pred-dg78k/ink.u8.zst"
     if os.path.exists(pf):
@@ -76,7 +77,7 @@ for b in sorted(glob.glob("/data/mega/p4train/b*/")):
         add_src(f"p4dg-{os.path.basename(b[:-1])}", v, p >= 179, p <= 76, ["scroll:PHercParis4", "labels:dg-pseudo", "base:dg"])
     t = rd(b + "target.zarr")
     add_src(f"p4lab-{os.path.basename(b[:-1])}", v, t == 255, t == 1, ["scroll:PHercParis4", "labels:vc-ink-human"])
-for b in sorted(glob.glob("/data/mega/teach/items/T-*-b*/")):
+for b in sorted(glob.glob(MEGA_DATA + "/teach/items/T-*-b*/")):
     if not os.path.exists(b + "irtarget.zarr/.zarray"): continue
     v, t = rd(b + "vol9.zarr"), rd(b + "irtarget.zarr")
     add_src(f"teach-{os.path.basename(b[:-1])}", v, t >= 179, t == 1, ["scroll:PHerc1667", "labels:teach1667"])
@@ -87,10 +88,10 @@ assert src, "no ink sources"
 # --- footprints: 64^2 letter crops of the 2D labels at 9.362 um ---
 fp = []
 if A.fp == "frag":   # (the fragments' ink labels at their scans' voxel size, from fetch.json's zarr name: 54keV_3.24um_.zarr)
-    FPS = [(f"/data/mega/frag/frag{k}/inklabels.png", float(re.search(r"_([0-9.]+)um", json.load(open(f"/data/mega/frag/frag{k}/fetch.json"))["zarr"]).group(1)))
+    FPS = [(f"{MEGA_DATA}/frag/frag{k}/inklabels.png", float(re.search(r"_([0-9.]+)um", json.load(open(f"{MEGA_DATA}/frag/frag{k}/fetch.json"))["zarr"]).group(1)))
            for k in (1, 2, 3, 4)]
     FPTOK = ["scroll:frag-dls", "labels:frag-ir"]
-else: FPS, FPTOK = [(lp, 2.399) for lp in sorted(glob.glob("/data/unwrap/p1667/ink/lay/w0*/label.png"))], ["scroll:PHerc1667"]
+else: FPS, FPTOK = [(lp, 2.399) for lp in sorted(glob.glob(MEGA_DATA + "/p1667/lay/w0*/label.png"))], ["scroll:PHerc1667"]
 for lp, um_ in FPS:
     L = np.asarray(Image.open(lp).convert("L")) >= 128 if A.fp == "frag" else np.asarray(Image.open(lp)) == 255
     f = 9.362 / um_; h, w = int(L.shape[0] / f), int(L.shape[1] / f)
@@ -140,10 +141,10 @@ def scan_mid(scroll, scan):
             except Exception: pass
     return _shape[(scroll, scan)]
 # published umbilici (control points x y z) in each host scan's frame; PHerc0139's 9.362 um scan: its 2.4 um one's through the transform
-UMBS = {("PHercParis4", "20260411134726"): ("/data/mega/syn/umbP4.json", None),
-        ("PHerc1667", "20251217075048"): ("/vesuvius/ufsm/umbilicus/PHerc1667/umbilicus-full-resolution.json", None),
-        ("PHerc0139", "20250728140407"): ("/data/mega/syn/umb0139.json",
-                                          "/data/mega/transforms/PHerc0139/transforms/20260102150214_to_20250728140407/transform.json")}
+UMBS = {("PHercParis4", "20260411134726"): (MEGA_DATA + "/syn/umbP4.json", None),
+        ("PHerc1667", "20251217075048"): (MEGA_DATA + "/syn/umb1667.json", None),
+        ("PHerc0139", "20250728140407"): (MEGA_DATA + "/syn/umb0139.json",
+                                          MEGA_DATA + "/transforms/PHerc0139/transforms/20260102150214_to_20250728140407/transform.json")}
 _umb = {}
 def umb_of(scroll, scan):
     if (scroll, scan) not in _umb:

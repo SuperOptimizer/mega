@@ -3,7 +3,7 @@ validation only): the surface map and its images (SURFDIR/{result.ppm, ir.png, i
 pyramid level LEVEL (6th argument: other names for those four files), only the chunks within 2 chunks of the surface (the fragment is a thin sheet), into DST/{...,volsrc.zarr}.
 DST/fetch.json records the level and its voxel size factor (2^LEVEL of the surface map's voxels).
   e.g. fragfetchir.py https://dl.ash2txt.org/fragments/Frag1/PHercParis2Fr47.volpkg working/54keV_exposed_surface \\
-                      volumes_zarr/54keV_3.24um_.zarr 1 /data/mega/frag/frag1"""
+                      volumes_zarr/54keV_3.24um_.zarr 1 $MEGA_DATA/frag/frag1"""
 import json, os, subprocess, sys
 import numpy as np
 U, SD, Z, L, D = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
