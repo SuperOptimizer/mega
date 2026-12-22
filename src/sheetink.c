@@ -61,6 +61,7 @@ typedef struct {
     tile *t[8];
     sheet *s;
     float *x, *y;       /* the reader's input [n][17][T][T] and output [n][T][T] */
+    uint8_t *u3;        /* --average with --sheets: the three readers' bytes [n][3][C][C] */
     uint8_t *has;       /* a sheet with any CT in it */
     int64_t T;          /* its reader tiles' side: RT, or RTT where they are turned */
     double b, str;      /* the turn its tiles were read at (--turn), and the fibres' strength */
@@ -78,6 +79,14 @@ typedef struct run {
     ink_model *m;
     int64_t RT, RTT;    /* the reader's tile side; a turned crop's */
     ink_model *mt;      /* the reader at RTT */
+    /* --average: the mean of three readers' ranks in the reader's place */
+    const char *avg[3];     /* reader-v3, Studio, the rank tables; [0] null: off */
+    ink_model *m3, *mt3, *ms;
+    float rank[3][256];     /* a reader's u8 value -> its rank among its own values on papyrus (0 .. 1): reader, reader-v3, Studio */
+    float *sx, *sy;         /* Studio's windows in flight */
+    int64_t nwin;
+    double tv3, tstudio;
+    FILE *ka;
     double tdeg, tstr;  /* a crop is turned from this angle (degrees) and this strength up; else it is read as it stands */
     int dir, batch, nw, nc, fake, turn;
     double out, in;     /* voxels written from the inner face into the sheet, and toward the umbilicus */
@@ -379,7 +388,7 @@ static void *sheeter(void *v)
                     float *o = x + q->n * tv;
                     for (int z = 0; z < SHEET_LAYERS; z++) memcpy(o + z * T2, x + (SHEET_LAYERS - 1 - z) * T2, sizeof(float) * (size_t)T2);
                 }
-                free(q->s[i].img), q->s[i].img = nullptr;
+                if (!r->avg[0]) free(q->s[i].img), q->s[i].img = nullptr;   /* (Studio reads it) */
             }
         }
         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
@@ -417,6 +426,135 @@ static void fake_wsm(const run *r, tbuf *b)
 static void tile_run(run *r, tbuf *b)   /* its outputs are there */
 {
     pthread_mutex_lock(&r->mu), b->st = 2, pthread_cond_broadcast(&r->cv), pthread_mutex_unlock(&r->mu);
+}
+/* ---- the average of three readers (--average) ----
+   Each reader's probability of a sheet's pixel, as a byte, becomes its rank among the reader's own values on papyrus (a fixed table, the same
+   for every scroll and either layer order); the mean of the three ranks takes the reader's place. reader-v3 sees what the reader sees. Studio
+   (inksdk's studio lane) sees the sheet as it stands with SB pixels of its mirror image round it: windows of 128 px, their middle 96 on
+   multiples of 64, Hann-weighted, on the middle 16 layers. Windows whose middle holds no papyrus of the sheet are not run: they change nothing
+   that is written */
+enum { SB = 60, SW = 128, SK = 96, SO = (SW - SK) / 2, SS = 64, SD = 16, SBATCH = 16, SCH = 4 * SBATCH };
+static const int64_t SV = (int64_t)SD * SW * SW;
+static uint8_t byte(float p) { return (uint8_t)(fminf(fmaxf(p, 0), 1) * 255 + .5f); }
+typedef struct { int n, i[SCH], y[SCH], x[SCH]; float *out, *wt; } wins;   /* windows waiting: of map i, the middle's corner in the sheet's square */
+static void studio_run(run *r, wins *w)
+{
+    const int C = r->c.C;
+    float h[SK];
+    for (int k = 0; k < SK; k++) h[k] = (float)(.5 - .5 * cos(2 * M_PI * (k + .5) / SK));
+    if (r->fake)   /* (a middle layer) */
+        for (int64_t j = 0; j < w->n; j++)
+            for (int64_t k = 0; k < SW * SW; k++) r->sy[j * SW * SW + k] = r->sx[j * SV + 7 * SW * SW + k] / 255;
+    else if (w->n) ink_run_tiles(r->ms, r->sx, w->n, r->sy);
+    for (int j = 0; j < w->n; j++)
+        for (int a = 0; a < SK; a++)
+            for (int b = 0; b < SK; b++) {
+                const int y = w->y[j] + a, x = w->x[j] + b;
+                if (y < 0 || y >= C || x < 0 || x >= C) continue;
+                const int64_t k = ((int64_t)w->i[j] * C + y) * C + x;
+                w->out[k] += r->sy[((int64_t)j * SW + a + SO) * SW + b + SO] * (h[a] * h[b]), w->wt[k] += h[a] * h[b];
+            }
+    r->nwin += w->n, w->n = 0;
+}
+static void fake_window(const uint8_t *v, int S, int dir, int y0, int x0, float *t)
+{
+    for (int z = 0; z < SD; z++)
+        for (int a = 0; a < SW; a++)
+            for (int b = 0; b < SW; b++) {
+                const int64_t y = mx(0, mn(S - 1, y0 + a)), x = mx(0, mn(S - 1, x0 + b)), l = dir == INK_REVERSE ? SD - z : z + 1;
+                t[((int64_t)z * SW + a) * SW + b] = v[(l * S + y) * S + x];
+            }
+}
+static void studio(run *r, const crop *q, float *out)   /* out [n][C][C], n the sheets, or both layer orders of them */
+{
+    const int C = r->c.C, S = C + 2 * SB, n = q->n * (r->keep ? 2 : 1);
+    const int64_t C2 = (int64_t)C * C, S2 = (int64_t)S * S;
+    uint8_t *v = xm((size_t)(SHEET_LAYERS * S2)), *any = xm((size_t)C2);
+    int *from = xm(sizeof(int) * (size_t)S);
+    wins w = {.out = out, .wt = calloc((size_t)(n * C2), sizeof(float))};
+    if (!w.wt) die("out of memory");
+    memset(out, 0, sizeof(float) * (size_t)(n * C2));
+    for (int i = 0; i < S; i++) from[i] = i - SB >= C ? 2 * (C - 1) - (i - SB) : abs(i - SB);
+    for (int i = 0; i < n; i++) {
+        const sheet *e = q->s + i % q->n;
+        const int dir = i < q->n ? r->dir : INK_BOTH - r->dir;
+        for (int z = 0; z < SHEET_LAYERS; z++)
+            for (int y = 0; y < S; y++) {
+                const uint8_t *a = e->img + ((int64_t)z * C + from[y]) * C;
+                uint8_t *d = v + ((int64_t)z * S + y) * S;
+                for (int x = 0; x < S; x++) d[x] = a[from[x]];
+            }
+        for (int y = 0; y < SB + C; y += SS)
+            for (int x = 0; x < SB + C; x += SS) {
+                int in = 0;
+                for (int a = y > SB ? y - SB : 0; a < y - SB + SK && a < C && !in; a++)
+                    for (int b = x > SB ? x - SB : 0; b < x - SB + SK && b < C && !in; b++) in = e->m[(int64_t)a * C + b];
+                if (!in) continue;
+                float *t = r->sx + w.n * SV;
+                if (r->fake) fake_window(v, S, dir, y - SO, x - SO, t);
+                else if (ink_prepare_tile(r->ms, v, SHEET_LAYERS, S, S, dir, y - SO, x - SO, t) < 0) die("Studio's window cannot be made");
+                w.i[w.n] = i, w.y[w.n] = y - SB, w.x[w.n] = x - SB;
+                if (++w.n == SCH) studio_run(r, &w);
+            }
+    }
+    studio_run(r, &w);
+    for (int i = 0; i < n; i++) {
+        const uint8_t *g = q->s[i % q->n].img;   /* no CT in any of the layers read: 0, as the lane has it */
+        memset(any, 0, (size_t)C2);
+        for (int64_t z = 1; z <= SD; z++)
+            for (int64_t k = 0; k < C2; k++) any[k] |= g[z * C2 + k];
+        for (int64_t k = 0; k < C2; k++) {
+            const float t = w.wt[i * C2 + k];
+            out[i * C2 + k] = any[k] && t > 0 ? out[i * C2 + k] / fmaxf(t, 1e-12f) : 0;
+        }
+    }
+    free(v), free(any), free(w.wt), free(from);
+}
+static void average(run *r, crop *q, float *tmp)   /* q->y, the reader's probabilities, made the mean of the three ranks */
+{
+    const int C = r->c.C, o = (int)(q->T - C) / 2, turn = q->T == r->RTT;
+    const int64_t T2 = q->T * q->T, C2 = (int64_t)C * C, n = q->n * (r->keep ? 2 : 1);
+    float *y3 = xm(sizeof(float) * (size_t)(n * T2)), *ys = xm(sizeof(float) * (size_t)(n * C2));
+    if (r->ka) q->u3 = xm((size_t)(q->n * 3 * C2));
+    const double t0 = now();
+    if (r->fake)
+        for (int64_t i = 0; i < n * T2; i++) y3[i] = 1 - q->y[i];
+    else {
+        ink_run_tiles(turn ? r->mt3 : r->m3, q->x, n, y3);
+        for (int64_t i = 0; turn && i < n; i++) turn_back(y3 + i * T2, tmp, (int)q->T, C, q->b);
+    }
+    const double t1 = now();
+    studio(r, q, ys);
+    r->tv3 += t1 - t0, r->tstudio += now() - t1;
+    for (int64_t i = 0; i < n; i++) {
+        uint8_t *k3 = r->ka && i < q->n ? q->u3 + i * 3 * C2 : nullptr;
+        for (int y = 0; y < C; y++) {
+            float *a = q->y + i * T2 + (y + o) * q->T + o;
+            const float *b = y3 + i * T2 + (y + o) * q->T + o, *c = ys + i * C2 + (int64_t)y * C;
+            for (int x = 0; x < C; x++) {
+                const uint8_t u[3] = {q->has[i % q->n] ? byte(a[x]) : 0, q->has[i % q->n] ? byte(b[x]) : 0, byte(c[x])};
+                if (k3) k3[(int64_t)y * C + x] = u[0], k3[C2 + (int64_t)y * C + x] = u[1], k3[2 * C2 + (int64_t)y * C + x] = u[2];
+                a[x] = (r->rank[0][u[0]] + r->rank[1][u[1]] + r->rank[2][u[2]]) / 3;
+            }
+        }
+    }
+    for (int i = 0; i < q->n; i++) free(q->s[i].img), q->s[i].img = nullptr;
+    free(y3), free(ys);
+}
+static int ranks_open(run *r)   /* 256 lines of three numbers, each column rising within 0 .. 1; # comments */
+{
+    FILE *f = fopen(r->avg[2], "r");
+    char ln[512];
+    int n = 0, bad = !f;
+    while (f && fgets(ln, sizeof ln, f)) {
+        if (*ln == '#' || *ln == '\n') continue;
+        if (n == 256 || sscanf(ln, "%f %f %f", &r->rank[0][n < 256 ? n : 0], &r->rank[1][n < 256 ? n : 0], &r->rank[2][n < 256 ? n : 0]) != 3) { bad = 1; break; }
+        for (int k = 0; k < 3; k++) bad |= !(r->rank[k][n] >= 0 && r->rank[k][n] <= 1) || (n && r->rank[k][n] < r->rank[k][n - 1]);
+        n++;
+    }
+    if (f) fclose(f);
+    if (bad || n != 256) return fprintf(stderr, "mega sheetink: %s: not 256 lines of three rising ranks\n", r->avg[2]), 1;
+    return 0;
 }
 static void gpu(run *r)   /* the two nets, on the thread that made them: a crop's sheets as soon as they are there, else the next tile */
 {
@@ -463,6 +601,7 @@ static void gpu(run *r)   /* the two nets, on the thread that made them: a crop'
             if (fly) nt_sync(), tile_run(r, fly), fly = nullptr;
             for (int64_t i = 0; turn && i < n; i++) turn_back(q->y + i * T2, tmp, (int)q->T, r->c.C, q->b);
             r->tread += now() - t1;
+            if (r->avg[0]) average(r, q, tmp);
         } else {
             if (r->fake) fake_wsm(r, b);
             else if (wsm_tile_start(r->wsm, WS, b->x, b->fg, b->bp, b->p96, b->d96, nullptr, b->cs)) return fail(r);
@@ -694,6 +833,7 @@ static int keep_sheets(run *r, const crop *q)
                 fwrite(u, 1, (size_t)C, f ? r->kf : r->kr);
             }
     }
+    if (r->ka) fwrite(q->u3, 1, (size_t)(q->n * 3 * (int64_t)C * C), r->ka), bad |= ferror(r->ka);
     free(u);
     bad |= ferror(r->kix) || ferror(r->kr) || ferror(r->kf);
     if (bad) fprintf(stderr, "mega sheetink: cannot write in %s\n", d);
@@ -738,7 +878,7 @@ static void *blender(void *v)
                         if (!*c) *c = 1;
                     }
         sheets_free(q->s, q->n), q->s = nullptr;
-        free(q->x), free(q->y), free(q->has), q->x = q->y = nullptr, q->has = nullptr;
+        free(q->x), free(q->y), free(q->has), free(q->u3), q->x = q->y = nullptr, q->has = q->u3 = nullptr;
         r->tblend += now() - t0;
         pthread_mutex_lock(&r->mu);
         q->st = FREE;
@@ -863,18 +1003,22 @@ static int same_or_put(const char *path, const char *b)
 static int config(run *r, const char *zarr, const char *lattice, int64_t step, const char *list)
 {
     strm *s = &r->s;
-    char sw[65] = "fake", sr[65] = "fake", sl[65] = "", sp[65] = "", ps[400] = "", p[1300], *b = xm(1 << 20);
+    char sw[65] = "fake", sr[65] = "fake", sl[65] = "", sp[65] = "", ps[400] = "", p[1300], *b = xm(1 << 20), sa[3][65] = {"fake", "fake", "fake"}, av[600] = "";
     if (!r->fake && (sha256(r->wsm, sw) || sha256(r->rdr, sr))) return fprintf(stderr, "mega sheetink: a checkpoint cannot be read\n"), 1;
     const char *pf = getenv("NWC_PREC_SET"), *pn = pf ? strrchr(pf, '/') : nullptr;
     if (pf && *pf && !r->fake && sha256(pf, sp)) return fprintf(stderr, "mega sheetink: %s cannot be read\n", pf), 1;
     if (pf && *pf) snprintf(ps, sizeof ps, "%s sha256 %s", pn ? pn + 1 : pf, sp);   /* (by its bytes: a run may go on in another checkout) */
     if (list && sha256(list, sl)) return fprintf(stderr, "mega sheetink: %s cannot be read\n", list), 1;
+    if (r->avg[0]) {
+        if ((!r->fake && (sha256(r->avg[0], sa[0]) || sha256(r->avg[1], sa[1]))) || sha256(r->avg[2], sa[2])) return fprintf(stderr, "mega sheetink: a reader of --average cannot be read\n"), 1;
+        snprintf(av, sizeof av, "  \"average\": \"the mean of the ranks of three readers: reader, reader-v3 (16 bits), studio@softloss-20261023 (16 bits)\",\n  \"average_sha256\": [\"%s\", \"%s\"],\n  \"ranks_sha256\": \"%s\",\n", sa[0], sa[1], sa[2]);
+    }
     size_t u = (size_t)snprintf(b, 1 << 20,
-        "{\n  \"format\": \"ink.zarr\",\n  \"value\": \"0 not predicted; v = 1..255: the reader's probability (v - 1) / 254, a weighted mean over crops, not rescaled\",\n"
+        "{\n  \"format\": \"ink.zarr\",\n  \"value\": \"0 not predicted; v = 1..255: %s (v - 1) / 254, a weighted mean over crops, not rescaled\",\n%s"
         "  \"wsm_sha256\": \"%s\",\n  \"reader\": \"ink_9um@reader-v4\",\n  \"reader_sha256\": \"%s\",\n  \"zarr\": \"%s\",\n  \"origin\": [0, 0, 0],\n  \"shape\": [%lld, %lld, %lld],\n"
         "  \"crop\": %lld,\n  \"lattice\": \"%s\",\n  \"step\": %lld,\n  \"crops_only\": \"%s\",\n  \"wsm_tile\": %d,\n  \"wsm_tiles_a_crop\": %d,\n  \"wsm_input\": \"%s\",\n  \"reader_tile\": %lld,\n  \"reader_batch\": %d,\n  \"reader_layers\": \"%s\",\n"
         "  \"min_area\": %d,\n  \"band_join_normal_cross\": [%d, %d, %d],\n  \"fold\": %g,\n  \"split\": %d,\n  \"turn_to_fibres\": %d,\n  \"turn_from\": [%g, %g],\n  \"turned_tile\": %lld,\n  \"search\": %d,\n  \"ink_out_in\": [%g, %g],\n  \"ink_half_way\": %s,\n  \"codec\": \"zstd\",\n  \"prec\": \"%s\",\n  \"prec_set\": \"%s\",\n  \"umbilicus\": [",
-        sw, sr, zarr, (long long)s->sh[0], (long long)s->sh[1], (long long)s->sh[2], (long long)s->T, lattice, (long long)step, sl, WS, s->T == WS ? 1 : r->c.tiles, (const char *[]){"zscore", "villa", "nonzero"}[r->wsmin], (long long)r->RT, r->batch, r->dir == INK_REVERSE ? "from the outer side in" : "flipped (a control)", r->c.minarea, r->c.join, r->c.norm,
+        r->avg[0] ? "the mean of three readers' ranks, no probability," : "the reader's probability", av, sw, sr, zarr, (long long)s->sh[0], (long long)s->sh[1], (long long)s->sh[2], (long long)s->T, lattice, (long long)step, sl, WS, s->T == WS ? 1 : r->c.tiles, (const char *[]){"zscore", "villa", "nonzero"}[r->wsmin], (long long)r->RT, r->batch, r->dir == INK_REVERSE ? "from the outer side in" : "flipped (a control)", r->c.minarea, r->c.join, r->c.norm,
         r->c.cross, r->c.fold, r->c.split, r->turn, r->tdeg, r->tstr, (long long)r->RTT, r->c.search, r->out, r->in, r->cap ? "true" : "false", getenv("NWC_PREC") ? getenv("NWC_PREC") : "", ps);
     for (int i = 0; i < r->numb && u < (1 << 20) - 200; i++) u += (size_t)snprintf(b + u, (1 << 20) - u, "%s[%g, %g, %g]", i ? ", " : "", r->umb[i][0], r->umb[i][1], r->umb[i][2]);
     for (int k = 0; k < 3; k++) {
@@ -979,6 +1123,7 @@ int cmd_sheetink(int argc, char **argv)
         else if (!strcmp(argv[i], "--turn") && m) r.turn = atoi(argv[++i]) != 0;
         else if (!strcmp(argv[i], "--turn-from") && m && sscanf(argv[i + 1], "%lf,%lf", &r.tdeg, &r.tstr) == 2) i++;
         else if (!strcmp(argv[i], "--sheets") && m) r.keep = atoi(argv[++i]) != 0;
+        else if (!strcmp(argv[i], "--average") && i + 3 < argc) r.avg[0] = argv[i + 1], r.avg[1] = argv[i + 2], r.avg[2] = argv[i + 3], i += 3;
         else if (!strcmp(argv[i], "--split") && m) r.c.split = atoi(argv[++i]) != 0;
         else if (!strcmp(argv[i], "--wsm-in") && m) {
             const char *w = argv[++i];
@@ -1002,13 +1147,15 @@ int cmd_sheetink(int argc, char **argv)
     const int even = !strcmp(lattice, "even"), body = !strcmp(lattice, "body");
     if (argc < 6 || !umb || (!even && !body && strcmp(lattice, "cubic")))
         return fprintf(stderr, "usage: mega sheetink WSM.pt.zst READER.pth ZARR|URL OUTDIR --umb Y,X|FILE [--z Z0 Z1] [--slab I/N] [--crop 288] [--step 192] [--lattice cubic|even|body] [--only FILE]\n"
-                               "       [--ink OUT,IN] [--cap 0|1] [--tiles 8|4] [--wsm-in villa|zscore|nonzero] [--minarea N] [--band J,N,C] [--fold F] [--split 1|0] [--sheets 0|1] [--turn 1|0] [--turn-from DEG,STRENGTH] [--search V] [--batch B] [--rtile T] [--jobs N] [--cache DIR] [--source URL] [--allow-mismatch] [--flip]\n"
+                               "       [--ink OUT,IN] [--cap 0|1] [--tiles 8|4] [--wsm-in villa|zscore|nonzero] [--minarea N] [--band J,N,C] [--fold F] [--split 1|0] [--sheets 0|1] [--turn 1|0] [--turn-from DEG,STRENGTH] [--search V] [--batch B] [--rtile T] [--jobs N] [--cache DIR] [--source URL] [--average V3.pth STUDIO.safetensors RANKS] [--allow-mismatch] [--flip]\n"
                                "  the crops' corners on multiples of --step: all of them; even: those whose three multiples sum to an even number; body: all even or all odd\n"
                                "  --umb FILE: \"z y x\" lines or json with \"control_points\", linear in z. --flip: the reader is shown each sheet's layers the other way round (a control: ink should go)\n"
                                "  --wsm-in: how WSM's tiles are standardised; else as the checkpoint says (v3: over its nonzero voxels; v2: villa)\n"
                                "  --split 1 (default): a folded crop's sheets are found over up to four planes; 0: the crop is dropped. 1 covers more papyrus (PHerc0211: 93 to 97%%)\n"
                                "    and changes unfolded crops not at all. Ink read in folds is not validated, and about 1 folded plane in 7 may be read from the wrong side\n"
                                "  --sheets 1: the crops' sheets and their ink, read in both layer orders, kept in OUTDIR/sheets (one unbroken run; the second order is a control)\n"
+                               "  --average: the mean of the ranks of three readers (READER, reader-v3, Studio) in the reader's place; RANKS: the readers' rank tables\n"
+                               "    (data/three-ranks.txt). What is written is then no probability. About 22 s more a crop (RTX 5060 Ti)\n"
                                "  --turn 1 (default): the reader sees a crop's sheets turned to the papyrus's fibres (it reads letters turned some 45 degrees badly) where these stand\n"
                                "    --turn-from DEG,STRENGTH (30,.05) or more off the tile's axes; 0: never\n"
                                "  --rtile: the reader's tile, the crop's square with its mirror image round it (the crop rounded up to 32)\n"), 2;
@@ -1083,6 +1230,10 @@ int cmd_sheetink(int argc, char **argv)
     r.nh = (int)mn(r.nw / 3, MAXH), pthread_mutex_init(&r.pm, nullptr), pthread_mutex_init(&r.fm, nullptr), pthread_cond_init(&r.pcv, nullptr), pthread_cond_init(&r.pdone, nullptr);
     r.nc = r.nw + 4, r.q = calloc((size_t)r.nc, sizeof *r.q);
     for (int i = 0; i < r.nc; i++) r.q[i].ct = xm((size_t)(s->T * s->T * s->T));
+    if (r.avg[0]) {
+        if (ranks_open(&r)) return 1;
+        r.sx = xm(sizeof(float) * (size_t)(SCH * SV)), r.sy = xm(sizeof(float) * SCH * SW * SW);
+    }
     if (!r.fake) {
         /* as mega wsm's; auto without a set runs the reader as NWC_PREC=f32 NWC_GEMM=bf16 does */
         setenv("NWC_PREC", "auto", 0), setenv("MEGA_UPCM", "1", 0), setenv("NWC_QCAT_WIDE", "1", 0), setenv("NWC_STORE_BF16", "40", 0), setenv("MEGA_BASE", "wsm2", 1);
@@ -1111,7 +1262,26 @@ int cmd_sheetink(int argc, char **argv)
             ink_run_tiles(r.mt, x, r.batch, y);
             free(x), free(y);
         }
-        printf("mega sheetink: both nets loaded and compiled in %.1f s\n", now() - t0);
+        if (r.avg[0]) {   /* reader-v3 in 16 bits but for the attention's weights, Studio by nwc's rules alone: as they were scored */
+            char *ps = xm(1200);
+            const char *e8 = getenv("NWC_PREC_SET"), *sl = e8 ? strrchr(e8, '/') : nullptr;
+            snprintf(ps, 1200, "%.*sprec-sheetink.set", sl ? (int)(sl - e8 + 1) : 0, sl ? e8 : "");
+            if (!sl || access(ps, R_OK)) return fprintf(stderr, "mega sheetink: --average: prec-sheetink.set is not beside NWC_PREC_SET (run sheetink.sh)\n"), 1;
+            static ink_profile p3, pt3, pw;
+            p3 = *ink_profile_find("ink_9um@reader-v4"), p3.tile = (int)r.RT, p3.stride = p3.tile / 2;
+            pt3 = p3, pt3.tile = (int)(r.turn ? r.RTT : r.RT), pt3.stride = pt3.tile / 2, pw = *ink_profile_find("studio@softloss-20261023");
+            if (!(r.m3 = ink_model_open(&p3, r.avg[0], r.batch)) || (r.turn && !(r.mt3 = ink_model_open(&pt3, r.avg[0], r.batch))) || !(r.ms = ink_model_open(&pw, r.avg[1], SBATCH))) return 1;
+            ink_model_prec(r.m3, ps), ink_model_prec(r.ms, "");
+            if (r.mt3) ink_model_prec(r.mt3, ps);
+            struct { ink_model *m; int64_t in, out; int b; } a[] = {{r.m3, SHEET_LAYERS * r.RT * r.RT, r.RT * r.RT, r.batch}, {r.mt3, SHEET_LAYERS * r.RTT * r.RTT, r.RTT * r.RTT, r.batch}, {r.ms, SV, SW * SW, SBATCH}};
+            for (int i = 0; i < 3; i++) {
+                if (!a[i].m) continue;
+                x = calloc((size_t)(a[i].b * a[i].in), sizeof *x), y = xm(sizeof *y * (size_t)(a[i].b * a[i].out));
+                ink_run_tiles(a[i].m, x, a[i].b, y);
+                free(x), free(y);
+            }
+        }
+        printf("mega sheetink: the nets loaded and compiled in %.1f s\n", now() - t0);
         if (de && !strcmp(de, "1")) return fprintf(stderr, "mega sheetink: MCUDA_DRY: kernels compiled, nothing written\n"), 0;
     } else fprintf(stderr, "mega sheetink: MEGA_INFER_FAKE: no net is run, the output is a test pattern\n");
     if (config(&r, zarr, lattice, step, list)) return 1;
@@ -1125,7 +1295,8 @@ int cmd_sheetink(int argc, char **argv)
         if (was || r.dir != INK_REVERSE) return fprintf(stderr, "mega sheetink: --sheets 1 needs a fresh OUTDIR and no --flip\n"), 1;
         snprintf(kd, sizeof kd, "%s/sheets", s->dir), mkdir(kd, 0777), snprintf(kp, sizeof kp, "%s/geo", kd), mkdir(kp, 0777);
         snprintf(kp, sizeof kp, "%s/index.tsv", kd), r.kix = fopen(kp, "w"), snprintf(kp, sizeof kp, "%s/ink-r.u8", kd), r.kr = fopen(kp, "wb"), snprintf(kp, sizeof kp, "%s/ink-f.u8", kd), r.kf = fopen(kp, "wb");
-        if (!r.kix || !r.kr || !r.kf) return fprintf(stderr, "mega sheetink: cannot write in %s\n", kd), 1;
+        if (r.avg[0]) snprintf(kp, sizeof kp, "%s/readers-r.u8", kd), r.ka = fopen(kp, "wb");
+        if (!r.kix || !r.kr || !r.kf || (r.avg[0] && !r.ka)) return fprintf(stderr, "mega sheetink: cannot write in %s\n", kd), 1;
     }
     if (was) printf("mega sheetink: %lld of %lld chunk layers finished before, kept\n", (long long)was, (long long)(c1 - c0));
     status_open("sheetink", nullptr);
@@ -1138,24 +1309,28 @@ int cmd_sheetink(int argc, char **argv)
         if (pass(&r, c, e)) return status_line("error", "\"msg\": \"sheetink failed\""), fprintf(stderr, "mega sheetink: failed; the same command goes on from the last finished layer\n"), 1;
         c = e;
     }
-    if (r.keep && (fclose(r.kix) | fclose(r.kr) | fclose(r.kf))) return fprintf(stderr, "mega sheetink: %s/sheets: not all written\n", s->dir), 1;
+    if (r.keep && (fclose(r.kix) | fclose(r.kr) | fclose(r.kf) | (r.ka ? fclose(r.ka) : 0))) return fprintf(stderr, "mega sheetink: %s/sheets: not all written\n", s->dir), 1;
     const double t = now() - t0;
     if (s->http) http_forget(s);
     struct rusage ru;
     getrusage(RUSAGE_SELF, &ru);
-    char b[4096], p[1300];
+    char b[4096], p[1300], av[200] = "";
+    if (r.avg[0]) snprintf(av, sizeof av, "\"reader3_s\": %.1f, \"studio_s\": %.1f, \"studio_windows\": %lld, ", r.tv3, r.tstudio, (long long)r.nwin);
     const int64_t nr = r.ncrop[CK_RUN];
     snprintf(b, sizeof b, "{\"z\": [%lld, %lld], \"layers_kept\": %lld, \"s\": %.1f, \"crops_run\": %lld, \"empty\": %lld, \"no_field\": %lld, \"no_band\": %lld, \"folded\": %lld, \"wsm_tiles\": %lld, \"tiles_shared\": %lld, "
              "\"tiles_empty\": %lld, \"sheets\": %lld, \"wsm_s\": %.1f, \"reader_s\": %.1f, \"gpu_idle_s\": %.1f, \"sheet_core_s\": %.1f, \"blend_s\": %.1f, \"blend_write_s\": %.1f, \"chunks_written\": %lld, \"bytes_written\": %lld, "
-             "\"voxels_predicted\": %lld, \"sums_peak_gb\": %.2f, \"u8_peak_gb\": %.2f, \"tiles_peak_gb\": %.2f, \"rss_peak_gb\": %.2f, \"fetched_gb\": %.2f, \"fetch_wait_s\": %.1f, \"mega\": \"%s\", \"nwc\": \"%s\"}\n",
+             "\"voxels_predicted\": %lld, \"sums_peak_gb\": %.2f, \"u8_peak_gb\": %.2f, \"tiles_peak_gb\": %.2f, \"rss_peak_gb\": %.2f, \"fetched_gb\": %.2f, \"fetch_wait_s\": %.1f, %s\"mega\": \"%s\", \"nwc\": \"%s\"}\n",
              (long long)(c0 * C), (long long)mn(c1 * C, s->sh[0]), (long long)was, t, (long long)nr, (long long)r.ncrop[CK_EMPTY], (long long)r.ncrop[CK_NOFIELD], (long long)r.ncrop[CK_NOBAND],
              (long long)r.ncrop[CK_FOLDED], (long long)r.ntile, (long long)r.nshared, (long long)r.ntempty, (long long)r.nsheet, r.twsm, r.tread, r.tidle, r.tsheet, r.tblend, r.tretire, (long long)r.chunks,
              (long long)r.bytes, (long long)r.voxels, (double)r.pblk * S3N * 8 / 1e9, (double)r.pstg * C * C * C / 1e9, (double)r.ptkeep * 4 * WH3 / 1e9, (double)ru.ru_maxrss / 1e6,
-             (double)s->bget / 1e9, s->twait, MEGA_SHA, NWC_SHA);
+             (double)s->bget / 1e9, s->twait, av, MEGA_SHA, NWC_SHA);
     snprintf(p, sizeof p, "%s/run-%lld-%lld%s.json", s->dir, (long long)(c0 * C), (long long)mn(c1 * C, s->sh[0]), was ? "-resumed" : "");
     if (put_file(p, b, strlen(b))) return 1;
     status_line("end", "\"gpu_s\": %.1f, \"msg\": \"%lld crops, out %s\"", t, (long long)nr, s->dir);
     printf("mega sheetink: z %lld .. %lld complete in %.1f s: %s", (long long)(c0 * C), (long long)mn(c1 * C, s->sh[0]), t, b);
+    if (r.ms) ink_model_free(r.ms);
+    if (r.mt3) ink_model_free(r.mt3);
+    if (r.m3) ink_model_free(r.m3);
     if (r.mt) ink_model_free(r.mt);
     ink_model_free(r.m), nt_arr_close(r.a);
     return 0;

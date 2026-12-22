@@ -24,8 +24,10 @@ SOFTWARE.
 
 The licence above covers this repository's code. It does not cover:
 
-- Models used with it, which keep their own licences: reader-v4 (domenicor046/reader-v4) is MIT; the winding surface model v2
-  (scrollprize/winding_surface_model_v2) states none on its page. getmodels.sh fetches both; neither is part of this repository.
+- Models used with it, which keep their own licences: reader-v4 (domenicor046/reader-v4) is MIT; the winding surface models v3 and
+  v2 (scrollprize/winding_surface_model_v3, _v2) state none on their pages. getmodels.sh fetches them; none is part of this repository.
 - Data derived from the Vesuvius Challenge's CT scans: weights and training data made from them, and the ink volumes this code writes,
   are CC BY-NC 4.0.
+- What holds or is made from Studio (studio-softloss-20261023, Priyank Aranke, priyankaranke/vesuvius-studio-multiscroll-cpt, CC BY-NC 4.0): READERS=3's
+  ink volumes and data/three-ranks.txt are CC BY-NC 4.0, with that credit. Studio itself and reader-v3 (MIT) are not part of this repository.
 - third_party/, whose parts carry their own licences.

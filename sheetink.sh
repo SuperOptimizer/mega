@@ -6,10 +6,13 @@
 #   VOXEL=9.362 the voxel size in um, when the name does not say (-9.362um-); MODELS=dir holds wsm3-enc.pt.zst and reader-v4.pth
 #   WSM=2       the winding surface model v2 (wsm2-enc.pt.zst) in place of v3
 #   FAST=0      WSM's encoder and the reader in bf16; else both nets are in 8 bits, the reader taking eight sheets of a crop at a time
+#   READERS=3   the mean of three readers' ranks in reader-v4's place: MODELS also holds reader-v3.pth and
+#               studio-softloss-20261023-ema.safetensors; more ink is shown, some 22 s more a crop. The output is then no probability.
+#               Off, and not our entry: it draws more false ink than reader-v4 when the layers are read back to front (docs/prize-data.md)
 # Every crop is at most 2.5 mm a side and is worked on alone; crops meet only in the output's weighted mean (src/sheetink.c). The same command
 # goes on after an interruption. OUTDIR/ink.zarr: 0 not predicted, else 1 + 254 x the ink's probability.
 set -eu
-[ $# -ge 3 ] || { sed -n '2,11s/^# \{0,1\}//p' "$0"; exit 2; }
+[ $# -ge 3 ] || { sed -n '2,14s/^# \{0,1\}//p' "$0"; exit 2; }
 D=$(cd "$(dirname "$0")" && pwd) Z=$1 O=$2 U=$3; shift 3
 if [ "$U" = - ]; then   # (points in the 9 um volume's level 0)
     S=$(printf %s "$Z" | grep -o 'PHerc[0-9]\{4\}' | head -n 1) || true; U=$D/data/umbilicus/$S.txt
@@ -25,5 +28,10 @@ M=${MODELS:-$D/models} W=wsm${WSM:-3}-enc.pt.zst
 for f in "$W" reader-v4.pth; do [ -s "$M/$f" ] || { echo "sheetink.sh: $M/$f is missing (MODELS)" >&2; exit 1; }; done
 if [ "${FAST:-1}" = 1 ]; then export NWC_PREC_SET="$D/data/prec-sheetink-fp8.set"; set -- --batch 8 "$@"
 else export NWC_PREC_SET="$D/data/prec-sheetink.set"; fi
+if [ "${READERS:-1}" = 3 ]; then
+    [ "${FAST:-1}" = 1 ] || { echo "sheetink.sh: READERS=3 needs FAST=1: the sheet finder and reader-v4 in 8 bits, as it was judged" >&2; exit 2; }
+    for f in reader-v3.pth studio-softloss-20261023-ema.safetensors; do [ -s "$M/$f" ] || { echo "sheetink.sh: $M/$f is missing (MODELS)" >&2; exit 1; }; done
+    set -- --average "$M/reader-v3.pth" "$M/studio-softloss-20261023-ema.safetensors" "${RANKS:-$D/data/three-ranks.txt}" "$@"
+fi
 J=$(nproc); J=$((J > 14 ? 12 : J > 4 ? J - 2 : 2))
 exec "$D/build/mega" sheetink "$M/$W" "$M/reader-v4.pth" "$Z" "$O" --umb "$U" --crop "$C" --step $((C - 96)) --jobs "$J" "$@"

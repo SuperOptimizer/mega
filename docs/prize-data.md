@@ -82,9 +82,10 @@ on one of them (its name carries the scan's date) is fine when the voxels and th
 | WSM v3 (scrollprize/winding_surface_model_v3) | **allowed** (ruled by the user, 2026-12-21) | no licence or card on its page; goes on from an earlier run whose data we do not know. `mega sheetink`'s default sheet finder |
 | scrollprize/PHerc.1667-iteration-1..5 (2.5D ink, MIT) | **allowed** (as teacher) | trained on PHerc1667 segment l_2 only (model cards and config.json `train_segment: l_2`); PHerc1667 is not a Grand-Prize volume, so it has no reserved region; encoder initialised from Kinetics-700 video weights |
 | scrollprize/PHerc.1667-iteration-0 | pending | cross-segment baseline on 500p2a + 658 + 20250910185200 + 20250919125754* (the last is PHerc0009B, non-GP); the cards don't name the scrolls of 658 and 20250910185200: not used until they're known |
-| scrollprize/ink_canonical_2um (ResNet-152 3D, VC's production ink model) | **allowed as a teacher** (ruled by the user, 2026-12-21; pending before) | a model of the Vesuvius Challenge team. Not known: the card and config.json name no training segments, and VC runs it over every scroll's segments, so it may have seen Grand-Prize data. We run it only outside the reserved regions and off the scoring sets; if weights taught by it enter the entry, the entry says so, and says what is not known |
+| scrollprize/ink_canonical_2um (ResNet-152 3D, VC's production ink model) | **allowed as a teacher** (ruled by the user, 2026-12-21; pending before) | a model of the Vesuvius Challenge team. To our knowledge it was not trained on any of the 8-9 um volumes; its full training list isn't published. We run it only outside the reserved regions and off the scoring sets; if weights taught by it enter the entry, the entry says so |
 | ink_canonical_2um's published maps (labels:canonical-2um) | allowed as labels (the same ruling) | on surfaces outside the reserved thirds, the dev set and the scoring sets. The PHerc0139 boxes of 2026-12-20 hold them; they were tagged labels:reader-v34 by mistake until 2026-12-21 |
 | hecate (2.4 and 9.6 um, 3D ink) | **allowed as a teacher** (ruled by the user, 2026-12-21) | a model of the team; its training scrolls are not stated. The same limits and the same disclosure |
+| Studio (`studio-softloss-20261023`, priyankaranke/vesuvius-studio-multiscroll-cpt) | **allowed, as a component and as a teacher** (ruled by the user, 2026-12-22) | no contest scroll in any published training list; weights CC BY-NC 4.0; part of its labels were drafted by ink_canonical_2um (to our knowledge it was not trained on any of the 8-9 um volumes; its full training list isn't published). See the last section |
 
 ### qual's AutomatedFiberVolumes
 
@@ -152,3 +153,64 @@ We trained neither: both are used as published.
 - **WSM v2** (scrollprize/winding_surface_model_v2, no licence or card on its page): windows of 192^3 under z_cut (above). **The list of windows is
   not public**: the config names it (`window_index_192_v9_highz_cert.json`, and the pseudo-sheet manifests) by a path on the team's machine.
   Only the challenge's team can give the scrolls and coordinates.
+
+## Studio, the third reader of `sheetink.sh`'s READERS=3 (2026-12-22)
+
+READERS=3 averages reader-v4, reader-v3 and Studio. Reader-v3 has the corpus listed above for reader-v4 (its train_config.json). Studio is
+`studio-softloss-20261023-ema.safetensors` (SHA-256 96b326286e38de99047f7cab36170c53749a18d5f43e5fde0c7c20f2980b0e90), from the GitHub release of
+priyankaranke/vesuvius-studio-multiscroll-cpt. We did not train it. All below is read from that repository's README, config.json and mixture.json
+(commit bf66f75) and from the public manifest of its Expanded9 data; none of it was asked of or confirmed by the author or the organisers.
+
+**Do any training surfaces lie in the highest third of the 13 contest volumes? None is listed: no contest scroll is in any of its
+training lists**, so no listed surface can be there. All 13 names were searched for in the lists and in the Expanded9 manifest.
+
+| Stage | Data |
+|---|---|
+| 1, from random weights | sparse labels on PHerc0814, 0841 and 0009B |
+| 2, 30,000 updates | Expanded9: PHercParis4 (29 rows), PHerc0172 (13), PHerc0139 (14), PHerc1667 (6), fragments 1-3, 5 and 6, PHerc0500P2, PHercMAN5; Reader v2/v3 rows: PHerc0139 (20), 0500P2 (18), 0343P (5), 0172 (4); stage 1's again |
+| 3, 3,000 updates, the soft loss | the same |
+
+What is known besides:
+- **Licence.** The code is MIT; the weights, the training data and its submission's outputs are CC BY-NC 4.0, the Reader v2 labels MIT.
+- **PHerc0211, a contest scroll, was used to evaluate it, not to train it** (nine labelled segments; "No PHerc0211 pixel was used for training"). It did
+  steer the training: groups of data were weighted by their likeness to PHerc0211's scan, and a setting was changed after its score there fell.
+  The author says that the published checkpoint was not chosen by it. So its scores on PHerc0211 are not wholly independent.
+- PHerc1447 occurs only in the name of an earlier architecture study whose code was reused.
+- PHerc0139 w044 is among its training rows; w047 is in none of the three readers' lists.
+- PHerc0841 is in its stage 1: our held-out surfaces of 0841 are not held out for Studio, nor for the average.
+- Some of the training scans of PHercParis4 and PHerc1667 are the Diamond ones (7.91 um).
+
+The teacher of part of its labels: many were drafted by scrollprize/ink_canonical_2um, then reviewed by people. To our knowledge that model was not
+trained on any of the 8-9 um volumes; its full training list isn't published. It is allowed as a teacher (2026-12-21, above).
+
+What is not known:
+- Whether the nine evaluation segments of PHerc0211 lie in its highest third: not stated.
+- Whether a third party can rebuild it in full: the stage 1 data is on Hugging Face behind a form that approves automatically; we have not
+  downloaded it or retrained the net.
+
+What it means for the entry:
+- The non-commercial licence binds whoever ships or uses the weights: an entry that holds them must name them, their author and the
+  licence, and cannot put them under a freer one. The prize page allows that (read 2026-12-22): a non-commercial licence "does not by itself make a
+  submission ineligible", and of the entry's own code, weights and data, "Non-commercial licenses such as CC BY-NC 4.0 are fine."
+- **Ruling (user, 2026-12-22): allowed in the entry, as a component and as a teacher.** Anything that contains Studio or is trained from it (its
+  maps, the average's, a net distilled from them, the weights) is released under CC BY-NC 4.0; our own code stays MIT. The credit that goes with each:
+  > Contains or is derived from Studio (`studio-softloss-20261023`) by Priyank Aranke, https://github.com/priyankaranke/vesuvius-studio-multiscroll-cpt,
+  > licensed under CC BY-NC 4.0 (https://creativecommons.org/licenses/by-nc/4.0/). Changes: [what we did, e.g. averaged with two other readers; distilled].
+- **A net distilled from the average** has Studio's outputs among its training labels, so it goes out under the same licence and credit. It also inherits
+  reader-v3's and v4's corpora, which hold no contest scroll. Its record should list all three teachers.
+
+**READERS=3 is off, and is not the entry (2026-12-22).** Its rules were written before its scores. In the right layer order it passed: on PHerc1447 w058 +
+w060 .503 of the hand-labelled centre lines are shown where 3% of blank papyrus is falsely marked, reader-v4 .398; on PHerc0211 it did no harm (no gain
+is claimed there: the reference holds reader-v3's maps). **With the layers back to front, a control that should show nothing, it missed on both scrolls:**
+
+| Layers reversed, at each one's own right-order level | reader-v4 | average | difference | limit |
+|---|---|---|---|---|
+| PHerc1447 w058 + w060 | .182 | .229 | +.047 | +.010 |
+| PHerc0211, share of clear papyrus marked | .161 | .244 | +.083 | +.030 |
+| PHerc0211, share of the ink points marked, fixed tables (below) | .179 | .282 | +.104 | +.010 |
+
+The third row is a second, separate rule: one fixed set of tables, made from five other scrolls without labels (PHerc0191, 0257, 0268, 1218, 1545), in place
+of each scroll's own. It passed its other three conditions (PHerc0139 w047 .418 against .278, a surface we had seen before; no harm on 0211; no
+loss against each scroll's own tables) and missed this one. The rule allows no further tables after a miss, so those aren't shipped either.
+
+The rank tables (data/three-ranks.txt) come from the three readers' outputs on 418 sheets of PHerc0139 (w047 and w044), without labels.

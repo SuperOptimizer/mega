@@ -139,6 +139,20 @@ for C, G in ((224, 96), (192, 128)):
     run(v, d + "r3", *A, "--only", l, "--turn-from", "46,0"); check(t + " a crop under the limits is read as without --turn: the same bytes", files(d + "r3") == a)
     run(v, d + "ks", *A, "--only", l, "--sheets", "1", "--turn", "0"); k = d + "ks/sheets/"; ix = [q.split("\t") for q in open(k + "index.tsv")]
     check(t + " --sheets 1: the same ink, and every sheet kept with both reads", files(d + "ks") == a and len(ix) == n[0] == rep(d + "ks")["sheets"] and all(os.path.getsize(k + f) == n[0]*C*C for f in ("ink-r.u8", "ink-f.u8")) and open(k + "ink-r.u8", "rb").read() != open(k + "ink-f.u8", "rb").read())
+    # --average with straight tables: the fake readers give v4 = p, v3 = 1 - p, Studio = the sheet's own CT
+    tb = D + "/ranks.txt"; open(tb, "w").write("# a test\n" + "".join("%.9g %.9g %.9g\n" % ((i/255,)*3) for i in range(256)))
+    V = [*A, "--average", "none", "none", tb]
+    run(v, d + "v", *V); av = files(d + "v"); run(v, d + "v1", *V, "--jobs", "1"); run(v, d + "vk", *V, "--sheets", "1"); m = d + "vk/sheets/"
+    u, w = open(m + "readers-r.u8", "rb").read(), open(m + "ink-r.u8", "rb").read(); nk = rep(d + "vk")["sheets"]; C2 = C*C
+    good = len(u) == 3*nk*C2 and len(w) == nk*C2 and any(w); lit = 0
+    for i in range(0, nk if good else 0, 5):
+        a4, a3, st = (u[(3*i + j)*C2:(3*i + j + 1)*C2] for j in range(3)); q = w[i*C2:(i + 1)*C2]
+        for x in range(0, C2, 7):
+            if a4[x] or a3[x] or st[x]: lit += st[x] > 0; good = good and abs(q[x] - (a4[x] + a3[x] + st[x])/3) < .51 and (not (a4[x] or a3[x]) or a4[x] + a3[x] in (255, 256))
+    check(t + " --average: other ink on the same chunks, the mean of the three ranks, one thread = six", good and lit > 1000 and files(d + "v1") == av == files(d + "vk") and av != ref and av["coverage.u8"] == ref["coverage.u8"], str((good, lit, nk)))
+    for j in ("a", "b"): run(v if j == "a" else hv, d + "vo" + j, *V, "--only", l)
+    check(t + " --average: a crop's ink hangs on nothing outside it", files(d + "voa") == files(d + "vob") and rep(d + "voa")["sheets"] > 3)
+    open(tb, "w").write("0 0 0\n" * 255); check(t + " --average: a short table is refused", run(v, d + "vx", *V, ok=False).returncode != 0)
     if C == 224:   # an umbilicus file as the challenge publishes them, out of order here; one of another scan's voxels
         P = [[300, uy + 9, ux - 4], [0, uy, ux], [120, uy + 3, ux]]; J = D + "/umb.json"; T = D + "/umb.txt"; F = D + "/far.json"
         pts = lambda P: dict(control_points=[dict(x=x, y=y, z=z, score=100) for z, y, x in P], metadata=dict(z_grid_spacing=0, total_points=len(P), volume="ct.zarr", voxelsize_um=9.362))

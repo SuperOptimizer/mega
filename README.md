@@ -69,6 +69,13 @@ lies. Where the fibres, measured on the crop's own CT, stand 30 degrees or more 
 measured with WSM v2, .485 of the labelled ink instead of .398 (mean of three surfaces); no crop of the PHerc1447 and PHerc0211 segments we test on is turned. What it
 does not show: the limits were chosen on PHerc0358 itself, whose labels were drawn from models' maps, and no other tilted scroll was tested.
 
+**Three readers (`READERS=3`): an option, off, and not our entry.** It puts the mean of the ranks of reader-v4, reader-v3 and Studio in reader-v4's
+place. In the right layer order it shows more ink where 3% of blank papyrus is falsely marked: .503 against .398 of the hand-labelled centre lines on
+PHerc1447 (w058 and w060). But read with the layers back to front, where there should be nothing, it draws more false ink than reader-v4, beyond the
+limits set beforehand, on both scrolls checked: on PHerc1447 +.047 (limit +.010), on PHerc0211 +.083 of the blank papyrus (limit +.03). So part of what
+it adds may not be ink. Its output is no probability, and it takes some 22 s more a crop. Studio is by Priyank Aranke, CC BY-NC 4.0, and so is what this
+option writes (docs/prize-data.md).
+
 The umbilicus says which face of a sheet is the inner one, nothing else. Its file is the challenge's own
 (`SCROLL/representations/umbilicus/*.json` in the open-data bucket: `control_points`, each an x, y, z), or, made by hand, a text file of
 one point a line:
