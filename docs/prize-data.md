@@ -79,12 +79,38 @@ on one of them (its name carries the scan's date) is fine when the voxels and th
 | scrollprize/fiber_ink_4class_selfdistill (p4_4class_ddp8_20260526_step029000, MIT) | **allowed as a fibre teacher, classes 1-2 (vertical / horizontal fibre) only; its ink class (3) is never used** (user, 2026-12-19) | trained on PHercParis4 2.4 um (20260411134726) only. Fibre teacher "very likely" scrollprize/fiber_dinoguided_2class_step010000 (Paris 4 only, MIT), itself warm-started from and taught by scrollprize/fiber_selftrain_teacher_epoch30 (**training data undocumented**: no scroll, region or z range on its card; earlier lineage untraced, plausibly villa PR #825), with DINO guidance from scrollprize/dinovol_v2_ps8_supcon3class_step362500 (a continuation of the DINOVOL release dinovol_v2_ps8_with_paris4_352500 on PHercParis4 + PHerc0332, neither a GP scroll). The ink class's teacher is lost (training data unknown), hence excluded. A VC team model: the WSM v2 basis |
 | scrollprize S3 fibre predictions | excluded until shown clean | the model behind them isn't documented |
 | WSM v2 (scrollprize/winding_surface_model_v2) | **allowed** (ruled by the user, 2026-12-15) | see below |
-| WSM v3 (scrollprize/winding_surface_model_v3) | **allowed** (ruled by the user, 2026-12-21) | no licence or card on its page; goes on from an earlier run whose data we do not know. `mega sheetink`'s default sheet finder |
+| WSM v3 (scrollprize/winding_surface_model_v3) | **allowed** (ruled by the user, 2026-12-21) | no licence or card on its page; goes on from an earlier run whose data we do not know. Used for sheets: `mega sheetink`'s default sheet finder. Used in training data: it finds the sheets that the reader's crop pieces are cut on (their ink labels come from the ink models above), gives the 3D net's sheet channels, and is the starting point and teacher of the unwrapping pilot |
+| Qual's segmentation of PHerc1756p | **allowed** | surfaces only, traced on our public reconstruction of the fragment; not a Grand-Prize volume, no reserved region. Sheets 000020, 000046 and 000049 are prepared as training surfaces of the 2.5D reader and 000051 is held out; no published weights used them as of 2026-12-22. Their ink labels are marks in the mean of reader-v3, reader-v4 and Studio softloss, not Qual's |
+| WSM pilot's 16 real boxes (2026-12-22) | **allowed**, checked against data/reserved.tsv | CT windows with WSM v3's own output as sheet targets, chosen for the pilot's training; no published weights used them as of that date; coordinates below |
 | scrollprize/PHerc.1667-iteration-1..5 (2.5D ink, MIT) | **allowed** (as teacher) | trained on PHerc1667 segment l_2 only (model cards and config.json `train_segment: l_2`); PHerc1667 is not a Grand-Prize volume, so it has no reserved region; encoder initialised from Kinetics-700 video weights |
 | scrollprize/PHerc.1667-iteration-0 | pending | cross-segment baseline on 500p2a + 658 + 20250910185200 + 20250919125754* (the last is PHerc0009B, non-GP); the cards don't name the scrolls of 658 and 20250910185200: not used until they're known |
 | scrollprize/ink_canonical_2um (ResNet-152 3D, VC's production ink model) | **allowed as a teacher** (ruled by the user, 2026-12-21; pending before) | a model of the Vesuvius Challenge team. Not known: the card and config.json name no training segments, and VC runs it over every scroll's segments, so it may have seen Grand-Prize data. We run it only outside the reserved regions and off the scoring sets; if weights taught by it enter the entry, the entry says so, and says what is not known |
 | ink_canonical_2um's published maps (labels:canonical-2um) | allowed as labels (the same ruling) | on surfaces outside the reserved thirds, the dev set and the scoring sets. The PHerc0139 boxes of 2026-12-20 hold them; they were tagged labels:reader-v34 by mistake until 2026-12-21 |
 | hecate (2.4 and 9.6 um, 3D ink) | **allowed as a teacher** (ruled by the user, 2026-12-21) | a model of the team; its training scrolls are not stated. The same limits and the same disclosure |
+
+### The WSM pilot's 16 real boxes
+
+Level-0 voxels of the named scan, first corner and end (exclusive). PHerc0139, 0814 and 1299 are not Grand-Prize scrolls; PHerc1218 is, and its four boxes end at or below
+z 11088, under the reserved third (from z 15498). WSM v3 makes their sheet targets; no ink label is involved.
+
+| scroll | scan | z | y | x |
+|---|---|---|---|---|
+| PHerc0139 | 20260102150214 | 15384-17576 | 12160-14352 | 14280-16472 |
+| PHerc0139 | 20260102150214 | 30776-32968 | 12160-14352 | 17456-19648 |
+| PHerc0139 | 20260102150214 | 42320-44512 | 15864-18056 | 15864-18056 |
+| PHerc0139 | 20260102150214 | 53864-54824 | 15864-17440 | 8448-10024 |
+| PHerc0814 | 20260309142202 | 14912-17104 | 14192-16384 | 14192-16384 |
+| PHerc0814 | 20260309142202 | 29824-30784 | 10848-12424 | 12760-14336 |
+| PHerc0814 | 20260309142202 | 41008-43200 | 10848-13040 | 12760-14952 |
+| PHerc0814 | 20260309142202 | 52192-54384 | 10848-13040 | 6064-8256 |
+| PHerc1218 | 20250521120456 | 3098-3646 | 3522-4070 | 2002-2550 |
+| PHerc1218 | 20250521120456 | 6198-6746 | 2914-3462 | 3522-4070 |
+| PHerc1218 | 20250521120456 | 8522-9070 | 3522-4070 | 5040-5588 |
+| PHerc1218 | 20250521120456 | 10848-11088 | 4584-4978 | 4584-4978 |
+| PHerc1299 | 20260309130042 | 9840-12032 | 12072-14264 | 12072-14264 |
+| PHerc1299 | 20260309130042 | 19688-21880 | 6312-8504 | 6312-8504 |
+| PHerc1299 | 20260309130042 | 27072-28032 | 12072-13648 | 12072-13648 |
+| PHerc1299 | 20260309130042 | 34464-36656 | 6312-8504 | 6312-8504 |
 
 ### qual's AutomatedFiberVolumes
 
