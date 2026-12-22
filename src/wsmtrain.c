@@ -27,6 +27,7 @@ static int make(win *w, int q, uint64_t seed, int kind);
 static void walloc(win *w);
 static double SLO = 0.7, SHI = 1.4;
 static uint64_t SEED = 1;
+static const float HALFW = 0.5f;   /* the turn loss's weight in a crumpled patch (RULE-pilot2) */
 
 static uint64_t rn(uint64_t *s) { uint64_t z = *s += 0x9e3779b97f4a7c15ull; z = (z ^ z >> 30) * 0xbf58476d1ce4e5b9ull; z = (z ^ z >> 27) * 0x94d049bb133111ebull; return z ^ z >> 31; }
 static double ru(uint64_t *s) { return (double)(rn(s) >> 11) * 0x1p-53; }
@@ -199,7 +200,7 @@ static int make(win *w, int q, uint64_t seed, int kind)
         int64_t c[3];
         for (int a = 0; a < 3; a++) c[a] = (int64_t)fmin(fmax(rint(bp[i][a]) - (double)lo[a], 0), (double)e - 1);
         const int64_t j = (c[0] * e + c[1]) * e + c[2];
-        no[i] = dm[j] >> 5 & 1;
+        no[i] = dm[j] >> 5 & 1, w->wt[i] = dm[j] & 64 ? HALFW : 1;   /* (bit 64: a crumpled patch: the turn is known, but hard to follow) */
         w->m[i] = sh[j] && !sk[j] && !no[i] && tn[j] > -32000, w->t[i] = w->m[i] > 0 ? tn[j] / 1024 + b->off + 64 * rintf((id[j] - b->off - tn[j] / 1024) / 64) : 0;   /* (block.json's turn_offset; an older block has none and wraps every 64 turns: id, the whole turn, says which) */
         /* (tw: the turn in the air too, where the block has one; the 64-turn wrap undone from papyrus only, so not in an old block's air) */
         w->tw[i] = tn[j] <= -32000 || no[i] || (sk[j] && sh[j]) ? NAN : w->m[i] > 0 ? w->t[i] : tn[j] / 1024 + b->off;
@@ -343,6 +344,7 @@ static int make_real(win *w, int k, uint64_t r, int aug)
         w->q[i] = zz, w->q[H3 + i] = sw ? -zz - yy : yy, w->q[2 * H3 + i] = sw ? zx : zy, w->q[3 * H3 + i] = sw ? zy : zx, w->q[4 * H3 + i] = yx;
     }
     free(b);
+    for (int i = 0; i < H3; i++) w->wt[i] = 1;
     memset(w->t, 0, sizeof(float) * H3), memset(w->m, 0, sizeof(float) * H3), memset(w->tw, 0, sizeof(float) * H3), memset(w->hint, 0, sizeof(float) * 4 * H3);
     w->pen[0] = w->pen[1] = 0, w->kind = K_EMPTY, w->nh = 0, w->s = 1;
     static _Thread_local uint8_t f96[H3];
@@ -361,8 +363,8 @@ static double qang(const float *p, const float *q, int st)
 static void walloc(win *w)
 {
     w->u = malloc(S3), w->x = malloc(sizeof(float) * S3), w->fg = malloc(sizeof(float) * S3), w->hint = malloc(sizeof(float) * 4 * H3), w->q = calloc(5 * H3, sizeof(float));
-    float **q[] = {&w->t, &w->m, &w->b3, &w->mb, &w->tw, &w->mq};
-    for (int i = 0; i < 6; i++) *q[i] = malloc(sizeof(float) * H3);
+    float **q[] = {&w->t, &w->m, &w->b3, &w->mb, &w->tw, &w->mq, &w->wt};
+    for (int i = 0; i < 7; i++) *q[i] = malloc(sizeof(float) * H3);
 }
 static win WQ[NQ];
 static _Atomic long long NEXT, DONE;   /* windows begun; windows used */
@@ -393,15 +395,15 @@ static nt cut(nt x, int a, int64_t lo, int64_t hi)
     p[a] = lo, q[a] = hi;
     return nt_slice(x, p, q);
 }
-/* one hand's loss */
-static nt lhand(nt ph, nt t, nt m, nt nm, double hand)
+/* one hand's loss; wt weighs a cell, and a pair by its two cells' mean, in sum and count alike (all 1: the plain means over m) */
+static nt lhand(nt ph, nt t, nt m, nt wm, nt nm, double hand)
 {
     nt r = nt_mul(nt_sub(ph, nt_muls(t, hand)), m);
-    nt l = nt_div(nt_sum_all(nt_mul(chb(nt_sub(r, nt_div(nt_sum_all(r), nm))), m)), nm);
+    nt l = nt_div(nt_sum_all(nt_mul(chb(nt_sub(r, nt_div(nt_sum_all(nt_mul(r, wm)), nm))), wm)), nm);
     static const int D[2] = {6, 16};
     for (int k = 0; k < 2; k++)
         for (int a = 2; a < 5; a++) {
-            nt mm = nt_mul(cut(m, a, D[k], H), cut(m, a, 0, H - D[k]));
+            nt m0 = cut(m, a, D[k], H), m1 = cut(m, a, 0, H - D[k]), mm = nt_muls(nt_add(nt_mul(cut(wm, a, D[k], H), m1), nt_mul(m0, cut(wm, a, 0, H - D[k]))), 0.5);
             l = nt_add(l, nt_muls(nt_div(nt_sum_all(nt_mul(chb(nt_sub(cut(r, a, D[k], H), cut(r, a, 0, H - D[k]))), mm)), nt_adds(nt_sum_all(mm), 1)), 1.0 / 3));
         }
     return l;
@@ -416,8 +418,8 @@ static nt graph(const win *w, nt *ph, nt *lb, nt *bd96)
     mega_wsm_heads(nt_input(NT_F32, 5, s1, w->fg), &bd, &Q, &p96, &dph, &phic, &cs);
     nt m = nt_input(NT_F32, 5, h1, w->m), t = nt_input(NT_F32, 5, h1, w->t), mb = nt_input(NT_F32, 5, h1, w->mb), b3 = nt_input(NT_F32, 5, h1, w->b3);
     *ph = nt_add(p96, dph);
-    nt nm = nt_adds(nt_sum_all(m), 1);
-    nt lp = nt_min(nt_add(lhand(*ph, t, m, nm, 1), nt_input(NT_F32, 0, nullptr, &w->pen[0])), nt_add(lhand(*ph, t, m, nm, -1), nt_input(NT_F32, 0, nullptr, &w->pen[1])));
+    nt wm = nt_mul(m, nt_input(NT_F32, 5, h1, w->wt)), nm = nt_adds(nt_sum_all(wm), 1);
+    nt lp = nt_min(nt_add(lhand(*ph, t, m, wm, nm, 1), nt_input(NT_F32, 0, nullptr, &w->pen[0])), nt_add(lhand(*ph, t, m, wm, nm, -1), nt_input(NT_F32, 0, nullptr, &w->pen[1])));
     *bd96 = nt_avg_pool(nt_sigmoid(bd), (int[]){2, 2, 2}, (int[]){2, 2, 2}, nullptr);
     *lb = nt_div(nt_sum_all(nt_mul(nt_square(nt_sub(*bd96, b3)), mb)), nt_adds(nt_sum_all(mb), 1));
     GQ = GLQ = nullptr;
@@ -691,8 +693,19 @@ int cmd_wsmtrain(int argc, char **argv)
             printf("window %d: rc %d kind %s scale %.3f hinted cells %d\n", i, rc, KN[w.kind], w.s, w.nh);
             if (rc) continue;
             snprintf(p, sizeof p, "w%02d.ct.u8", i), wfile(dump, p, w.u, S3);
-            const void *b[] = {w.t, w.m, w.hint, w.b3, w.mb, w.q, w.mq};
-            for (int k = 0; k < (isreal(i) ? 7 : 5); k++) snprintf(p, sizeof p, "w%02d.%s.f32", i, (const char *[]){"t", "m", "hint", "b3", "mb", "q", "mq"}[k]), wfile(dump, p, b[k], sizeof(float) * H3 * (k == 2 ? 4 : k == 5 ? 5 : 1));
+            const void *b[] = {w.t, w.m, w.hint, w.b3, w.mb, w.wt, w.q, w.mq};
+            for (int k = 0; k < (isreal(i) ? 8 : 6); k++) snprintf(p, sizeof p, "w%02d.%s.f32", i, (const char *[]){"t", "m", "hint", "b3", "mb", "wt", "q", "mq"}[k]), wfile(dump, p, b[k], sizeof(float) * H3 * (k == 2 ? 4 : k == 6 ? 5 : 1));
+            if (!isreal(i) && getenv("WSM_LOSSCHK")) {   /* the turn loss of a made-up phase, to be worked out again from the dump (losschk.py) */
+                const int64_t h1[5] = {1, 1, H, H, H};
+                float *f = malloc(sizeof(float) * H3), l[2];
+                for (int j = 0; j < H3; j++) f[j] = 0.7f * w.t[j] + 0.4f * sinf(0.013f * (float)(j % 9973));
+                nt_step_begin();
+                nt m = nt_input(NT_F32, 5, h1, w.m), t = nt_input(NT_F32, 5, h1, w.t), wm = nt_mul(m, nt_input(NT_F32, 5, h1, w.wt)), nm = nt_adds(nt_sum_all(wm), 1), ph = nt_input(NT_F32, 5, h1, f);
+                nt a = lhand(ph, t, m, wm, nm, 1), c = lhand(ph, t, m, wm, nm, -1);
+                nt_out(a, l), nt_out(c, l + 1);
+                nt_step_end();
+                printf("window %d: turn loss of the made-up phase %.6f %.6f\n", i, (double)l[0], (double)l[1]), free(f);
+            }
         }
         return 0;
     }
