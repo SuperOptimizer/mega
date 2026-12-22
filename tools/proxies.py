@@ -1,4 +1,4 @@
-"""proxies.py [--zarr] PAIRDIR... [--pred NAME] [--json OUT]: mega's label-free proxies (docs/plan.md section 0.3) on `mega pair` regions,
+"""proxies.py [--zarr] PAIRDIR... [--pred NAME] [--json OUT]: mega's label-free proxies (docs/plan-m1.md section 0.3) on `mega pair` regions,
 which sit on every scroll with two scans and outside the reserved regions (bulkpairs.sh checks every box).
   --zarr: writes PAIRDIR/vol9.zarr (ct9 as a zarr, for `mega infer PAIRDIR/vol9.zarr PAIRDIR/pred-NAME`) and stops.
 Per region, for the 9 um prediction PAIRDIR/pred-NAME (ink.u8.zst + infer.json), or for the teacher's own ink9 without --pred (the

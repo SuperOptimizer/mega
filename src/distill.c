@@ -46,7 +46,7 @@ int cmd_unet2(int argc, char **argv)
     return 0;
 }
 
-/* ======== mega distill: S1 (docs/plan.md): the student distilled from WSM v2 on fine (~2.4 um) crops ========
+/* ======== mega distill: S1 (docs/plan-mega2.md): the student distilled from WSM v2 on fine (~2.4 um) crops ========
    mega distill WSM.pt.zst OUTDIR [--p P (256)] [--steps N (20000)] [--lr LR (3e-4)] [--workers W (4)] [--block BH (512)]
                 [--reuse R (16)] [--sources TSV (data/sslsources.tsv)] [--seed S] [--log BOXES.log] [--wh WH (1)] [--eval E (500)]
                 [--cache DIR (OUTDIR/cache: each source's level-5 candidates)] [--prep 1 (fill the cache and stop: CPU only)]
@@ -104,7 +104,7 @@ static char DRES[1200], DLOG[1200], DCACHE[1200];
 static char DBANK[1200];
 static int *DBSI, *DBHELD, NBK;
 static int DDV;   /* (--dv: DinoVol the second teacher) */
-/* --scanstat TSV (user 12-19: the next phase, S2 and inference normalise by whole-scan statistics; docs/plan.md "Normalisation"):
+/* --scanstat TSV (user 12-19: the next phase, S2 and inference normalise by whole-scan statistics; docs/plan-mega2.md "Normalisation"):
    tools/bankstat.py's table (name ... mu sd ... mu_d sd_d). The student's input is x = (u8 - mu) / sd with its block's scan's stats:
    view a mu / sd, view c (from the degraded view b) mu_d / sd_d; the held set alike. Without it: each view's own foreground z-score
    (dnorm / unet2_norm, Phase A's). A source of the bank with no row is refused. Checkpoints carry the mode: m2.meta.norm (unet2.h) */

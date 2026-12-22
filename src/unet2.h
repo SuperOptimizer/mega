@@ -1,4 +1,4 @@
-/* mega2's network (docs/plan.md): nwc's nt_mega2 (include/nt_mega2.h: the hybrid GN U-Net at one 2.4 um input resolution, level-5
+/* mega2's network (docs/plan-mega2.md): nwc's nt_mega2 (include/nt_mega2.h: the hybrid GN U-Net at one 2.4 um input resolution, level-5
    attention), its parameters owned here under "m2." names (so a teacher's parameters can live in the same process), and the input
    normalisation. */
 #ifndef MEGA_UNET2_H
@@ -27,7 +27,7 @@ void unet2_norm(const uint8_t *u, int64_t n, float *dst);
 void unet2_meta_pre(void);
 int unet2_meta_post(const char *what, int train);
 void unet2_meta_tag(void);
-/* the input normalisation as checkpoint metadata, m2.meta.norm (user 12-19; docs/plan.md "Normalisation"): 0 each view's own
+/* the input normalisation as checkpoint metadata, m2.meta.norm (user 12-19; docs/plan-mega2.md "Normalisation"): 0 each view's own
    foreground z-score (Phase A and before), 1 whole-scan (tools/bankstat.py: x = (u8 - mu) / sd of the source scan), 2 scanstat.c's v2 whole-scan sidecars (ft2 12-18). A trainer sets its
    mode before unet2_meta_tag; unet2_meta_norm() is the loaded checkpoint's (-1 untagged: per-view, as every checkpoint before 12-19) */
 void unet2_set_norm(int mode);

@@ -1,5 +1,5 @@
 """ink3d.py ITEMDIR[,ITEMDIR...] --pred NAME[,NAME...] [--out TSV] [--max N (400000)]: mega2's 3D ink metrics (user 12-19: true
-volumetric ink is the headline output; docs/plan.md "3D ink metrics"), for any prediction in an item's pred-NAME/ (infer.json + ink.u8.zst,
+volumetric ink is the headline output; docs/plan-mega2.md "3D ink metrics"), for any prediction in an item's pred-NAME/ (infer.json + ink.u8.zst,
 `mega infer` / `infer2` / val.sh's form: the 9.362 um grid by default, or a finer one when infer.json carries "scale", its voxels per
 item voxel, e.g. 9.362 / 2.4 for infer2's 2.4 um output) and for a teacher volume alike.
 The labels: the item's surf.npz (pos zyx in vol9 voxels, nrm unit, ink 0/1: the human labels on the labelled surface; the normal

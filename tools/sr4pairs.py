@@ -1,4 +1,4 @@
-"""sr4pairs.py: sr4's training pairs (mega2 S0, docs/plan.md): a 9 um-like input of 64^3 voxels and its 2.4 um target on the 4x grid
+"""sr4pairs.py: sr4's training pairs (mega2 S0, docs/plan-mega2.md): a 9 um-like input of 64^3 voxels and its 2.4 um target on the 4x grid
 (256^3, the input's voxel split 4 ways a side), two kinds:
 
   deg   real ~2.4 um crops (allowed fine scans, data/sslsources.tsv fine=1) through M1's degradation (tools/degrade.py downscale,

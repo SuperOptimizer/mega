@@ -1,4 +1,4 @@
-/* diloco.c: mega's multi-instance M3 (DiLoCo-style local SGD; docs/plan.md M3): N workers (one 5060 Ti instance each, megadv with
+/* diloco.c: mega's multi-instance M3 (DiLoCo-style local SGD; docs/plan-m1.md M3): N workers (one 5060 Ti instance each, megadv with
    MEGADV_CROPS=2 and gradient accumulation inside it) run H local steps from the round's global weights, then exchange their
    compressed parameter deltas; an outer Nesterov step on the averaged delta makes the next round's global weights.
 

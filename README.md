@@ -4,7 +4,7 @@ Our entry for the Vesuvius Challenge 3D Ink Detection Prize: ink detected direct
 side) at a time, without segmentation. Built in C23 by microc's `mcc`, on [nwc](https://github.com/SuperOptimizer/nwc), our
 trace + JIT neural-net compiler (pinned as the `third_party/nwc` submodule).
 
-- docs/plan.md: the plan, arms, labels, validation, benchmark and dates (deadline 2027-01-10 23:59 PT)
+- docs/plan.md: what the entry is, what was checked, what is left (deadline 2027-01-10 23:59 PT); plan-mega2.md, plan-m1.md: older plans
 - docs/inventory.md: scans, registrations, models, labels and their provenance against the reserved regions
 - synscroll/: synthetic scrolls with exact labels (sheet, turn, place in the sheet), for sheet finding and unrolling; its README has the known flaws
 - data/reserved.tsv + tools/reserved.c: the prize's reserved regions and the checker every training box goes through

@@ -1,7 +1,7 @@
 """teach3d.py STAGE TARGET OUT [--models M1,M2,...] [--slab 128]: the S2 volumetric ink teacher from the 2.5D models' splats (the ink
 agent's teach/pilot/<region>/ stage: <model>-prob.zarr, <model>-weight.zarr on one grid, prob = round(255 sum(w p) / sum(w)), weight =
 min(255, round(32 sum(w)))) and the 3D labels on the same grid (TARGET: irt coding, 0 no label, else ink = (v - 1) / 254 >= 0.5; e.g. p4n
-bN/target.zarr, the human Paris 4 labels on the native 2.4 um box). docs/plan.md "S2 teacher".
+bN/target.zarr, the human Paris 4 labels on the native 2.4 um box). docs/plan-mega2.md "S2 teacher".
 Per model: a calibration c[v] = P(ink | prob v) from the labelled voxels it covers (256 bins, add-one), its voxel AUC there and its
 coverage. The teacher, per voxel: T = sum_m om_m c_m[p_m] / sum_m om_m, om_m = (w_m / 32) * max(AUC_m - 0.5, 0.01); the confidence
 C = (1 - exp(-sum_m om_m / 0.05)) * (1 - 2 sd), sd the om-weighted spread of the calibrated models (agreement). Scored fold-honestly:

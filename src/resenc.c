@@ -547,7 +547,7 @@ static nt wsm_forward(nt x, nt *heads)
     WSM_SK0 = sk[0], WSM_SK1 = sk[1], WSM_SK2 = sk[2], WSM_X = x;
     if (W_TOKONLY) return heads[0] = nullptr;
     if (BASE == 2 && MEGA_NO_INK) return heads[0] = nullptr;
-    if (BASE == 2) {   /* megadv's arm B decoder (mega docs/plan.md): tokens + the stride-8 stage, 1^3 to 256; up 2x (ConvTranspose 2^3),
+    if (BASE == 2) {   /* megadv's arm B decoder (mega docs/plan-m1.md): tokens + the stride-8 stage, 1^3 to 256; up 2x (ConvTranspose 2^3),
                           concat the stage there, 2 x (conv3 + InstanceNorm + LeakyReLU 0.01) at 128 64 32; the ink head 1^3 */
         nt hd = bconv(nt_concat(2, (nt[]){tok, sk[3]}, 1), "dec.bottleneck", 256, 1);
         static const int64_t WD[3] = {128, 64, 32};

@@ -1,5 +1,5 @@
 #!/bin/sh
-# m5round.sh K TEACHER START [SEED]: one M5 self-training round (docs/plan.md step 3).
+# m5round.sh K TEACHER START [SEED]: one M5 self-training round (docs/plan-m1.md step 3).
 #   1. TEACHER (a mega ft .nwc) infers every region of $MEGA_DATA/m5/regions (tools/m5regions.py) at tile 256 -> REGION/pred-m5tK;
 #   2. tools/pseudo.py --pred m5tK --dens-guard 0.333: sheet-gated, class-normalised per scroll, ink fraction in [0.01, 0.15], and
 #      no positive below the sheet's lower density tercile -> $MEGA_DATA/m5/rK;

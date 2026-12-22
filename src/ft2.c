@@ -1,4 +1,4 @@
-/* ======== mega ft2: S2 (docs/plan.md): mega2's ink fine-tune at 2.4 um on items2 rows with aug2 ========
+/* ======== mega ft2: S2 (docs/plan-mega2.md): mega2's ink fine-tune at 2.4 um on items2 rows with aug2 ========
    mega ft2 INIT OUTDIR --items TSV [--p P (256)] [--steps N (20000)] [--lr LR (1e-4)] [--min-lr LR (1e-6)] [--warmup N (500)]
                 [--workers W (4)] [--seed S] [--det 0|1 (crops in index order, exact losses: A/Bs)] [--geo G (0.5)] [--aug I,R,L,V,B (.5,.3,.3,0,.1)] [--save N (2000)]
    INIT: a `mega distill` checkpoint (d-*.nwc: its m2.* weights; the teachers' and the optimiser's are skipped) or "-" (the init).
