@@ -824,8 +824,18 @@ int http_open(strm *s, const char *url)
     char p[1300], js[8192] = {0};
     snprintf(p, sizeof p, "%s/.zarray", s->url);
     int v3 = status(p);
-    if (v3 == 404 || v3 == 403) snprintf(p, sizeof p, "%s/zarr.json", s->url), v3 = status(p) == 200;
-    else v3 = 0;
+    if (v3 == 404 || v3 == 403) {
+        const int c = v3;
+        snprintf(p, sizeof p, "%s/zarr.json", s->url), v3 = status(p);
+        if (v3 == 404 || v3 == 403) {
+            snprintf(p, sizeof p, "%s/url.txt", s->cache), unlink(p);   /* (the right address may follow in the same directory) */
+            return fprintf(stderr, "mega: %s: no array there (status %d for .zarray, %d for zarr.json): the address of one level, SCAN.zarr/0?\n", s->url, c, v3), -1;
+        }
+        v3 = v3 == 200;
+    } else {
+        if (v3 != 200) fprintf(stderr, "mega: %s: %s (status %d): trying again, two minutes at most\n", s->url, v3 ? "the server does not give the array" : "no answer", v3);
+        v3 = 0;
+    }
     if (fetch_keys(s, 0, (char *[]){strdup(v3 ? "zarr.json" : ".zarray")}, 1)) return -1;
     snprintf(p, sizeof p, "%s/%s", s->cache, v3 ? "zarr.json" : ".zarray");
     FILE *f = fopen(p, "r");

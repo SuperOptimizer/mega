@@ -33,5 +33,7 @@ if [ "${READERS:-1}" = 3 ]; then
     for f in reader-v3.pth studio-softloss-20261023-ema.safetensors; do [ -s "$M/$f" ] || { echo "sheetink.sh: $M/$f is missing (MODELS)" >&2; exit 1; }; done
     set -- --average "$M/reader-v3.pth" "$M/studio-softloss-20261023-ema.safetensors" "${RANKS:-$D/data/three-ranks.txt}" "$@"
 fi
+# (no GPU: an error, and not days on the CPU unasked; MCUDA_BACKEND=cpu asks for it, some 25 minutes a crop)
+export MCUDA_BACKEND="${MCUDA_BACKEND:-gpu}"
 J=$(nproc); J=$((J > 14 ? 12 : J > 4 ? J - 2 : 2))
 exec "$D/build/mega" sheetink "$M/$W" "$M/reader-v4.pth" "$Z" "$O" --umb "$U" --crop "$C" --step $((C - 96)) --jobs "$J" "$@"

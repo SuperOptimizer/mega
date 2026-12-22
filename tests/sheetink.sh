@@ -119,7 +119,8 @@ for C, G in ((224, 96), (192, 128)):
     run("http://127.0.0.1:%d/ct.zarr" % srv.server_port, d + "e", *A, "--lattice", "body"); run(v, d + "el", *A, "--lattice", "body")
     q = D + "/sh.zarr"; sharded(v, q); sharded(v, D + "/bad.zarr", hurt=True); u = "http://127.0.0.1:%d/" % srv.server_port; run(u + "sh.zarr", d + "v3", *A); srv3 = files(d + "v3") == ref and H.ranged > 50
     sharded(v, D + "/lossy.zarr", codec=[{"name": "vc-delta3d", "configuration": {"predictor": "fast", "quant": 4}}])
-    rb, rl = run(u + "bad.zarr", d + "v3b", *A, ok=False), run(u + "lossy.zarr", d + "v3l", *A, ok=False); srv.shutdown()
+    rb, rl = run(u + "bad.zarr", d + "v3b", *A, ok=False), run(u + "lossy.zarr", d + "v3l", *A, ok=False); no = run(u + "none.zarr", d + "no", *A, ok=False); srv.shutdown()
+    check(t + " an address with no array: refused at once", no.returncode != 0 and b"no array there" in no.stdout)
     left = [f for r_, _, fs in os.walk(d + "v3/ct-cache-0-1") for f in fs if f not in (".zarray", "url.txt") and not f.startswith("curl")]
     check(t + " a sharded copy over HTTP = local, cache emptied", srv3 and not left, str((H.ranged, left[:3])))
     check(t + " a damaged shard index, a lossy copy: refused", rb.returncode != 0 and b"damaged" in rb.stdout and rl.returncode != 0 and b"lossy" in rl.stdout)
@@ -160,6 +161,7 @@ for C, G in ((224, 96), (192, 128)):
         run(v, d + "uj", *A, "--only", l, "--umb", J); run(v, d + "ut", *A, "--only", l, "--umb", T); bad = run(v, d + "uf", *A, "--only", l, "--umb", F, ok=False)
         check(t + " an umbilicus file: json = text = its points, in order", json.load(open(d + "uj/sheetink.json"))["umbilicus"] == sorted(P) and files(d + "uj") == files(d + "ut"))
         check(t + " an umbilicus outside the scan refused", bad.returncode != 0 and b"outside the scan" in bad.stdout)
+        bad = run(v, d + "ug", *A, "--only", l, "--umb", "%d,%d" % (9 * uy, ux), ok=False); check(t + " one Y,X outside the scan refused", bad.returncode != 0 and b"outside the scan" in bad.stdout)
     check(t + " a crop's ink hangs on nothing outside it", a == b and n[0] > 3, "%s sheets; differ: %s" % (n, [k for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)][:5]))
     f = [(z, y, x) for z in range(3) for y in range(4) for x in range(4) if "ink.zarr/%d/%d/%d" % (z, y, x) in a]; out = 0
     for q in f:

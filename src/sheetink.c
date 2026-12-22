@@ -1182,6 +1182,9 @@ int cmd_sheetink(int argc, char **argv)
     nt_arr_shape(r.a, s->sh);
     double yx[2];
     if (sscanf(umb, "%lf,%lf", &yx[0], &yx[1]) != 2 && umb_check(&r)) return 1;
+    for (int i = 0; i < r.numb; i++)   /* (one Y,X as well) */
+        if (!(r.umb[i][1] >= 0 && r.umb[i][1] < (double)s->sh[1] && r.umb[i][2] >= 0 && r.umb[i][2] < (double)s->sh[2]))
+            return fprintf(stderr, "mega sheetink: --umb: y %g x %g is outside the scan (%lld %lld): another level's or scan's voxels?\n", r.umb[i][1], r.umb[i][2], (long long)s->sh[1], (long long)s->sh[2]), 1;
     if (s->http) {
         nt_arr_chunks(r.a, s->cch);
         for (int k = 0; k < 3; k++) s->cnc[k] = (s->sh[k] + s->cch[k] - 1) / s->cch[k];
