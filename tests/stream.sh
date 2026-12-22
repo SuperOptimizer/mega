@@ -149,8 +149,11 @@ for i, (sh, ch, sep, T) in enumerate([([517, 390, 333], 128, "/", 64), ([420, 30
     late = {"MEGA_TEST_ROW": str(R)}
     run(ck, u, d + "l0", "--stream", "--tile", T, env=late, M=X)
     check(t + " a late chunk (row %s) is waited for" % R, ink(d + "l0", sh) == ref)
-    r = run(ck, u, d + "l1", "--stream", "--tile", T, env=dict(late, MEGA_TEST_UNORDERED="1", MEGA_TEST_UNCHECKED="1"), M=X)
-    check(t + " ... and without the order and the check it reads as zeros (the test sees the bug)", r.returncode == 0 and ink(d + "l1", sh) != ref)
+    for k in range(6):                                     # (the chunk is one second late: on a busy machine a run in five reads after it came)
+        r = run(ck, u, d + "l1%d" % k, "--stream", "--tile", T, env=dict(late, MEGA_TEST_UNORDERED="1", MEGA_TEST_UNCHECKED="1"), M=X)
+        saw = r.returncode == 0 and ink(d + "l1%d" % k, sh) != ref
+        if saw or r.returncode: break
+    check(t + " ... and without the order and the check it reads as zeros (the test sees the bug)", saw)
     r = run(ck, u, d + "l2", "--stream", "--tile", T, env=dict(late, MEGA_TEST_UNORDERED="1"), M=X, ok=False)
     check(t + " ... and without the order the check stops the run", r.returncode != 0 and b"still loading" in r.stdout)
     run(ck, u, d + "l2", "--stream", "--tile", T)
