@@ -1,0 +1,13 @@
+RULES.txt amendment 2 (idea A, the student as a COMPONENT), Dec 21 2026, written before the second run's training data, weights or scores exist (asked for by main).
+Amendment 1 stands: 0358 found sheets (T3) less than +.08 = the idea stops at this size: no larger or longer crop-reader runs. Apart from that, a student is KEPT AS A COMPONENT of the chain if all of these hold.
+Recipe: the pilot's or the second run's, whichever keeps more of the teacher's ink on the held-out surfaces ("all" and "found", mean of the two, on 0306B-w074 alone, as the reader never trained on it). Not chosen by 0358, w058 or frag6.
+Arms, whole chain, same crops, same program build, 8 bits, --split 0; reader and student ALWAYS at the same tile size: (a) alone at 288, (b) alone at 384, (c) turn-when-needed (--turn 1 --turn-from 30,.05: unturned crops 288, turned 384).
+On w058 (c) equals (a) by construction, as no crop there turns.
+ K1 T1 at least +.015 and T2 at most .01 below the reader, each against the reader's better tile size.
+ K2 0358 KEPT, mean of the three sites: the student's (a) or (c), whichever seed 1 has higher (then fixed for seed 2), at least .02 above the reader's best of (a), (b), (c), run in this same build; no site more than .03 below that arm; reversed under .15 on each site.
+ K3 w058 hand-label AUC (recto +-1.5, holes as no ink): at most .005 below the reader's in the same arm.
+ K4 0211 rank correlation at most .01 below the reader's in the same arm.
+ K5 blind look at w058 and 0211: no letter lost.
+Two seeds of the same recipe: K1, K3, K4 hold for each; K2 holds for the mean of the two, and neither seed is below the reader. K5 once.
+If the student ALONE (a) reaches K2, it replaces turning; if only (c) does, it goes in with turning. A component changes no default without main's word.
+Caveats: 0358's labels lean on model maps; its KEPT is over three sites only.

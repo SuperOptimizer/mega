@@ -1,0 +1,10 @@
+IDEA D, which 2.4 um ink maps may become labels. Dec 21 2026, ~16:15 CST. Already seen when this was written: the whole-map figures of five 0009B maps (correlation .43-.56, reversed .22-.31), and the 0139 w047/w053 reader AUC against its labels (.85).
+Not seen: every other map, and every patch figure. No student exists.
+Map = ink_canonical_2um's published map (S3, new_canon recipe), brought to the 9 um surface's grid (1 px = 1 voxel). Reader = reader-v4's full-context map of the same surface at 9 um, in the ink's layer order; reversed = the other order.
+Figure = highest normalised correlation of the two band-passed maps (4 px cells, Gaussian 1 less Gaussian 12 cells) over shifts.
+MAP goes in if: figure >= .35, at least .12 above the reversed read's, shift at most 12 px each way.
+PATCH (1024 px) of an admitted map goes in if, after the map's shift: figure >= .30, at least .10 above reversed, own extra shift at most 4 px each way (it is applied). Other patches: unknown.
+LABEL in an admitted patch: soft. Ink p >= .60 keeps p; no ink p <= .20; between: unknown. No ink where the reader says >= .60: unknown (the models disagree). Off the surface: unknown.
+Never a label: a surface with any point in a reserved third or within 256 voxels of the dev set (build/reserved on its box), PHerc0358, PHerc0846B, a volume not from ESRF BM18, fragments.
+Held out, labels for scoring only: 0139 w047 and w053, all of PHerc0841.
+Limits: reader-v4 learned from thresholded maps of this same model on 0139 and probably on others, so agreement there is not independent; on 0841 it is. hecate is not a second vote yet (no maps made).

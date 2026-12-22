@@ -1,0 +1,1 @@
+A-am2.txt, one setting changed, Dec 21 2026, before the second run exists: all arms with --split 1, the program's settings agreed by ink #5 and main (mega 39b44b2; WSM v2, present input, 8 bits). (c) is then the program's agreed base setting; (b), --rtile 384, stays as the control for tile size.

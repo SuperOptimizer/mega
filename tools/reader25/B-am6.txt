@@ -1,0 +1,5 @@
+B-RULES amendment 6, Dec 21 2026 14:01 CST, before any run of B (no checkpoint, no score exists). It only makes the rule stricter.
+Why: on the 12 held-out PHerc0139 boxes WSM's phase ALONE (no net) scores .647 in ho.py's plain test (ink .5 = chance), since ink sits at one depth of the sheet and "no ink" at all depths. A net given the channels could gain there by depth alone, without seeing ink better.
+Added to the 3,000-step rule: hop.py's depth-matched score (ink against no ink at the same phase, 16 bins, band >= .2; phase alone .524 there), b1 - b0 at least +.03 on the mean of the boxes.
+So B goes on only if: ho.py b1 - b0 >= .03, AND hop.py b1 - b0 >= .03, AND w058 b1 >= b0. At 10,000 steps point 2 (interval above 0) is read on hop.py as well as ho.py.
+If ho.py passes and hop.py does not, the channels taught depth only; that is reported as a miss.

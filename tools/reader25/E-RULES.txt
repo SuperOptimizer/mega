@@ -1,0 +1,15 @@
+IDEA D, RUN 2 ("e1"). Written Dec 21 2026 after d1's scores (L1 +.0075, L2 -.038, L3 -.038: missed), before the second admission's table was read and before e1 exists.
+What d1 showed: 4,000 steps at lr 1e-4 on two scrolls' 2.4 um labels cost skill on a scroll it never saw (0841) and on frag6. So: gentler, more sources, more of the reader's own maps.
+Training: from reader-v4, cropread, 2,000 steps, batch 8, lr 3e-5, seed 1, last checkpoint. Weights:
+ flat pieces: 40 % reader-v4's own maps (0009B x6, 0139 w034 w044 w048 w049, 0343-w047, 0814-212701, equal share a scroll), 40 % infrared labels of fragments 1-4 (sslink's banks N1-N4, exposed sheet only), 20 % admitted 2.4 um labels (D-ADMIT), equal share a scroll;
+ found-sheet pieces: 75 % the reader's own maps, 25 % the 2.4 um labels, equal share a scroll.
+THE ARM THAT COUNTS, fixed now: e1h = the plain half-and-half average of reader-v4's and e1's weights. e1 itself is read beside it and cannot pass in its place.
+Never trained on: as D-RULES (0841, w047, w053, 0306B-w074, frag5/6, 0358, dev set, reserved thirds).
+CHECKS, against reader-v4 at 288 px:
+ M1 frag6 (infrared): the nine crop views' mean at least +.015 (reader .769), flat at most .010 below (.826).
+ M2 no skill lost: 0139 w047/w053 mean and 0841 mean each at most .005 below the reader's.
+ M3 whole chain 0358 KEPT, turn when needed: mean at least .519, no site more than .03 below (.660 .344 .494), reversed under .15.
+ M4 whole chain w058 hand labels at most .005 below; M5 0211 at most .010 below; M6 blind look, no letter lost.
+Order: M1, M2; both must hold for a chain run. PASS = all; then a second seed, and 8-bit against 16-bit, before any change to the entry.
+Changed from D-RULES on purpose: a gain is asked where no model made the labels (frag6) and in the chain; agreement with 2.4 um maps must only not fall.
+Overlap: sslink's planned NT mixes N1-N4 with the reader's maps at lr 1e-4, without 2.4 um labels, found sheets or averaging.

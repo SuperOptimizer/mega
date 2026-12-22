@@ -1,0 +1,13 @@
+"""dbank.py flat NAME.. | found NAME..: idea D's banks from d/lab: bank/L-NAME (a copy of the flat bank, labels in place of the teacher's maps) and bank/LF-NAME (the found sheets with the labels at their place)"""
+import sys,os,subprocess,numpy as np
+B="@W/bank/"; D="@W/d/"
+def flat(n):
+    d,H,W=map(int,open(B+n+"/dims.txt").read().split()); o=B+"L-"+n; os.makedirs(o,exist_ok=True); subprocess.run(["cp","--reflink=auto",B+n+"/flat.bin",o+"/flat.bin"],check=True); m=np.memmap(o+"/flat.bin",np.uint8,"r+"); h=m[:64].view(np.int32); assert h[0]==0x46524331 and h[2]==H and h[3]==W, h[:8]
+    P=H*W; D_=int(h[1]); assert len(m)==64+(D_+2)*P; r=m[64+(D_+1)*P:64+(D_+2)*P]; ms=np.array(r>0); h[5]=1; m[64+D_*P:64+(D_+1)*P]=np.fromfile(D+"lab/"+n+".u8",np.uint8)*ms; m[64+(D_+1)*P:]=ms*np.uint8(255); m.flush(); l=m[64+D_*P:64+(D_+1)*P]; print("L-"+n,"layers",D_,"ink px",int((l>128).sum()),"no ink",int(((l>0)&(l<=128)).sum()),flush=True)
+def found(n):   # found.py's bank() run again for its geometry only: the tiles come from bank/F-NAME (same sheets, same order: checked), its maps are replaced
+    s=open("@W/found.py").read(); a='.reshape(h,w).astype(np.float32)\n    ix='; c='; T=np.memmap(D+"/tiles.u8",np.uint8,"r").reshape(len(ix),17,C,C)'; e='    k=len(R); O=B+"F-"+n;'; assert s.count(a)==1 and s.count(c)==1 and s.count(e)==1
+    s=s.replace(a,'.reshape(h,w).astype(np.float32); tm=np.fromfile("@W/d/lab/"+n+".u8",np.uint8).reshape(h,w).astype(np.float32)*(tm>0)\n    ix=').replace(c,"").replace(e,"    return R\n"+e).replace('if __name__=="__main__":','if False:')
+    m=sys.modules["foundmod"]=type(sys)("foundmod"); m.__file__="@W/found.py"; exec(compile(s,"found","exec"),m.__dict__); R=m.bank(n); ix=[l.rstrip("\n").split("\t") for l in open(B+"F-"+n+"/index.tsv")]
+    assert len(R)==len(ix) and all([str(v) for v in r[0][:5]]==i[:5] for r,i in zip(R,ix)),(len(R),len(ix)); o=B+"LF-"+n; os.makedirs(o,exist_ok=True); subprocess.run(["cp","--reflink=auto",B+"F-"+n+"/flat.bin",o+"/flat.bin"],check=True); q=np.memmap(o+"/flat.bin",np.uint8,"r+"); h=q[:64].view(np.int32); P=int(h[2])*int(h[3]); assert h[4]==264 and P==len(R)*264*264
+    old=np.array(q[64+int(h[1])*P:64+(int(h[1])+1)*P]); new=np.concatenate([r[2].ravel() for r in R]); assert ((new>0)<=(old>0)).mean()>.999; q[64+int(h[1])*P:64+(int(h[1])+1)*P]=new; q.flush(); print("LF-"+n,"sheets",len(R),"with a label",sum(r[2].any() for r in R),"ink px",int((new>128).sum()),"no ink",int(((new>0)&(new<=128)).sum()),"| teacher's ink there now none %.2f"%((new[(old>128)&(new>0)]<=128).mean()),flush=True)
+if __name__=="__main__": [(flat if sys.argv[1]=="flat" else found)(n) for n in sys.argv[2:]]

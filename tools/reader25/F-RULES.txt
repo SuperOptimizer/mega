@@ -1,0 +1,12 @@
+IDEA D, RUN 3 ("s1"). Written Dec 21 2026 ~18:20 CST, before run 2's chain score (e1h on 0358) was read, before any reader was scored on a surface cut from the original scans, before s1 exists.
+Question: does run 2's recipe hold up in the whole chain when its surfaces are cut from the ORIGINAL public scans instead of our volcomp q=8 copies (which lose the detail finer than about 5 pixels)?
+Same as run 2: trainer build, reader-v4 start, 2,000 steps, batch 8, lr 3e-5, seed 1, weights of the mix (E-RULES.txt), fragments 1-4 banks N1-N4 unchanged (sslink, 18:15 CST: labels aligned; not blurred).
+Changed, all following from the clean cut: every scroll surface and WSM-found sheet recut (bank0/); the reader's own maps read again from it; the 2.4 um maps put through D-ADMIT.txt again, same bar, so more surfaces may pass (equal share a scroll, as in run 2).
+If other scrolls pass, run 3 differs from run 2 in its labels too; then s1 answers "clean data", not "sharpness alone", and is reported so.
+THE ARM THAT COUNTS: s1h, the half-and-half average with reader-v4. s1 is read beside it and cannot pass in its place.
+CHECKS, against reader-v4 at 288 px:
+ M1 frag6: nine crop views' mean at least +.015 (reader .769), flat at most .010 below (.826).
+ M2 on the CLEAN held-out surfaces: 0139 w047/w053 mean and 0841 mean each at most .005 below reader-v4's on the same clean surfaces. Same labels and pixels as before (final/b; d/score).
+ M3 whole chain 0358 KEPT, turn when needed: mean at least .519, no site more than .03 below (.660 .344 .494), reversed under .15.
+ M4 w058 hand labels at most .005 below; M5 0211 at most .010 below; M6 blind look, no letter lost.
+Order M1, M2, then the chain. PASS = all, then a second seed and 8-bit against 16-bit. Reported beside, deciding nothing: ink #7's share of known letters' ink shown on 0139 w047, with its reversed read and false-ink rate.

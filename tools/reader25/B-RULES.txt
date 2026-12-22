@@ -1,0 +1,13 @@
+SHEET-AWARE 3D NET (idea B), rules (ink lead #13). Written Dec 21 2026 before any result of the crop reader's pilot (idea A) was known.
+Net: the r9 3D net from the same base as ink #12's arms, with 6 more input channels at its first convolution, new weights zero: WSM v2's phase as cos and sin, its normal x band (3, signed toward the crop's centre-out side as
+ WSM gives it, no umbilicus), its band. The channels are blanked in 30 % of the crops, so the net still works without them. Everything is computed inside the 192^3 crop: nothing outside the 2.5 mm is used.
+Rows: ink #12's rh items (control rows + 174 reader boxes at 15 %), the same for both arms. Extra term, both arms: on every row, the output held to the base checkpoint's own (soft BCE, weight .5) where the row has no native label.
+Arms: b0 without the channels (they are zero), b1 with. Same build, seed 8, 192^3, 3,000 steps, then 10,000 only if the 3,000-step rule holds.
+AFTER 3,000 STEPS go on if: held-out PHerc0139 boxes, papyrus only, b1 - b0 >= .03, and w058 hand-label AUC of b1 >= b0's. Else stop B.
+PASS at 10,000 steps, all of:
+ 1. w058 hand labels >= .635 (ink #12's bar: .577 control + 2 x .029).
+ 2. the 12 held-out PHerc0139 boxes: b1 - b0 above 0 with the boxes' 95 % bootstrap interval above 0.
+ 3. frag5 k0 >= .531, frag6 k0 >= .647 (ink #12's floor; the channels blank there if WSM shows no phase).
+ 4. letters or rows in a shuffled look on w058 or 0211 that b0 does not show.
+ And for use in the entry, w058 above sheetink's .783: B replaces nothing below that. A second seed before any claim.
+rho with the 2D readers is reported, never counted. No reserved third, 0211, 1447 or 0358 in training.

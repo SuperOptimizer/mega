@@ -1,0 +1,6 @@
+B-RULES amendment 2, Dec 21 2026, before any run of B.
+1. The hold-to-the-base term is on the 174 reader boxes only, where the reader's map says nothing (soft BCE + dice, weight .5): the other rows already carry the base's own labels.
+2. Both arms take the same crops: in the 174 boxes, only at the 27 places where a WSM tile was computed. b0 is run with every crop's channels blank (--sheet-drop 1); b1 with 30 % blank. The other rows have no channels in either arm.
+3. Scoring reads each volume through 192^3 windows with their own WSM tiles (`mega infer --sheet`), the same windows for b0 (channels blank) and b1. The 12 held-out boxes: 27 windows each.
+4. WSM's input is the program's present one (ink #5: the trained input does not win).
+Pass and stop rules unchanged.

@@ -1,0 +1,4 @@
+B-RULES amendment 5, Dec 21 2026 13:46 CST, before any run of B: how w058 is scored (the rule does not change).
+Windows: evt.py's 741 (192^3 every 96 voxels, middle 96^3 on the published surface +-3, readlab's window rows 2900..3860, columns 300..4400), the same for b0 (channels blank, --sheet-off) and b1 (its own WSM v3 tiles).
+Score: readlab.py with the hand labels, "at the recto +-1.5", every labelled pixel, holes lowest. b0's number is this scorer's, so the absolute bar of the 10,000-step rule (.635) is read with lview/lab58 as ink #12's was, and both are given.
+w058 is scoring only: nothing about B is tuned on it.

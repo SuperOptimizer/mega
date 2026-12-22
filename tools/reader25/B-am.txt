@@ -1,0 +1,3 @@
+B-RULES amendment 1, Dec 21 2026 11:10 CST, before any result of idea A and before any run of B.
+The channels are three, not six: cos and sin of WSM's phase times its band, and the band, on its own 2-voxel grid, added after the second stage's first block. The normal is the phase's gradient, so the net can take it from
+them; three scalars also stay right under flips and transposes, where vectors would need re-signing. WSM's input (the present one or the trained one) = whatever ink #5's test settles. Pass and stop rules unchanged.

@@ -1,0 +1,2 @@
+Dec 21 2026 12:48 CST, before any WSM tile of B and before run 2 of A: the user switched the sheet finder to WSM v3 (input: z-score over the nonzero voxels). B's channels are v3's from the start. A's run 2 keeps its v2 sheets (made before).
+A-am2/3's arms now: the program's base = v3, --split 1, --turn 1 --turn-from 30,.05 (c), and (a) alone at 288, (b) alone at 384, all with v3. Bars unchanged, all against the reader in the same setting.

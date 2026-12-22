@@ -1,0 +1,19 @@
+CROP READER, pilot (ink lead #13). Written Dec 21 2026, before the teacher maps, before any student existed and before any student score.
+Student: reader-v4's weights, fine-tuned towards reader-v4's own full-context map, seeing one piece of a sheet at a time (<= 264 px, turned, depth off, mirrored outside).
+No ink label is used. Training surfaces: list train.tsv; held out from training: 0306B-w074, 0139-w047, 0139-w053. Never trained on: any reserved third, 0211, 1447, 0358, frag5, frag6.
+Pilot: seed 1, 4000 steps of 8 pieces at 288 px, lr 1e-4, cosine to 0. The last checkpoint is the one scored (no picking by dev scores).
+
+CHECKS (reader = reader-v4 as released, "def" its present use in sheetink, "turn" sheetink --turn 1; both at 384 px)
+ T. tile level, cheap, first:
+  T1 frag6 (infrared labels, independent of every model): cut in 264 px crops 132 apart, each alone, over turns 0 / 30 / 45 deg and depth -3 / 0 / +3: mean AUC of the nine at least .015 above the reader's.
+  T2 frag6 flat, full context, 384 px: AUC at most .01 below the reader's (old skill; reader .866).
+  T3 0358 found sheets (stage S4, unturned; reader .46): KEPT mean of siteB, h87, h91 up by >= .08, none down by > .03; reversed KEPT < .15 on each.
+ C. whole chain (mega sheetink, same crops, 0358 / w058 / 0211), only if T1..T3 hold:
+  C1 0358 KEPT in the box: student without --turn at least turn's .505 + .03 on the mean, none of the sites more than .03 below turn; reversed < .15 on each.
+  C2 w058 hand-label AUC, recto +-1.5, holes as no ink: at least def's .783 - .01.
+  C3 0211 rank correlation with the full-context read: at least def's - .01.
+  C4 blind look, shuffled, reversed reads among them: no letter lost on w058 / 0211; no row in a reversed read.
+STOP early: at step 1000 or 2000 the held-out pieces' "all" KEPT is not at least .02 above step 0's.
+STOP the idea at this size: T1 or T3 gains less than half of what is asked. Between half and full: one change, one more run, then decide.
+PASS = T and C all hold; provisional until a second seed repeats T1, T3 and C1.
+Caveats fixed now: 0358's labels were drawn on reader-v3 / Studio maps, so T3 and C1 are partly agreement with models. Agreement with the teacher (the held-out pieces) is a check that training works, never evidence of ink. T1 is the one label no model made.

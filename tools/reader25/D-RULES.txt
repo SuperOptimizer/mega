@@ -1,0 +1,17 @@
+IDEA D: reader-v4 (2.5D) taught ink that the 2.4 um scans show. Written Dec 21 2026 before any student exists. Admission of maps: D-ADMIT.txt.
+Student: reader-v4's weights, fine-tuned by cropread: pieces <= 264 px in a 288 px tile, turned, depth off, mirrored outside, 15 % shown in the other layer order. 4,000 steps, batch 8, lr 1e-4, last checkpoint, no picking.
+Training pieces: 70 % by weight admitted 2.4 um labels (D-ADMIT), half on published surfaces, half on sheets WSM really found there (the label at their place, within 5 voxels); 30 % reader-v4's own full-context maps on surfaces
+without admitted labels (0343-w047, 0814-212701, both kinds), so it keeps what it does. ESRF scans only, no fragments.
+Never trained on: reserved thirds, dev set, 0358, 0846B, frag5/6; held out: 0139 w047 and w053, 0306B-w074, all of 0841.
+CONTROL: reader-v4 as released, same tile, same precision. a2 (same trainer and pieces, its own maps as target) is shown beside it: D must beat a2 as well on L1 and L2, else the gain is the training, not the labels.
+CHECKS, whole surfaces, flat, 288 px, every labelled pixel, AUC of ink against no ink:
+ L1 0139 w047 and w053 (labels final/b): mean at least +.010 over the reader, neither below it.
+ L2 0841 (three surfaces, a scroll the reader never saw; the labels without the reader's veto, admitted patches): mean at least +.010, at most one surface below.
+ L3 frag6 flat (infrared, no model made it): at most .010 below the reader (.826).
+ L4 whole chain, w058 hand labels: at most .005 below the reader's in the same setting.
+ L5 whole chain, 0358 KEPT, turn when needed: mean at least .519 (reader .499), no site more than .03 below the reader's (.660 .344 .494), reversed under .15 on each.
+ L6 whole chain, 0211 rank correlation: at most .010 below the reader's.
+ L7 blind look at w058 and 0211: no letter lost.
+Order: L1-L3 first. L1 and L2 both missed: stop, no chain run. Otherwise L4, L5, then the rest.
+PASS = all hold. A second seed before anything changes in the entry, and if any figure is within .02 of its bar on 0358 or .005 on an AUC.
+Limits: L1 and L2 score against the same model family that taught the student, so they show it learned to read like the 2.4 um model, not ink by itself. L3 and L4 are the only labels no such model made; 0358's lean on model maps.

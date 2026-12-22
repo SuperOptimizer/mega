@@ -1,0 +1,8 @@
+RULES.txt amendment 1 (idea A), Dec 21 2026, written after the pilot's T1-T3 and before the second run's data or scores exist.
+Pilot, seed 1 (reader at 384 px / the reader at the student's 288 px / student): T1 .762 / .769 / .785: +.023 / +.016, holds. T2 .826 / .826 / .826, holds. T3 .441 / .427 / .483: +.042 / +.056, asked +.08: FAILS, between half and full; reversed .05, holds.
+From here "the reader" is the better of its two tile sizes for each check.
+The one change: half of the training pieces are sheets that WSM really found (mega wsm, 8 bits, the program's input; mega sheets at its defaults) in crops of the same training surfaces, with the full-context map of the published surface at
+their place as target (within 5 voxels of it); they are turned like the rest but not moved in depth. Surfaces of scroll 0139 whose ink order was f are left out of this half. Everything else as in the pilot (seed 1, 4000 steps, last checkpoint).
+Held out: found sheets of 0306B-w074, 0139-w047, 0139-w053.
+Then T1-T3 as they stand decide: T3 less than +.08 again = the idea stops at this size. No third variant.
+Exploratory, deciding nothing: the pilot's student in the whole chain on PHerc0358 with --turn, against the reader with --turn (.505).

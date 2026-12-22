@@ -1,0 +1,2 @@
+B-RULES amendment 4, Dec 21 2026, before any run of B: the infrared targets of fragments 1-4 (rows frag1..frag4 and their degraded copies) are remade in both arms on sslink's corrected exposed face (@SSLINK/frag/snap), as main wants:
+ink on -2..0 voxels along the normal, not-ink at +3..+6 and -5..-4 only, unknown where the face is uncertain. Fragments 5 and 6 stay scoring only. Because this changes the control too, b0 is the control of every comparison, not ink #12's run; the absolute bars stay.
