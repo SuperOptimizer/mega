@@ -121,7 +121,7 @@ static void turned(const tl *t, float *v, const float *w)
     if (fit(t->a, v, w, &HAND, &of) < 0) HAND = 1;
     for (int i = 0; i < H3; i++) v[i] *= HAND;
 }
-static int I16;   /* --i16: the phase less a whole number of turns a tile, i16 x 2048, as mega wsm --i16's (a graph takes them; no common frame) */
+static int I16;   /* --i16: the phase less a whole number of turns a tile, i16 x 2048, as mega wsm --i16's; tiles.tsv's eighth number is what was taken off */
 static int put(const char *out, const char *sub, int alone)
 {
     char d[1100], nm[64];
@@ -134,8 +134,8 @@ static int put(const char *out, const char *sub, int alone)
         if (!t->on) continue;
         const float *ph = alone ? t->a : t->p;
         const int64_t pn = (I16 ? 2 : 4) * (int64_t)H3;
+        double m = 0;   /* (the turns taken off: the row's eighth number) */
         if (I16) {
-            double m = 0;
             for (int i = 0; i < H3; i++) m += ph[i];
             m = rint(m / H3);
             for (int i = 0; i < H3; i++) ((int16_t *)b)[i] = (int16_t)lrintf(fminf(fmaxf(ph[i] - (float)m, -15.9f), 15.9f) * 2048);
@@ -143,7 +143,7 @@ static int put(const char *out, const char *sub, int alone)
         memcpy(b + pn, t->b, H3), memcpy(b + pn + H3, t->f, H3);
         snprintf(nm, sizeof nm, "t%07d.bin", k);
         if (wfile(d, nm, b, (size_t)(pn + 2 * H3))) return fprintf(stderr, "mega wsmc: cannot write %s/%s\n", d, nm), 1;
-        at += (size_t)snprintf(tv + at, 128, "%d\t%d\t%d\t%d\t%lld\t%lld\t%lld\n", k, t->g[0], t->g[1], t->g[2], (long long)t->o[0], (long long)t->o[1], (long long)t->o[2]);
+        at += (size_t)snprintf(tv + at, 128, "%d\t%d\t%d\t%d\t%lld\t%lld\t%lld\t%d\n", k, t->g[0], t->g[1], t->g[2], (long long)t->o[0], (long long)t->o[1], (long long)t->o[2], (int)m);
     }
     const int rc = wfile(d, "tiles.tsv", tv, at);
     free(tv), free(b);
