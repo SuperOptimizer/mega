@@ -121,6 +121,7 @@ static void turned(const tl *t, float *v, const float *w)
     if (fit(t->a, v, w, &HAND, &of) < 0) HAND = 1;
     for (int i = 0; i < H3; i++) v[i] *= HAND;
 }
+static int I16;   /* --i16: the phase less a whole number of turns a tile, i16 x 2048, as mega wsm --i16's (a graph takes them; no common frame) */
 static int put(const char *out, const char *sub, int alone)
 {
     char d[1100], nm[64];
@@ -131,18 +132,71 @@ static int put(const char *out, const char *sub, int alone)
     for (int k = 0; k < N; k++) {
         const tl *t = &T[k];
         if (!t->on) continue;
-        memcpy(b, alone ? t->a : t->p, 4 * H3), memcpy(b + 4 * H3, t->b, H3), memcpy(b + 5 * H3, t->f, H3);
+        const float *ph = alone ? t->a : t->p;
+        const int64_t pn = (I16 ? 2 : 4) * (int64_t)H3;
+        if (I16) {
+            double m = 0;
+            for (int i = 0; i < H3; i++) m += ph[i];
+            m = rint(m / H3);
+            for (int i = 0; i < H3; i++) ((int16_t *)b)[i] = (int16_t)lrintf(fminf(fmaxf(ph[i] - (float)m, -15.9f), 15.9f) * 2048);
+        } else memcpy(b, ph, 4 * H3);
+        memcpy(b + pn, t->b, H3), memcpy(b + pn + H3, t->f, H3);
         snprintf(nm, sizeof nm, "t%07d.bin", k);
-        if (wfile(d, nm, b, 6 * H3)) return fprintf(stderr, "mega wsmc: cannot write %s/%s\n", d, nm), 1;
+        if (wfile(d, nm, b, (size_t)(pn + 2 * H3))) return fprintf(stderr, "mega wsmc: cannot write %s/%s\n", d, nm), 1;
         at += (size_t)snprintf(tv + at, 128, "%d\t%d\t%d\t%d\t%lld\t%lld\t%lld\n", k, t->g[0], t->g[1], t->g[2], (long long)t->o[0], (long long)t->o[1], (long long)t->o[2]);
     }
     const int rc = wfile(d, "tiles.tsv", tv, at);
     free(tv), free(b);
     return rc;
 }
+/* mega wsmcmp DIR1 DIR2: two nets' tiles of one box (mega wsm --i16 --q, the same grid): what the second changed. Over the first's sheet cells (band a half or
+   more, papyrus): band lost, Q's middle change of direction and size; over its other papyrus: band gained. Q's five numbers are taken as one vector: a turn of
+   the sheet's normal by a small angle turns it by sqrt 3 times that. */
+int cmd_wsmcmp(int argc, char **argv)
+{
+    if (argc != 4) return fprintf(stderr, "usage: mega wsmcmp DIR1 DIR2 (mega wsm --i16 --q)\n"), 2;
+    char p[1200], l[256];
+    snprintf(p, sizeof p, "%s/tiles.tsv", argv[2]);
+    FILE *t = fopen(p, "r");
+    if (!t) return fprintf(stderr, "mega wsmcmp: no %s\n", p), 1;
+    const size_t sz = 24 * (size_t)H3;   /* i16, band, fg, 5 f32 */
+    uint8_t *a[2] = {malloc(sz), malloc(sz)};
+    int64_t sh = 0, lost = 0, ot = 0, gain = 0, nq = 0, n = 0, ha[1801] = {0}, hs[2001] = {0};
+    while (fgets(l, sizeof l, t)) {
+        int k;
+        if (sscanf(l, "%d", &k) != 1) continue;
+        for (int q = 0; q < 2; q++) {
+            snprintf(p, sizeof p, "%s/t%07d.bin", argv[2 + q], k);
+            FILE *f = fopen(p, "rb");
+            const int ok = f && fread(a[q], 1, sz, f) == sz;
+            if (f) fclose(f);
+            if (!ok) return fprintf(stderr, "mega wsmcmp: cannot read %s (wants --i16 --q)\n", p), 1;
+        }
+        n++;
+        const uint8_t *b0 = a[0] + 2 * H3, *b1 = a[1] + 2 * H3, *f = a[0] + 3 * H3;
+        const float *q0 = (const float *)(a[0] + 4 * H3), *q1 = (const float *)(a[1] + 4 * H3);
+        for (int i = 0; i < H3; i++) {
+            if (!f[i]) continue;
+            if (b0[i] < 128) { ot++, gain += b1[i] >= 128; continue; }
+            sh++, lost += b1[i] < 128;
+            double x = 0, y = 0, d = 0;
+            for (int c = 0; c < 5; c++) { const double u = (double)q0[c * H3 + i], v = (double)q1[c * H3 + i]; x += u * u, y += v * v, d += u * v; }
+            if (x < 1e-8 || y < 1e-8) continue;
+            const double an = acos(fmin(fmax(d / sqrt(x * y), -1), 1)) * 180 / M_PI / sqrt(3), s = sqrt(y / x) - 1;
+            nq++, ha[(int)fmin(an * 10, 1800)]++, hs[(int)fmin(fabs(s) * 1000, 2000)]++;
+        }
+    }
+    fclose(t), free(a[0]), free(a[1]);
+    int ia = 0, is = 0;
+    for (int64_t c = 0; ia < 1800 && (c += ha[ia]) < nq / 2;) ia++;
+    for (int64_t c = 0; is < 2000 && (c += hs[is]) < nq / 2;) is++;
+    printf("mega wsmcmp: %lld tiles; sheet cells lost %.2f%% of %lld, other papyrus gained %.2f%% of %lld; Q's middle change: direction %.1f degrees, size %.1f%%\n", (long long)n, 100 * (double)lost / (double)(sh ? sh : 1),
+           (long long)sh, 100 * (double)gain / (double)(ot ? ot : 1), (long long)ot, ia / 10.0, is / 10.0);
+    return 0;
+}
 int cmd_wsmc(int argc, char **argv)
 {
-    if (argc < 8) return fprintf(stderr, "usage: mega wsmc CKPT SRC NZ NY NX OUTDIR [--org Z,Y,X] [--ckpt F.nwc] [--seed-tile K] [--refine N] [--plant K]\n"), 2;
+    if (argc < 8) return fprintf(stderr, "usage: mega wsmc CKPT SRC NZ NY NX OUTDIR [--org Z,Y,X] [--ckpt F.nwc] [--seed-tile K] [--refine N] [--plant K] [--i16 1]\n"), 2;
     int64_t org[3] = {0, 0, 0}, n1 = 1;
     int seed = -1, ref = 0, plant = -1, zr = 0;
     CK = argv[2];
@@ -154,6 +208,7 @@ int cmd_wsmc(int argc, char **argv)
         else if (!strcmp(argv[i], "--seed-tile")) seed = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--refine")) ref = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--plant")) plant = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--i16")) I16 = atoi(argv[i + 1]);
         else return fprintf(stderr, "mega wsmc: %s?\n", argv[i]), 2;
     }
     if (NN[0] < S || NN[1] < S || NN[2] < S || NN[0] % 2 || NN[1] % 2 || NN[2] % 2) return fprintf(stderr, "mega wsmc: even sides of 192 or more\n"), 2;

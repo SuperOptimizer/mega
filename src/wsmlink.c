@@ -116,6 +116,43 @@ typedef struct {
     double t0[NL];
 } links;
 static const int DD[3] = {6, 12, 24};
+/* link i's inputs to the head: start p, way t, v3's landing q (its normal n, the phase's slope l there), the way's quarter points m, the angle turned a3 */
+static void feats(links *L, int i, const uint8_t *u, const float *ph, const float *bd, vec p, vec t, int di, int k, vec q, const vec m[NM], double a3, vec n, double l)
+{
+    vec sq = q, sm[NM];
+    double as;
+    const int so = walk(ph, p, t, DD[di], 0, &sq, sm, &as) == 0, c = cell(p);
+    L->cp[i] = c;
+    float ms = 1, mp = 0;
+    const double f0 = at(ph, p);
+    for (int j = 0; j < NM; j++) L->cm[i * NM + j] = cell(m[j]), ms = fminf(ms, bd[cell(m[j])]), mp = fmaxf(mp, (float)fabs(at(ph, m[j]) - f0));
+    const vec se = add(sq, q, -1);
+    const double sn = so ? fmin(fmax(dot(se, n), -8), 8) : 0;
+    for (int j = 0; j < NP; j++) {
+        const double o = j - NP / 2;
+        const vec x = add(q, n, o);
+        const int cc = L->cq[i * NP + j] = cell(x);
+        const double f = at(ph, x) - f0;
+        float *z = L->sc + (i * NP + j) * SC;
+        const float zz[SC] = {(float)fabs(o) / 8, (float)(o * o) / 64, (float)fabs(o - sn) / 8, (float)so, bd[cc], (float)cos(2 * M_PI * f), (float)fabs(f), (float)fmin(fabs(f), 1),
+                              (float)u[(((size_t)(cc / (H * H)) * 2 * S + (size_t)(cc / H % H) * 2) * S) + (size_t)(cc % H) * 2] / 128, (float)DD[di] / 24, (float)k, (float)fmin(l * 4, 2)};
+        memcpy(z, zz, sizeof zz);
+    }
+    const vec ch = add(q, p, -1);
+    const float gg[GS] = {(float)DD[di] / 24, (float)k, (float)so, (float)fabs(sn) / 8, bd[c], ms, mp, (float)(sqrt(dot(ch, ch)) / DD[di]), (float)(a3 / 90), (float)fmin(l * 4, 2)};
+    memcpy(L->gs + i * GS, gg, sizeof gg);
+    L->st[i] = sq, L->sok[i] = (int8_t)so;
+}
+/* the rest of the head's fixed number of links: the first ones again, weight 0 */
+static void fill(links *L)
+{
+    for (int i = L->n; i < NL && L->n > 0; i++) {
+        const int j = i % L->n;
+        L->cp[i] = L->cp[j], L->wt[i] = 0;
+        memcpy(L->cm + i * NM, L->cm + j * NM, sizeof(int32_t) * NM), memcpy(L->cq + i * NP, L->cq + j * NP, sizeof(int32_t) * NP);
+        memcpy(L->sc + i * NP * SC, L->sc + j * NP * SC, sizeof(float) * NP * SC), memcpy(L->gs + i * GS, L->gs + j * GS, sizeof(float) * GS), memcpy(L->y + i * (NP + 1), L->y + j * (NP + 1), sizeof(float) * (NP + 1));
+    }
+}
 static void find(const win *w, const float *ph, const float *bd, uint64_t seed, links *L)
 {
     L->n = 0;
@@ -138,10 +175,9 @@ static void find(const win *w, const float *ph, const float *bd, uint64_t seed, 
         for (int k = 0; k < 2; k++) for (int s = -1; s < 2; s += 2) for (int di = 0; di < 3 && L->n < NL; di++) {
             const int i = L->n;
             const vec t = (vec){{s * (k ? v : u).v[0], s * (k ? v : u).v[1], s * (k ? v : u).v[2]}};
-            vec q, m[NM], sq, sm[NM], tq, tm[NM];
-            double a3, as, at_ = 0;
+            vec q, m[NM], tq, tm[NM];
+            double a3, at_ = 0;
             if (walk(ph, p, t, DD[di], 1, &q, m, &a3)) continue;
-            const int so = walk(ph, p, t, DD[di], 0, &sq, sm, &as) == 0;
             const vec tt = add(t, gt, -dot(t, gt));
             const int ts = walk(w->tw, p, tt, DD[di], 1, &tq, tm, &at_);
             if (ts == 1) continue;   /* (the truth is outside the window) */
@@ -161,37 +197,14 @@ static void find(const win *w, const float *ph, const float *bd, uint64_t seed, 
             for (int j = 0; j < NP; j++) y[j] = reach ? expf((float)(-0.5 * pow((j - NP / 2 - off) / 0.8, 2))) : 0, sy += y[j];
             for (int j = 0; j < NP; j++) y[j] = reach ? y[j] / sy : 0;
             y[NP] = !reach;
-            L->cp[i] = c;
-            float ms = 1, mp = 0;
-            const double f0 = at(ph, p);
-            for (int j = 0; j < NM; j++) L->cm[i * NM + j] = cell(m[j]), ms = fminf(ms, bd[cell(m[j])]), mp = fmaxf(mp, (float)fabs(at(ph, m[j]) - f0));
-            const vec se = add(sq, q, -1);
-            const double sn = so ? fmin(fmax(dot(se, n), -8), 8) : 0;
-            for (int j = 0; j < NP; j++) {
-                const double o = j - NP / 2;
-                const vec x = add(q, n, o);
-                const int cc = L->cq[i * NP + j] = cell(x);
-                const double f = at(ph, x) - f0;
-                float *z = L->sc + (i * NP + j) * SC;
-                const float zz[SC] = {(float)fabs(o) / 8, (float)(o * o) / 64, (float)fabs(o - sn) / 8, (float)so, bd[cc], (float)cos(2 * M_PI * f), (float)fabs(f), (float)fmin(fabs(f), 1),
-                                      (float)w->u[(((size_t)(cc / (H * H)) * 2 * S + (size_t)(cc / H % H) * 2) * S) + (size_t)(cc % H) * 2] / 128, (float)DD[di] / 24, (float)k, (float)fmin(l * 4, 2)};
-                memcpy(z, zz, sizeof zz);
-            }
-            const vec ch = add(q, p, -1);
-            const float gg[GS] = {(float)DD[di] / 24, (float)k, (float)so, (float)fabs(sn) / 8, bd[c], ms, mp, (float)(sqrt(dot(ch, ch)) / DD[di]), (float)(a3 / 90), (float)fmin(l * 4, 2)};
-            memcpy(L->gs + i * GS, gg, sizeof gg);
-            L->p[i] = p, L->q[i] = q, L->n3[i] = n, L->st[i] = sq, L->sok[i] = (int8_t)so, L->tr[i] = tq, L->t0[i] = t0, L->known[i] = (int8_t)kn, L->tst[i] = (int8_t)ts, L->d[i] = (int8_t)di, L->kind[i] = (int8_t)k;
+            feats(L, i, w->u, ph, bd, p, t, di, k, q, m, a3, n, l);
+            L->p[i] = p, L->q[i] = q, L->n3[i] = n, L->tr[i] = tq, L->t0[i] = t0, L->known[i] = (int8_t)kn, L->tst[i] = (int8_t)ts, L->d[i] = (int8_t)di, L->kind[i] = (int8_t)k;
             L->touch[i] = (int8_t)(tp || (kn && touching(w, tq))), L->hinge[i] = 0, L->wt[i] = 1;
             L->n++;
         }
         for (int i = first; i < L->n; i++) L->hinge[i] = tn[0] > 60 || tn[1] > 60;
     }
-    for (int i = L->n; i < NL && L->n > 0; i++) {
-        const int j = i % L->n;
-        L->cp[i] = L->cp[j], L->wt[i] = 0;
-        memcpy(L->cm + i * NM, L->cm + j * NM, sizeof(int32_t) * NM), memcpy(L->cq + i * NP, L->cq + j * NP, sizeof(int32_t) * NP);
-        memcpy(L->sc + i * NP * SC, L->sc + j * NP * SC, sizeof(float) * NP * SC), memcpy(L->gs + i * GS, L->gs + j * GS, sizeof(float) * GS), memcpy(L->y + i * (NP + 1), L->y + j * (NP + 1), sizeof(float) * (NP + 1));
-    }
+    fill(L);
 }
 static nt LP[64];   /* the head's weights */
 static int NLP;
@@ -273,18 +286,25 @@ static int v3(const char *ck, const win *w, float *ph, float *bd)
 typedef struct { float sure[3]; int8_t wrong[3], d, kind, touch, hinge, blk, known, ans, tru; } rec;   /* ans: the head's landing in turns from v3's (-1 0 1; 2 none), tru: where the start's sheet is from v3's (9: v3 gave none) */
 static rec *RC;
 static int64_t NR;
+/* the head's landing: its best place, by the mass within 2 places of it; and that mass */
+static vec lands(const links *L, int i, const float *lo, double *sure)
+{
+    const float *y = lo + i * (NP + 1);
+    int b = 0;
+    double s = 0, mx = -1e30, nr = 0, o = 0;
+    for (int j = 0; j <= NP; j++) mx = fmax(mx, (double)y[j]);
+    for (int j = 0; j <= NP; j++) s += exp((double)y[j] - mx);
+    for (int j = 1; j < NP; j++) if (y[j] > y[b]) b = j;
+    for (int j = b < 2 ? 0 : b - 2; j < NP && j <= b + 2; j++) { const double e = exp((double)y[j] - mx) / s; nr += e, o += e * (j - NP / 2); }
+    *sure = nr;
+    return add(L->q[i], L->n3[i], o / fmax(nr, 1e-12));
+}
 static void judge(const win *w, const links *L, const float *lo, int blk)
 {
     for (int i = 0; i < L->n; i++) {
-        const float *y = lo + i * (NP + 1);
-        int b = 0;
-        double s = 0, mx = -1e30;
-        for (int j = 0; j <= NP; j++) mx = fmax(mx, (double)y[j]);
-        for (int j = 0; j <= NP; j++) s += exp((double)y[j] - mx);
-        for (int j = 1; j < NP; j++) if (y[j] > y[b]) b = j;
-        double nr = 0, o = 0;   /* the mass within 2 places of the best, and its middle */
-        for (int j = b < 2 ? 0 : b - 2; j < NP && j <= b + 2; j++) { const double e = exp((double)y[j] - mx) / s; nr += e, o += e * (j - NP / 2); }
-        const vec at3[3] = {L->q[i], L->st[i], add(L->q[i], L->n3[i], o / fmax(nr, 1e-12))};
+        double nr;
+        const vec hl = lands(L, i, lo, &nr);
+        const vec at3[3] = {L->q[i], L->st[i], hl};
         rec r = {.d = L->d[i], .kind = L->kind[i], .ans = 2, .tru = 9, .touch = L->touch[i], .hinge = L->hinge[i], .blk = (int8_t)blk, .known = L->known[i]};
         double tv = NAN;
         for (int k = 0; k < 3; k++) {
@@ -351,6 +371,28 @@ static void table(int step, int nb)
         printf(" | head - v3 %+.1f +- %.1f over %.0f blocks | v3 wrong %.0f: head right %.0f%% (its answers at random %.0f%%, at random among v3's wrong %.0f%%), straight %.0f%%; v3 right: head wrong %.1f%% | head at .5 sure: answers %.0f%%, wrong %.1f%%\n",
                100 * mb, 100 * se, bn, vw, 100 * fix / fmax(vw, 1), 100 * ch[0] / fmax(cn[0], 1), 100 * ch[1] / fmax(cn[1], 1), 100 * sfix / fmax(vw, 1), 100 * brk / fmax(vr, 1), 100 * own / n, 100 * ownw / fmax(own, 1));
     }
+    /* inside one piece of v3's (equal phase, one tile): does the head say "another sheet" (or nothing) where the piece has slipped, and where it has not */
+    for (int d = 0; d < 3; d++) for (int c = 0; c < 4; c++) {
+        double n[2] = {0}, o[2] = {0}, z[2] = {0}, g = 0;
+        for (int64_t i = 0; i < NR; i++) {
+            const rec *r = &RC[i];
+            if (!IN(r) || !r->known || r->tru == 9) continue;
+            const int k = r->tru != 0;
+            n[k]++, o[k] += r->ans == -1 || r->ans == 1, z[k] += r->ans == 2, g += k && r->wrong[2] == 0;
+        }
+        if (n[1] >= 20) printf("slip %d %2d vox %-8s v3's piece slipped %.0f of %.0f: head says another sheet %.0f%%, nothing %.0f%%, the right one %.0f%%; not slipped: another sheet %.1f%%, nothing %.1f%%\n", step, 2 * DD[d], CL[c], n[1], n[0] + n[1],
+                               100 * o[1] / n[1], 100 * z[1] / n[1], 100 * g / n[1], 100 * o[0] / fmax(n[0], 1), 100 * z[0] / fmax(n[0], 1));
+    }
+    /* every check block on its own: wrong links of v3 and the head where both answer */
+    for (int b = 0; b < nb && nb > 1; b++) {
+        printf("block %s:", wsmblk_dir(1, b));
+        for (int c = 0; c < 4; c++) for (int d = 1; d < 3; d++) {
+            double n = 0, a = 0, h = 0;
+            for (int64_t i = 0; i < NR; i++) if (IN(&RC[i]) && RC[i].blk == b && RC[i].wrong[0] >= 0 && RC[i].wrong[2] >= 0) n++, a += RC[i].wrong[0], h += RC[i].wrong[2];
+            if (n >= 30) printf(" %s %d: v3 %.1f%% head %.1f%% (n %.0f);", CL[c], 2 * DD[d], 100 * a / n, 100 * h / n, n);
+        }
+        printf("\n");
+    }
     fflush(stdout);
     free(s);
 }
@@ -373,9 +415,84 @@ static void *worker(void *v)
         atomic_store(&w->full, 1);
     }
 }
+/* --links: the head's answers for given starts in a box (linkct.py's .starts: tile corner, start, way, distance, by tile): z y x and how sure, or -1 (v3 has no
+   link there: out of the tile, or no phase) */
+typedef struct { int32_t o[3]; float p[3], t[3]; int32_t d; } start;
+static int given(const char *ck, const char *box, const int64_t nn[3], const int64_t og[3], const char *in, const char *hf, const char *out)
+{
+    nt_arr *zr = nt_arr_open(box);   /* a zarr, the box's corner in it og; or a raw u8 box */
+    if (zr) nt_arr_cache(zr, (int64_t)2 << 30);
+    FILE *f = fopen(in, "rb"), *b = zr ? nullptr : fopen(box, "rb"), *g = fopen(out, "wb");
+    if (!f || (!b && !zr) || !g) return fprintf(stderr, "mega wsmlink: cannot open %s, %s or %s\n", in, box, out), 1;
+    fseek(f, 0, SEEK_END);
+    const int64_t n = ftell(f) / (int64_t)sizeof(start);
+    rewind(f);
+    start *s = malloc(sizeof *s * (size_t)(n + 1));
+    float (*r)[4] = malloc(sizeof *r * (size_t)(n + 1)), *ph = malloc(sizeof(float) * H3), *bd = malloc(sizeof(float) * H3), *lo = malloc(sizeof(float) * NL * (NP + 1));
+    links *L = calloc(1, sizeof *L);
+    int *at_ = malloc(sizeof(int) * NL), have = 0;
+    win w;
+    wsmblk_alloc(&w);
+    uint8_t *fg = malloc(H3);
+    if (fread(s, sizeof *s, (size_t)n, f) != (size_t)n) return 1;
+    for (int64_t i = 0, e; i < n; i = e) {
+        for (e = i; e < n && !memcmp(s[e].o, s[i].o, sizeof s->o); e++) r[e][0] = r[e][1] = r[e][2] = 0, r[e][3] = -1;
+        for (int a = 0; a < 3; a++) if (s[i].o[a] < 0 || s[i].o[a] + S > nn[a]) return fprintf(stderr, "mega wsmlink: start %lld's tile is outside the box\n", (long long)i), 1;
+        if (zr && nt_arr_read(zr, (int64_t[]){og[0] + s[i].o[0], og[1] + s[i].o[1], og[2] + s[i].o[2], S, S, S}, NT_D_U8, w.u)) return fprintf(stderr, "mega wsmlink: %s: %s\n", box, nt_data_error()), 1;
+        for (int64_t z = 0; !zr && z < S; z++) for (int64_t y = 0; y < S; y++)
+            if (fseek(b, (long)(((s[i].o[0] + z) * nn[1] + s[i].o[1] + y) * nn[2] + s[i].o[2]), SEEK_SET) || fread(w.u + (z * S + y) * S, 1, S, b) != S) return fprintf(stderr, "mega wsmlink: %s: too short\n", box), 1;
+        if (!wsm_tile_in(w.u, S, WSM_NONZERO, w.x, w.fg, fg)) continue;
+        if (v3(ck, &w, ph, bd)) return 1;
+        for (int64_t j = i; j < e;) {
+            for (L->n = 0; j < e && L->n < NL; j++) {
+                vec p, t, q, m[NM], nl, u;
+                double a3;
+                for (int a = 0; a < 3; a++) p.v[a] = ((double)s[j].p[a] - s[j].o[a] - 0.5) / 2, t.v[a] = (double)s[j].t[a];
+                int di = 0;
+                for (; di < 3; di++) if (2 * DD[di] == s[j].d) break;
+                if (di == 3 || !grad(ph, p, &nl) || walk(ph, p, t, DD[di], 1, &q, m, &a3)) continue;
+                unit(&nl), u = cross(nl, (vec){{1, 0, 0}});
+                const int k = unit(&u) < 0.1 || fabs(dot(u, t)) < 0.7071;   /* (0: along the wrap) */
+                if (!grad(ph, q, &nl)) continue;
+                const double l = unit(&nl);
+                int ok = 1;
+                for (int a = 0; a < 3; a++) ok &= q.v[a] > 8 && q.v[a] < H - 9;
+                if (!ok) continue;
+                feats(L, L->n, w.u, ph, bd, p, t, di, k, q, m, a3, nl, l), L->q[L->n] = q, L->n3[L->n] = nl, L->wt[L->n] = 1, at_[L->n++] = (int)j;
+            }
+            if (!L->n) continue;
+            fill(L);
+            nt_step_begin();
+            nt_out(head(L), lo);
+            if (!have) { if (hfile(hf, 0)) return fprintf(stderr, "mega wsmlink: %s: cannot load\n", hf), 1; have = 1; }
+            nt_step_end();
+            for (int c = 0; c < L->n; c++) {
+                double sure;
+                const vec h = lands(L, c, lo, &sure);
+                for (int a = 0; a < 3; a++) r[at_[c]][a] = (float)(h.v[a] * 2 + 0.5 + s[at_[c]].o[a]);
+                r[at_[c]][3] = (float)sure;
+            }
+        }
+    }
+    int64_t k = 0;
+    for (int64_t i = 0; i < n; i++) k += r[i][3] >= 0;
+    const int bad = fwrite(r, sizeof *r, (size_t)n, g) != (size_t)n || fclose(g);
+    fclose(f);
+    if (b) fclose(b);
+    printf("mega wsmlink: %lld of %lld starts answered -> %s\n", (long long)k, (long long)n, out);
+    return bad;
+}
 int cmd_wsmlink(int argc, char **argv)
 {
-    if (argc < 5) return fprintf(stderr, "usage: mega wsmlink CKPT(WSM v3) BLOCKS.txt OUTDIR [--val BLOCKS.txt] [--val-n 8 (windows a block)] [--val-every 1000] [--steps 3000] [--lr 1e-3] [--scale .7,1.4] [--head F.f32] [--seed 1] [--save 1000]\n"), 2;
+    if (argc >= 9 && !strcmp(argv[3], "--links")) {   /* CKPT --links STARTS HEAD.f32 OUT BOX.u8 NZ,NY,NX */
+        long long a, b, c, o[3] = {0};
+        if (argc > 9 && sscanf(argv[9], "%lld,%lld,%lld", o, o + 1, o + 2) != 3) return 2;
+        if (sscanf(argv[8], "%lld,%lld,%lld", &a, &b, &c) != 3) return 2;
+        setenv("MEGA_BASE", "wsm2", 1);
+        mega_set_base(argv[2]);
+        return given(argv[2], argv[7], (int64_t[]){a, b, c}, (int64_t[]){o[0], o[1], o[2]}, argv[4], argv[5], argv[6]);
+    }
+    if (argc < 5) return fprintf(stderr, "usage: mega wsmlink CKPT(WSM v3) BLOCKS.txt OUTDIR [--val BLOCKS.txt] [--val-n 8 (windows a block)] [--val-every 1000] [--steps 3000] [--lr 1e-3] [--scale .7,1.4] [--head F.f32] [--seed 1] [--save 1000]\n   or: mega wsmlink CKPT --links F.starts HEAD.f32 OUT BOX(.u8 or zarr) NZ,NY,NX [Z,Y,X] (given starts in a box; its corner in a zarr)\n"), 2;
     const char *ck = argv[2], *out = argv[4], *vl = nullptr, *hf = nullptr;
     int steps = 3000, vn = 8, ve = 1000, save = 1000;
     double lr = 1e-3;
