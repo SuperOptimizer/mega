@@ -418,6 +418,24 @@ static void *worker(void *v)
 /* --links: the head's answers for given starts in a box (linkct.py's .starts: tile corner, start, way, distance, by tile): z y x and how sure, or -1 (v3 has no
    link there: out of the tile, or no phase) */
 typedef struct { int32_t o[3]; float p[3], t[3]; int32_t d; } start;
+/* start s as link i; 0: v3 has none there */
+static int onelink(links *L, int i, const start *s, const uint8_t *u8, const float *ph, const float *bd)
+{
+    vec p, t, q, m[NM], nl, u;
+    double a3;
+    for (int a = 0; a < 3; a++) p.v[a] = ((double)s->p[a] - s->o[a] - 0.5) / 2, t.v[a] = (double)s->t[a];
+    int di = 0;
+    for (; di < 3; di++) if (2 * DD[di] == s->d) break;
+    if (di == 3 || !grad(ph, p, &nl) || walk(ph, p, t, DD[di], 1, &q, m, &a3)) return 0;
+    unit(&nl), u = cross(nl, (vec){{1, 0, 0}});
+    const int k = unit(&u) < 0.1 || fabs(dot(u, t)) < 0.7071;   /* (0: along the wrap) */
+    if (!grad(ph, q, &nl)) return 0;
+    const double l = unit(&nl);
+    for (int a = 0; a < 3; a++) if (q.v[a] <= 8 || q.v[a] >= H - 9) return 0;
+    feats(L, i, u8, ph, bd, p, t, di, k, q, m, a3, nl, l);
+    L->q[i] = q, L->n3[i] = nl, L->wt[i] = 1;
+    return 1;
+}
 static int given(const char *ck, const char *box, const int64_t nn[3], const int64_t og[3], const char *in, const char *hf, const char *out)
 {
     nt_arr *zr = nt_arr_open(box);   /* a zarr, the box's corner in it og; or a raw u8 box */
@@ -444,22 +462,9 @@ static int given(const char *ck, const char *box, const int64_t nn[3], const int
         if (!wsm_tile_in(w.u, S, WSM_NONZERO, w.x, w.fg, fg)) continue;
         if (v3(ck, &w, ph, bd)) return 1;
         for (int64_t j = i; j < e;) {
-            for (L->n = 0; j < e && L->n < NL; j++) {
-                vec p, t, q, m[NM], nl, u;
-                double a3;
-                for (int a = 0; a < 3; a++) p.v[a] = ((double)s[j].p[a] - s[j].o[a] - 0.5) / 2, t.v[a] = (double)s[j].t[a];
-                int di = 0;
-                for (; di < 3; di++) if (2 * DD[di] == s[j].d) break;
-                if (di == 3 || !grad(ph, p, &nl) || walk(ph, p, t, DD[di], 1, &q, m, &a3)) continue;
-                unit(&nl), u = cross(nl, (vec){{1, 0, 0}});
-                const int k = unit(&u) < 0.1 || fabs(dot(u, t)) < 0.7071;   /* (0: along the wrap) */
-                if (!grad(ph, q, &nl)) continue;
-                const double l = unit(&nl);
-                int ok = 1;
-                for (int a = 0; a < 3; a++) ok &= q.v[a] > 8 && q.v[a] < H - 9;
-                if (!ok) continue;
-                feats(L, L->n, w.u, ph, bd, p, t, di, k, q, m, a3, nl, l), L->q[L->n] = q, L->n3[L->n] = nl, L->wt[L->n] = 1, at_[L->n++] = (int)j;
-            }
+            int c = 0;   /* (its own count: with L->n itself in the loop, mcc 4046d51 at -O2 cleared n) */
+            for (; j < e && c < NL; j++) if (onelink(L, c, &s[j], w.u, ph, bd)) at_[c++] = (int)j;
+            L->n = c;
             if (!L->n) continue;
             fill(L);
             nt_step_begin();
