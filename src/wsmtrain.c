@@ -20,7 +20,7 @@ extern nt WSM_HINT;   /* resenc.c */
 enum { S = 192, H = 96, H3 = H * H * H, S3 = S * S * S, NQ = 6 };
 enum { K_EMPTY, K_TRUTH, K_V3, K_TURN, K_DRIFT, K_SHEET, NK };
 static const char *const KN[NK] = {"empty", "truth", "v3", "turn-off", "drift", "wrong-sheet"};
-typedef struct { char dir[1024]; nt_arr *ct, *tn, *sh, *sk, *id; int64_t n; float off; int nt3; int64_t (*o3)[3]; int *id3; } blk;
+typedef struct { char dir[1024]; nt_arr *ct, *tn, *sh, *sk, *id, *dm; int lenskip; int64_t n; float off; int nt3; int64_t (*o3)[3]; int *id3; } blk;
 static blk *BL[2];
 static int NB[2], NOHINT, ONE = -1;   /* ONE: the block to draw from (-1: any) */
 static int make(win *w, int q, uint64_t seed, int kind);
@@ -57,8 +57,9 @@ static int load_blocks(const char *list, int q)
         if (strstr(js, "\"axis_inside\":true")) { printf("mega wsmtrain: %s holds the scroll's axis (a step of a turn): left out\n", l); continue; }
         const char *of = strstr(js, "\"turn_offset\":");
         b->off = of ? strtof(of + 14, nullptr) : 0;
-        b->ct = opn(l, "ct"), b->tn = opn(l, "turn"), b->sh = opn(l, "sheet"), b->sk = opn(l, "skip"), b->id = opn(l, "id");
-        if (!b->ct || !b->tn || !b->sh || !b->id) return fprintf(stderr, "mega wsmtrain: %s: %s\n", l, nt_data_error()), 1;
+        b->ct = opn(l, "ct"), b->tn = opn(l, "turn"), b->sh = opn(l, "sheet"), b->sk = opn(l, "skip"), b->id = opn(l, "id"), b->dm = opn(l, "damage");
+        b->lenskip = strstr(js, "\"skip_is\":\"length\"") != nullptr;   /* skip marks a wrong length along the sheet only: the turn is right there, and learnt; else skip is no label */
+        if (!b->ct || !b->tn || !b->sh || !b->id || !b->sk || !b->dm) return fprintf(stderr, "mega wsmtrain: %s: %s\n", l, nt_data_error()), 1;
         int64_t sh[3];
         nt_arr_shape(b->ct, sh), b->n = sh[0];
         if (sh[1] != b->n || sh[2] != b->n || b->n < S) return fprintf(stderr, "mega wsmtrain: %s: not a cube of %d or more\n", l, S), 1;
@@ -144,10 +145,11 @@ static int make(win *w, int q, uint64_t seed, int kind)
     for (int a = 0; a < 3; a++) o[a] = ru(&r) * ((double)b->n - ext), lo[a] = (int64_t)fmin(floor(o[a]), (double)(b->n - e)), lo[a] = lo[a] < 0 ? 0 : lo[a];
     const int fl = (int)(rn(&r) & 7), sw = (int)(rn(&r) & 1);
     const int64_t cr[6] = {lo[0], lo[1], lo[2], e, e, e}, e3 = e * e * e;
-    uint8_t *ct = malloc((size_t)e3), *sh = malloc((size_t)e3), *sk = calloc((size_t)e3, 1);
+    uint8_t *ct = malloc((size_t)e3), *sh = malloc((size_t)e3), *sk = malloc((size_t)e3), *dm = malloc((size_t)e3), *no = malloc(H3);   /* no: damage bit 32, a place nobody could label: out of every loss */
     float *tn = malloc(sizeof(float) * (size_t)e3), *id = malloc(sizeof(float) * (size_t)e3);
-    int bad = nt_arr_read(b->ct, cr, NT_D_U8, ct) || nt_arr_read(b->sh, cr, NT_D_U8, sh) || nt_arr_read(b->tn, cr, NT_D_F32, tn) || nt_arr_read(b->id, cr, NT_D_F32, id) || (b->sk && nt_arr_read(b->sk, cr, NT_D_U8, sk));
+    int bad = nt_arr_read(b->ct, cr, NT_D_U8, ct) || nt_arr_read(b->sh, cr, NT_D_U8, sh) || nt_arr_read(b->tn, cr, NT_D_F32, tn) || nt_arr_read(b->id, cr, NT_D_F32, id) || nt_arr_read(b->sk, cr, NT_D_U8, sk) || nt_arr_read(b->dm, cr, NT_D_U8, dm);
     if (bad) return fprintf(stderr, "mega wsmtrain: %s: %s\n", b->dir, nt_data_error()), 1;
+    if (b->lenskip) memset(sk, 0, (size_t)e3);
     /* window voxel i of axis a -> block voxel (its centre), before the y x swap */
 #define POS(a, i) (o[a] + ((fl >> (a) & 1 ? (double)S - 1 - (i) : (double)(i)) + 0.5) * st - 0.5)
     static _Thread_local float gz[2 * S];
@@ -197,15 +199,16 @@ static int make(win *w, int q, uint64_t seed, int kind)
         int64_t c[3];
         for (int a = 0; a < 3; a++) c[a] = (int64_t)fmin(fmax(rint(bp[i][a]) - (double)lo[a], 0), (double)e - 1);
         const int64_t j = (c[0] * e + c[1]) * e + c[2];
-        w->m[i] = sh[j] && !sk[j] && tn[j] > -32000, w->t[i] = w->m[i] > 0 ? tn[j] / 1024 + b->off + 64 * rintf((id[j] - b->off - tn[j] / 1024) / 64) : 0;   /* (block.json's turn_offset; an older block has none and wraps every 64 turns: id, the whole turn, says which) */
+        no[i] = dm[j] >> 5 & 1;
+        w->m[i] = sh[j] && !sk[j] && !no[i] && tn[j] > -32000, w->t[i] = w->m[i] > 0 ? tn[j] / 1024 + b->off + 64 * rintf((id[j] - b->off - tn[j] / 1024) / 64) : 0;   /* (block.json's turn_offset; an older block has none and wraps every 64 turns: id, the whole turn, says which) */
         /* (tw: the turn in the air too, where the block has one; the 64-turn wrap undone from papyrus only, so not in an old block's air) */
-        w->tw[i] = tn[j] <= -32000 || (sk[j] && sh[j]) ? NAN : w->m[i] > 0 ? w->t[i] : tn[j] / 1024 + b->off;
+        w->tw[i] = tn[j] <= -32000 || no[i] || (sk[j] && sh[j]) ? NAN : w->m[i] > 0 ? w->t[i] : tn[j] / 1024 + b->off;
         npap += w->m[i] > 0, mt += w->t[i];
     }
     mt /= (double)(npap ? npap : 1);
     for (int i = 0; i < H3; i++) if (w->m[i] > 0) w->t[i] -= (float)mt;
     for (int i = 0; i < H3; i++) w->tw[i] -= (float)mt;
-    free(ct), free(sh), free(sk), free(tn), free(id), free(ix), free(fx);
+    free(ct), free(sh), free(sk), free(dm), free(tn), free(id), free(ix), free(fx);
     memset(w->b3, 0, sizeof(float) * H3), memset(w->mb, 0, sizeof(float) * H3), memset(w->hint, 0, sizeof(float) * 4 * H3), memset(w->mq, 0, sizeof(float) * H3);
     /* v3's tile nearest the window's middle: its band there */
     if (b->nt3) {
@@ -217,7 +220,7 @@ static int make(win *w, int q, uint64_t seed, int kind)
             if (d < bd) bd = d, best = k;
         }
         if (rd3(b, best, T)) return 1;
-        for (int i = 0; i < H3; i++) { float p, c; if (at3(T, b->o3[best], bp[i], &p, &c)) w->b3[i] = c, w->mb[i] = 1; }
+        for (int i = 0; i < H3; i++) { float p, c; if (at3(T, b->o3[best], bp[i], &p, &c)) w->b3[i] = c, w->mb[i] = !no[i]; }
     }
     /* the hint, in the truth's units (hand and offset taken off) */
     double sh3[3] = {0};
@@ -241,7 +244,7 @@ static int make(win *w, int q, uint64_t seed, int kind)
                 float c;
                 double p[3];
                 for (int a = 0; a < 3; a++) p[a] = bp[i][a];
-                I[i] = at3(T, b->o3[j], p, &P[i], &c) && c >= 0.5f;
+                I[i] = at3(T, b->o3[j], p, &P[i], &c) && c >= 0.5f && !no[i];
             }
             float hd, of;
             if (fit3(P, w->t, w->m, I, &hd, &of)) continue;
@@ -290,7 +293,7 @@ static int make(win *w, int q, uint64_t seed, int kind)
     } else w->nh = 0, w->kind = K_EMPTY;
     static _Thread_local uint8_t f96[H3];
     const int ok = wsm_tile_in(w->u, S, WSM_NONZERO, w->x, w->fg, f96);
-    free(T), free(P), free(I), free(hv), free(hm), free(bp);
+    free(T), free(P), free(I), free(hv), free(hm), free(bp), free(no);
     return ok && npap > 2000 ? 0 : -1;   /* (-1: an empty window, draw again) */
 }
 /* REAL WINDOWS (--real): 192^3 of a real scan with what v3 itself says there, its band and its Q; no turns, for v3's are not to be learnt. A file (mega wsmreal):
@@ -689,7 +692,7 @@ int cmd_wsmtrain(int argc, char **argv)
             if (rc) continue;
             snprintf(p, sizeof p, "w%02d.ct.u8", i), wfile(dump, p, w.u, S3);
             const void *b[] = {w.t, w.m, w.hint, w.b3, w.mb, w.q, w.mq};
-            for (int k = 0; k < (isreal(i) ? 7 : 4); k++) snprintf(p, sizeof p, "w%02d.%s.f32", i, (const char *[]){"t", "m", "hint", "b3", "mb", "q", "mq"}[k]), wfile(dump, p, b[k], sizeof(float) * H3 * (k == 2 ? 4 : k == 5 ? 5 : 1));
+            for (int k = 0; k < (isreal(i) ? 7 : 5); k++) snprintf(p, sizeof p, "w%02d.%s.f32", i, (const char *[]){"t", "m", "hint", "b3", "mb", "q", "mq"}[k]), wfile(dump, p, b[k], sizeof(float) * H3 * (k == 2 ? 4 : k == 5 ? 5 : 1));
         }
         return 0;
     }
