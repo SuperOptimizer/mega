@@ -68,6 +68,6 @@ Measured on two rented RTX 5060 Ti, the start included, crops of 264 voxels:
 - [ ] The net fixed (by January 4)
 - [ ] The list of training regions for the net that ships
 - [ ] Revisions of nwc, microc and their parts pinned in the entry's tag
-- [ ] Licence files in sassy, microbuild and microlibc
+- [x] Licence files in sassy, microbuild and microlibc (MIT)
 - [ ] The write-up
 - [x] Development scripts with our own machines' folders taken out of tools/
