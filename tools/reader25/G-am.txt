@@ -1,0 +1,3 @@
+Amendment to G-RULES, Dec 21 2026 19:05 CST, before run 3 has trained and before t1 exists; no score of any filtered fragment has been seen.
+B1-B4 passed their maker's checks; all four are used. Their grey contrast is half of N1-N4's and of the scans' (sd 17-20 against 33-49). reader-v4 normalises each tile, but cropread adds its grain in raw grey levels, so grain would weigh double on them.
+My copies have their contrast doubled about grey 80 (stretchB.py). Nothing else changes.

@@ -10,3 +10,5 @@ A record, not a tool: these are the scripts and frozen rules of the runs, byte f
 - **Runs before 3 were cut from scan copies stored at volcomp q = 8, which lose the detail finer than about 5 voxels.** On the published surface volume reader-v4
   gives the published map exactly; on a cut from the q = 8 copy it agrees with the 2.4 um map at .32 instead of .40 (cutcmp.py). orig.py, bank0.sh, ftile.py and found0.py cut the same
   surfaces and sheets from the original public scans; run 3 uses those.
+- Run 3 as run: q21a.sh (preparation), q21b.sh (training and flat checks), mix f-banks.txt, admission table f-admit.tsv (admit0.py: 15 surfaces of four scrolls; on the q = 8 copies it was 9 of two).
+- Run 4: rule G-RULES.txt + G-am.txt, q23.sh, gtrain.sh (cropread's --sharp, nwc wf/reader-sharp 15e7d43), sharpness-matched fragment banks with their contrast doubled (stretchB.py).

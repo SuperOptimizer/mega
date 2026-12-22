@@ -1,0 +1,16 @@
+IDEA D, RUN 4 ("t1"). Written Dec 21 2026 18:45 CST. Run 3 is not trained yet; no reader has been scored on any filtered fragment; t1 does not exist.
+Question: fragment CT has 4-10 times the fine detail of the real 9 um scans, which may be why gains on fragments never reach PHerc0358. Does run 3's recipe carry over better when sharpness is made to match?
+Same as run 3: reader-v4 start, 2,000 steps, batch 8, lr 3e-5, seed 1, --nval 0, the mix f/banks.txt and its weights, the plain half average.
+Changed, two parts of ONE idea, never told apart by this run:
+ 1. fragments: sslink's sharpness-matched banks B1-B4 (its RULES-blur, bank by bank in place of N1-N4; more of their labels are unknown). If a bank fails its maker's own check it is left out and its weight goes to the others.
+ 2. trainer option --sharp 1.5 (cropread of nwc wf/reader-sharp, on run 3's code and compiler; at --sharp 1 it writes run 3's bytes): each piece but the 20 % flat ones has its finest detail multiplied by a random factor, log-uniform between 1/1.5 and 1.5, less at coarser detail. Range from spectra alone: against the scans' mean, 0139 is .70 and 0009B 1.54 at the finest band; the filter gives .68 to 1.56. The recipe's old grain (sd up to 4 on 30 % of pieces) stays: it already exceeds the real scans' finest-band power.
+THE ARM THAT COUNTS: t1h, the half-and-half average with reader-v4. t1 beside it, cannot pass in its place.
+CHECKS, against reader-v4 at 288 px:
+ M1 frag6 (unfiltered) crops' mean and flat each at most .010 below the reader (.769, .826). No gain is asked: frag6 gains predicted nothing for 0358 (arm N, run 2), and these fragments are taught softer on purpose.
+ M2 clean 0139 w047/w053 mean (.8932) and 0841 mean (.8820) each at most .005 below.
+ M3 whole chain 0358 KEPT, turn when needed: mean at least .519, no site more than .03 below (.660 .344 .494), reversed under .15.
+ M4 w058 hand labels at most .005 below; M5 0211 at most .010 below; M6 blind look, no letter lost.
+Order M1, M2, then the chain. PASS = all, then a second seed.
+Against run 3: if s1h passed everything, t1h replaces it only with a 0358 mean at least .010 higher; otherwise s1h's second seed goes first on the GPU.
+This is the fourth reader tried on 0358 with this bar (a2, e1h, s1h, t1h): a narrow pass is worth little until its second seed.
+Reported beside, deciding nothing: ink #7's flatshow on 0139 w047 (whole wrap: reader .482 shown at 3 % false, AUC .894; flipped .051), with the flipped read.
