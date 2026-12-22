@@ -89,6 +89,25 @@ for C, G in ((224, 96), (192, 128)):
     run(v, d + "j", *A, "--jobs", "1"); check(t + " one sheet thread = six", files(d + "j") == ref)
     for k in (2, 0, 1): run(v, d + "s", *A, "--slab", "%d/3" % k)
     check(t + " 3 slabs = whole", files(d + "s") == ref)
+    # several processes at once, one OUTDIR: slabs; z ranges; one of them killed and started again beside the others
+    def go(o, *a): return subprocess.Popen(cmd(v, o, *A, *a), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def at_once(o, parts): return [p.wait() for p in [go(o, *a) for a in parts]]
+    bad = []
+    for k in range(4):
+        rc = at_once(d + "p%d" % k, [("--slab", "%d/3" % i) for i in range(3)])
+        if any(rc) or files(d + "p%d" % k) != ref: bad.append((k, rc))
+    check(t + " 3 slabs at once in one OUTDIR = whole, 4 times", not bad, str(bad))
+    cut = nc[0]//2*128; rc = at_once(d + "z", [("--z", "0", str(cut)), ("--z", str(cut), str(sh[0]))])
+    check(t + " 2 z ranges at once in one OUTDIR = whole", not any(rc) and files(d + "z") == ref, str(rc))
+    a, b = go(d + "q", "--slab", "0/2"), go(d + "q", "--slab", "1/2")
+    try: b.wait(R["s"]*.35); cutoff = False
+    except subprocess.TimeoutExpired: b.kill(); b.wait(); cutoff = True
+    b = go(d + "q", "--slab", "1/2"); rc = [a.wait(), b.wait()]
+    check(t + " one of 2 slabs killed and started again beside the other = whole", cutoff and not any(rc) and files(d + "q") == ref, str((cutoff, rc)))
+    # an OUTDIR each (cards on different machines): no chunk in two of them, together the whole
+    at_once(d + "e0", [("--slab", "0/2")]); at_once(d + "e1", [("--slab", "1/2")])
+    e = [{k: x for k, x in files(d + "e%d" % i).items() if k.startswith("ink.zarr/") and not k.endswith(".zarray")} for i in (0, 1)]
+    check(t + " 2 slabs in an OUTDIR each: put together = whole", all(e) and not set(e[0]) & set(e[1]) and {**e[0], **e[1]} == {k: x for k, x in ref.items() if k.startswith("ink.zarr/") and not k.endswith(".zarray")})
     run(v, d + "n", *A, "--split", "0"); off = files(d + "n"); R0 = rep(d + "n"); x = [(a, b) for a, b in zip(off["crops.u8"], ref["crops.u8"]) if a != b]
     check(t + " --split 0 drops the folded crops, 1 reads them", R0["folded"] > 0 and R["folded"] < R0["folded"] and set(x) == {(5, 1)} and R["sheets"] > R0["sheets"], str((R0["folded"], R["folded"], R0["sheets"], R["sheets"], x[:3])))
     # a folded crop (it holds the umbilicus), with other voxels everywhere outside it

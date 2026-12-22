@@ -49,8 +49,15 @@ weighted mean. Where two crops hold the very same 192^3 WSM tile (close spacings
 168 or 192) it is computed once: the net's input is that tile's own voxels, so its output is the same whichever crop asks, and no crop
 sees anything of its neighbour. `make testsheetink` checks both, a crop alone and one reusing its neighbour's tiles: other voxels
 everywhere outside a crop leave its ink as it was. The program reads, resumes and splits as `mega infer --stream` does. `OUTDIR/ink.zarr`: 0 not predicted, v = 1 + 254 p
-otherwise, p the reader's probability, not rescaled. Both nets run in 8 bits, a fifth faster than bf16
-(`FAST=0`) and no worse against hand labels or the full-context reading. `make testsheetink` (CPU, 4 minutes).
+otherwise, p the reader's probability, not rescaled. Both nets run in 8 bits (`FAST=0`: 16) and are
+no worse so against hand labels or the full-context reading. `make testsheetink` (CPU, 14 minutes on 8 busy cores).
+
+On two rented RTX 5060 Ti, the start included, crops of 264 voxels: 1.5 and 1.6 s a crop from a local copy (320 crops; 16 bits 2.0 and 2.1 s), 1.8 and 1.9 s
+from the public bucket (64 crops). A whole scan's time is worked out from these, not timed: docs/plan.md.
+
+**Several processes on one scan:** `--slab I/N` (I from 0) or a z range each; ranges have to meet at multiples of 128. On one machine they may share OUTDIR, also
+at the same time, and the same command finishes what was stopped: tested, the bytes of a whole run. Several machines on one shared folder were not tested: give each its
+own OUTDIR and copy the `ink.zarr` folders together (no chunk is in two of them).
 
 **The sheet finder** is WSM v3 (huggingface scrollprize/winding_surface_model_v3) since December 21, 2026, chosen by us and not by a test it passed: on
 PHerc0358, both without turning, it keeps .407 of the labelled ink against v2's .396 (we had asked for .02 more) and covers a little more of

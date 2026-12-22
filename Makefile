@@ -58,7 +58,7 @@ test: $(B)/reserved
 # mega infer --stream (CPU, 5 min); mega-streamtest: mega with the bad timings and the switches that turn the safeguards off (src/stream.c)
 teststream: $(B)/mega $(B)/mega-streamtest
 	sh tests/stream.sh $(B)/mega $(B)/mega-streamtest
-# mega sheetink (CPU, 3 min)
+# mega sheetink (CPU, 14 min on 8 busy cores)
 testsheetink: $(B)/mega
 	sh tests/sheetink.sh $(B)/mega
 # mega wsm --list's checks (CPU, seconds)
