@@ -29,7 +29,7 @@ The three trial recipes are 2560 wide. They are made round, then carried through
 `ct.u8` is the picture. At half resolution, on every even voxel:
 
 - `turn.i32`: the turn, counted outwards; it steps by one on a line straight left of the middle (row n / 2). `W.f32`: the same as a running number, also in the gaps.
-- `u.f32`, `v.f32`, `w.f32`: the place in the sheet: length along it, height, and depth from the face towards the core (-.5) to the outer one (.5).
+- `u.f32`, `v.f32`, `depth.f32` (w; until 2026-12-23 `w.f32`, which a Windows directory takes for `W.f32`): the place in the sheet: length along it, height, and depth from the face towards the core (-.5) to the outer one (.5).
 - `s.i32` the sheet, `hinge.f32` the distance to the nearest fold, `flags.u8` and `dmg.u8`: missing papyrus, contact with the neighbours, layers apart, damage.
   **Leave out `dmg` bit 32** (turns closer than a scan can show, false loops) and, for lengths, `flags` bit 128.
 - `mid.f32`: the middle surface as points. `meta.txt`: settings and shares.

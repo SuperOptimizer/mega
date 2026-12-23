@@ -14,7 +14,7 @@
    synscroll OUTDIR --nz 384 --n 2048 --shape s|mild|v|none --seed 1 [--turn DEG] [--limb L] [--rad R] [--ring RHO] [--outer R: the scan's radius] [--split 1|0] [--press .2: more = fewer gaps] [--tex .2 --blur .6 --rim .7 --noise 8: the look] [--damage 0..1, or apart: --fuse --pieces --loose] [--crumple 1] [--strands 0..1: up to three strands a sheet, that part and rejoin, inside stacks too] [--bunch 0: more = stacks and wide gaps side by side] [--pores .3] [--wander 0: voxels each sheet strays on its own over 25-60 voxels, touching and leaving its neighbours] [--shut 0: how far a fused stack presses its strands' openings shut, 0..1] [--lumps 0: thickness along a sheet, a share] (both want --lattice 8) [--thick 7.6 --thickvar 1.3 (over the sheet) --turnvar 0 (turn to turn, a share)] [--fib 1.6: a fibre strip, voxels] [--lattice 16: 8 bends smoothly, 8 times the memory] [--box Z,Y,X,S]... [--fine Z,Y,X,S] [--truth 0: boxes only] [--whole 0: with --truth 0, only the boxes are worked out: the same boxes and mid.f32, in less time; the shares in meta.txt are then the boxes' own] [-j threads]
    [--flow R: a round scroll of radius R, pressed and folded by a map that keeps area: --oval --eddies --eddy --eddysize --unrest --flowz; wants --shape none --ply] [--turnnoise 1: 0 = the old noise, a pattern every 17 rows and columns; only to make old blocks again]
    recipes.txt has settings that go together; README.md says what is wrong with them.
-   OUTDIR: ct.u8 (nz n n); half resolution (every even voxel; nz/2 n/2 n/2): u.f32 v.f32 w.f32 (-1 outside papyrus), s.i32 (sheet id),
+   OUTDIR: ct.u8 (nz n n); half resolution (every even voxel; nz/2 n/2 n/2): u.f32 v.f32 depth.f32 (w; not w.f32, which a Windows directory takes for W.f32) (-1 outside papyrus), s.i32 (sheet id),
    turn.i32 (-1), hinge.f32 (length along the sheet to the nearest place where it turns back; 1e6: none), flags.u8 (1 papyrus, 2 papyrus
    missing here, 4 the sheet runs back: its verso faces the core, 8 touches the next sheet inward, 16 outward,
    32 its two fibre layers are apart here (still one turn), 64 whole here but apart in the --split 1 block of the same seed,
@@ -669,7 +669,7 @@ static void latnode(int64_t iz, int64_t iy, int64_t ix)
 }
 
 /* ---- one slice: W, turn and thickness; then the middle lines traced and measured ---- */
-/* full-resolution boxes cut from the run (--box Z,Y,X,S, up to 16): boxI/{ct.u8 W.f32 w.f32 flags.u8 turn.i16}, for synbox */
+/* full-resolution boxes cut from the run (--box Z,Y,X,S, up to 16): boxI/{ct.u8 W.f32 depth.f32 flags.u8 turn.i16}, for synbox */
 static struct { int64_t o[3], s; FILE *f[8]; } BX[16];
 static int NBX;
 typedef struct { float *W, *w, *u, *h; int32_t *k; uint8_t *f; float *T, *o, *q, *gz, *sp, *cv; uint8_t *dg; } slice;   /* o: from the sheet's middle, q: how far its layers are apart, voxels */
@@ -2458,12 +2458,12 @@ int main(int argc, char **argv)
     if (O.shape != 3 && O.parts) carryall(&u);
     G.nu = (int64_t)(u / 8) + 40, G.nv = O.shape == 3 ? (int64_t)(vmax / 8) + 1 : O.nz / 8, G.mid = xm(12 * (size_t)(G.nu * G.nv));
     for (int64_t i = 0; i < 3 * G.nu * G.nv; i++) G.mid[i] = NAN;
-    static const char *nm[10] = {"ct.u8", "u.f32", "v.f32", "w.f32", "hinge.f32", "W.f32", "s.i32", "turn.i32", "flags.u8", "dmg.u8"};
+    static const char *nm[10] = {"ct.u8", "u.f32", "v.f32", "depth.f32", "hinge.f32", "W.f32", "s.i32", "turn.i32", "flags.u8", "dmg.u8"};
     const int nf = O.dm > 0 ? 10 : 9;
     char p[1200];
     for (int i = 0; i < nf; i++) { snprintf(p, sizeof p, "%s/%s", argv[1], nm[i]); if (!(G.f[i] = fopen(p, "wb"))) return fprintf(stderr, "synscroll: no %s\n", p), 1; }
     for (int b = 0; b < NBX; b++) {
-        static const char *bn[8] = {"ct.u8", "W.f32", "w.f32", "flags.u8", "turn.i16", "dmg.u8", "thick.u8", "hinge.u8"};
+        static const char *bn[8] = {"ct.u8", "W.f32", "depth.f32", "flags.u8", "turn.i16", "dmg.u8", "thick.u8", "hinge.u8"};
         for (int k = 0; k < 3; k++) if (BX[b].o[k] < 0 || BX[b].o[k] + BX[b].s > (k ? O.n : O.nz)) return fprintf(stderr, "synscroll: box %d reaches outside\n", b), 2;
         snprintf(p, sizeof p, "%s/box%d", argv[1], b), mkdir(p, 0755);
         for (int k = 0; k < 8; k++) { snprintf(p, sizeof p, "%s/box%d/%s", argv[1], b, bn[k]); if (k == 5 && O.dm <= 0) { remove(p); continue; }   /* (an earlier run's) */ if (!(BX[b].f[k] = fopen(p, "wb"))) return fprintf(stderr, "synscroll: no %s\n", p), 1; }

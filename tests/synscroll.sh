@@ -11,7 +11,7 @@ fail=0
 make1() {   # NAME KIND SEED [SETTING...]: what the checks read is kept
     n=$1 k=$2 s=$3; shift 3; mkdir "$D/$n"
     sh "$S/make.sh" "$k" "$s" "$D/$n" --nz 32 -j "${J:-4}" "$@" > "$D/$n.log" 2>&1 || { echo "FAIL  $n was not made"; tail -n 3 "$D/$n.log"; exit 1; }
-    for f in s.i32 hinge.f32 u.f32 v.f32 w.f32; do sha256sum < "$D/$n/$f"; done > "$D/$n/rest.sum"; for f in s.i32 hinge.f32 u.f32 v.f32 w.f32; do rm "$D/$n/$f"; done
+    for f in s.i32 hinge.f32 u.f32 v.f32 depth.f32; do sha256sum < "$D/$n/$f"; done > "$D/$n/rest.sum"; for f in s.i32 hinge.f32 u.f32 v.f32 depth.f32; do rm "$D/$n/$f"; done
 }
 t() {   # NAME WANT(0: must pass, 1: must fail) COMMAND...
     n=$1 w=$2; shift 2; "$@" > "$D/log" 2>&1; rc=$?
