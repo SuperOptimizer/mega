@@ -23,6 +23,24 @@ From nothing, on x86-64 Linux with an NVIDIA driver, git, make, cc, curl, tar an
     sh libc/ext/fetch.sh && make -j8 && make -j8 x64 && make -j8 cuda && make desk-install DEST=$HOME/.local/mcc
     cd ../mega && make -j8 && ./getmodels.sh                                                  # the nets, 1.3 GB: python3 with torch, zstd
 
+### Windows
+
+mega builds and runs as a native Windows program, without WSL or another compiler. Tested 2026-12-23 on Windows 11 with an RTX 5080 Laptop
+(mcc fa528d2, nwc 65eabbf). In Git Bash:
+
+    M=C:/path/to/mcc                                    # an install of microc's rootfs/mkwininstall.sh: mcc.exe, microbuild.exe, bin/ (our tools)
+    export NWC_MCC=$M/mcc.exe NWC_CACHE=C:/path/to/cache NWC_TUNE=0 NWC_SEARCH=0 PATH="$PATH:/c/path/to/mcc/bin"   # (bin: zstd)
+    $M/mcc.exe make MCC=$M/mcc.exe -j16                 # out/mega.exe, out/uw.exe, out/reserved.exe, out/synscroll.exe (out: the file BUILD is in build's way)
+    $M/mcc.exe make MCC=$M/mcc.exe test testwsmlist teststream testsheetink testsynscroll      # PYTHON=python.exe with numpy, scipy for the last
+    PYTHON=C:/path/to/venv/Scripts/python.exe sh getmodels.sh                                  # a Python with torch, once
+    sh sheetink.sh ZARR_OR_URL OUTDIR UMBILICUS Z0 Z1   # as on Linux
+
+- All five tests pass there. `mega wsmref` with WSM v3 (`nonzero`) in f32 on the GPU: every output within 1e-4 relative rms of villa's PyTorch model on two tiles.
+- 64 crops of PHerc1447 (z 9600 to 9728) from the public bucket with WSM v3 and reader-v4: 132 s with the download, 84 s from a local copy, and the same bytes from the
+  bucket's plain array, its lossless one and the copy. That is 1.4 s for each of the 58 crops that hold papyrus (`FAST=0`: 1.9 s). Other programs shared the CPU.
+- `mega wsm` with WSM v3, untuned: 0.23 s a tile in 16 bits, 0.16 s in 8 (`NWC_PREC_SET=data/prec-wsm-fp8.set`), after a start of 3 to 4 s.
+- Not tried there: training and the tools in Python.
+
 ## Ink over a scan (`mega infer --stream`)
 
     build/mega infer CKPT ZARR_OR_URL OUTDIR --stream                    # the whole scan
