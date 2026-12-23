@@ -3,7 +3,8 @@
 #   ZARR|URL    one level of a scan of 7 to 10 um (.../scan.zarr/0), a local array or its http(s) address
 #   UMBILICUS   Y,X, or a file of points: "z y x" lines or the challenge's umbilicus json, in that level's voxels;
 #               -: data/umbilicus's file for the scroll that ZARR names (its README says which scrolls)
-#   VOXEL=9.362 the voxel size in um, when the name does not say (-9.362um-); MODELS=dir holds wsm3-enc.pt.zst and reader-v4.pth
+#   VOXEL=9.362 the voxel size in um, when the name does not say (-9.362um-); MODELS=dir holds wsm3-enc.pt.zst and the ink reader
+#   READER=file another ink reader of reader-v4's shape: a name in MODELS or a path. Without it, the one data/reader.txt names (now reader-v4.pth)
 #   WSM=2       the winding surface model v2 (wsm2-enc.pt.zst) in place of v3
 #   FAST=0      WSM's encoder and the reader in bf16; else both nets are in 8 bits, the reader taking eight sheets of a crop at a time
 #   READERS=3   the mean of three readers' ranks in reader-v4's place: MODELS also holds reader-v3.pth and
@@ -25,15 +26,17 @@ V=${VOXEL:-$(printf %s "$Z" | sed -n 's/.*[-_]\([0-9][0-9.]*\)um.*/\1/p')}
 C=$(awk -v v="$V" 'BEGIN { c = int(2500 / v / 24) * 24; if (c > 384) c = 384; print c }')
 [ "$C" -ge 216 ] || { echo "sheetink.sh: voxels of $V um: 2.5 mm hold $C of them, 216 are needed" >&2; exit 2; }
 M=${MODELS:-$D/models} W=wsm${WSM:-3}-enc.pt.zst
-for f in "$W" reader-v4.pth; do [ -s "$M/$f" ] || { echo "sheetink.sh: $M/$f is missing (MODELS)" >&2; exit 1; }; done
+read -r R _ < "$D/data/reader.txt"; R=${READER:-$R}; case $R in */*) ;; *) R=$M/$R ;; esac
+for f in "$M/$W" "$R"; do [ -s "$f" ] || { echo "sheetink.sh: $f is missing (MODELS, READER)" >&2; exit 1; }; done
 if [ "${FAST:-1}" = 1 ]; then export NWC_PREC_SET="$D/data/prec-sheetink-fp8.set"; set -- --batch 8 "$@"
 else export NWC_PREC_SET="$D/data/prec-sheetink.set"; fi
 if [ "${READERS:-1}" = 3 ]; then
     [ "${FAST:-1}" = 1 ] || { echo "sheetink.sh: READERS=3 needs FAST=1: the sheet finder and reader-v4 in 8 bits, as it was judged" >&2; exit 2; }
+    [ "${R##*/}" = reader-v4.pth ] || { echo "sheetink.sh: READERS=3 is reader-v4, reader-v3 and Studio: not with ${R##*/}" >&2; exit 2; }
     for f in reader-v3.pth studio-softloss-20261023-ema.safetensors; do [ -s "$M/$f" ] || { echo "sheetink.sh: $M/$f is missing (MODELS)" >&2; exit 1; }; done
     set -- --average "$M/reader-v3.pth" "$M/studio-softloss-20261023-ema.safetensors" "${RANKS:-$D/data/three-ranks.txt}" "$@"
 fi
 # (no GPU: an error, and not days on the CPU unasked; MCUDA_BACKEND=cpu asks for it, some 25 minutes a crop)
 export MCUDA_BACKEND="${MCUDA_BACKEND:-gpu}"
 J=$(nproc); J=$((J > 14 ? 12 : J > 4 ? J - 2 : 2))
-exec "$D/build/mega" sheetink "$M/$W" "$M/reader-v4.pth" "$Z" "$O" --umb "$U" --crop "$C" --step $((C - 96)) --jobs "$J" "$@"
+exec "$D/build/mega" sheetink "$M/$W" "$R" "$Z" "$O" --umb "$U" --crop "$C" --step $((C - 96)) --jobs "$J" "$@"

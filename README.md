@@ -41,6 +41,10 @@ details. `make teststream` checks it on the CPU (about 4 minutes).
 
     MODELS=dir ./sheetink.sh ZARR_OR_URL OUTDIR Y,X                      # a whole scan; Y,X or a file of points: the umbilicus
     MODELS=dir ./sheetink.sh ZARR_OR_URL OUTDIR umbilicus.json 5120 6144 # a z range
+    READER=net.pth ./sheetink.sh ...                                     # another ink reader of reader-v4's shape, from MODELS or a path
+
+The ink reader will be our own net, now in training; until then reader-v4. data/reader.txt names the
+one that runs by default: its file, sha256 and address, for `sheetink.sh` and `getmodels.sh` alike.
 
 Each crop of at most 2.5 mm is worked on alone: the winding surface model (WSM v3; `WSM=2`: v2) on its corners, the papyrus sheets its phase and the CT show, a 2D ink reader
 on each sheet flattened, and that ink put back round the sheet's inner face (`--ink 4,4`: from 4 voxels into the sheet to 4

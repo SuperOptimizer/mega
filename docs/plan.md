@@ -10,7 +10,7 @@ nets were trained on in prize-data.md, the scans and reserved regions in invento
 
 1. **Sheets.** The winding surface model v3 (the Vesuvius Challenge team's) reads the crop; its phase and the CT give the papyrus sheets in it.
 2. **Flattening.** Each sheet is sampled as 17 layers along its normal, and turned where its fibres stand 30 degrees or more off the axes.
-3. **Ink.** reader-v4 (a public 2D ink reader) reads each flattened sheet.
+3. **Ink.** A 2D ink reader reads each flattened sheet. It will be our own net, now in training; until then reader-v4 (public, by Domenico Russo).
 4. **Back to 3D.** That ink is written round the sheet's inner face, 4 voxels each way, never past half way to the next sheet.
 5. **Blending.** Overlapping crops meet in a weighted mean, and nowhere else.
 
@@ -41,9 +41,11 @@ Measured on two rented RTX 5060 Ti, the start included, crops of 264 voxels:
 
 ## What stands behind it
 
-- **reader-v4 is the reader.** On PHerc1447 (w058 and w060) .398 of the hand-labelled centre lines are shown at the level where 3% of blank papyrus
-  is falsely marked.
-- **It also marks some papyrus when the layers are read back to front, where nothing should show:** .182 on the same surfaces at its right-order level.
+All ink figures here are reader-v4's.
+
+- **Ink shown.** On PHerc1447 (w058 and w060) .398 of the hand-labelled centre lines are shown by reader-v4 at the level where 3% of blank
+  papyrus is falsely marked.
+- **reader-v4 also marks some papyrus when the layers are read back to front, where nothing should show:** .182 on the same surfaces at its right-order level.
 - **The mean of three readers (`READERS=3`) is not the entry.** It showed more ink (.503) but failed the back-to-front control on both scrolls.
 - **A run repeats.** One crop of PHerc0139 gave the same bytes on three RTX 5060 Ti, run after run, whichever of two nwc revisions ran it and with its
   tuning on or off. 64 crops killed three times, or split in two, gave a whole run's bytes.
@@ -56,16 +58,16 @@ Measured on two rented RTX 5060 Ti, the start included, crops of 264 voxels:
 
 ## Under way
 
-- **A net taught to copy the mean of the three readers.** It would take reader-v4's place at the same speed. It does so only if it passes rules written
-  before its scores, the back-to-front control among them. Its weights and training data would be CC BY-NC 4.0, with credit to Studio
-  (Priyank Aranke). If it is not ready and passed by January 3, reader-v4 is the entry.
+- **The ink reader will be our own net, now in training; until then reader-v4.** The reader is one file and one line, data/reader.txt; `READER=file` tries
+  another of reader-v4's shape.
 
 ## Left to do
 
 - [x] Build from fresh public clones by README's commands, and one crop read there on the CPU
 - [x] State how far a CPU run, an 8-bit and a 16-bit GPU run may differ
 - [x] The same on a rented GPU that is not ours (its host's driver was already set up)
-- [ ] The net fixed (by January 4)
+- [ ] Our own ink reader in place of reader-v4
+- [ ] That net in 8 bits against 16 bits
 - [ ] The list of training regions for the net that ships
 - [ ] Revisions of nwc, microc and their parts pinned in the entry's tag
 - [x] Licence files in sassy, microbuild and microlibc (MIT)
