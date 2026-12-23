@@ -36,8 +36,8 @@ mega builds and runs as a native Windows program, without WSL or another compile
     sh sheetink.sh ZARR_OR_URL OUTDIR UMBILICUS Z0 Z1   # as on Linux
 
 - All five tests pass there. `mega wsmref` with WSM v3 (`nonzero`) in f32 on the GPU: every output within 1e-4 relative rms of villa's PyTorch model on two tiles.
-- 64 crops of PHerc1447 (z 9600 to 9728) from the public bucket with WSM v3 and reader-v4: 132 s with the download, 84 s from a local copy, and the same bytes from the
-  bucket's plain array, its lossless one and the copy. That is 1.4 s for each of the 58 crops that hold papyrus (`FAST=0`: 1.9 s). Other programs shared the CPU.
+- 64 crops of PHerc1447 (z 9600 to 9728) from the public bucket with WSM v3 and reader-v4: 132 s with the download, 84 s from a local copy, with the same
+  bytes (the bucket's lossless array against the copy; its plain array was compared on one crop, also the same). That is 1.4 s for each of the 58 crops that hold papyrus (`FAST=0`: 1.9 s). Other programs shared the CPU.
 - `mega wsm` with WSM v3, untuned: 0.23 s a tile in 16 bits, 0.16 s in 8 (`NWC_PREC_SET=data/prec-wsm-fp8.set`), after a start of 3 to 4 s.
 - Not tried there: training and the tools in Python.
 
