@@ -3,3 +3,4 @@ tools/libvcshim.so
 tools/zvc
 models/
 status/
+/out/

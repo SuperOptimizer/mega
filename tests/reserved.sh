@@ -1,6 +1,7 @@
 #!/bin/sh
 # the reserved-region checker against hand-made boxes: exit codes and verdicts under the rule (-r) (the default) and strict (-s)
-R=build/reserved
+#   sh tests/reserved.sh [build/reserved]
+R=${1:-build/reserved}
 fail=0
 t() {   # t EXPECTED_EXIT FLAGS -- BOX
     want=$1; shift; fl=$1; shift

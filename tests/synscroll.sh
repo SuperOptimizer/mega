@@ -4,7 +4,7 @@
 #   also FAIL where the fault is: on the old noise, and with the rows at the turn line averaged. The folded scroll is checked for order only
 #   sh tests/synscroll.sh [build/synscroll]     J=4 (threads)  PYTHON=python3 (numpy, scipy)
 set -u
-export SYNSCROLL; SYNSCROLL=$(realpath "${1:-build/synscroll}"); S=$(cd "$(dirname "$0")/../synscroll" && pwd); P=${PYTHON:-python3}
+export SYNSCROLL; SYNSCROLL=$(realpath "${1:-build/synscroll}"); S=$(cd "$(dirname "$0")/../synscroll" && pwd); P=${PYTHON:-python3}; "$P" -c '' 2> /dev/null || P=python
 D=$(mktemp -d "${TMPDIR:-/tmp}/synscroll.XXXXXX") || exit 1
 trap 'rm -rf "$D"' EXIT
 fail=0

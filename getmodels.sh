@@ -17,7 +17,8 @@ case $V in
 esac
 if [ ! -s "$O/wsm$V-enc.pt.zst" ]; then
     get $P $H "$O/wsm$V.pt"
-    "${PYTHON:-python3}" "$D/tools/wsmextract.py" "$O/wsm$V.pt" "$O/tmp.pt.zst"
+    P=${PYTHON:-python3}; "$P" -c '' 2> /dev/null || P=python   # (on Windows python3 may be the Store's stub)
+    "$P" "$D/tools/wsmextract.py" "$O/wsm$V.pt" "$O/tmp.pt.zst"
     mv "$O/tmp.pt.zst" "$O/wsm$V-enc.pt.zst"; rm "$O/wsm$V.pt"
 fi
 echo "getmodels.sh: $O has $R and wsm$V-enc.pt.zst"

@@ -7,7 +7,8 @@ M=$(realpath "${1:-build/mega}")
 export MCUDA_BACKEND=cpu MEGA_INFER_FAKE=1
 D=$(mktemp -d "${TMPDIR:-/tmp}/megasheet.XXXXXX") || exit 1
 trap 'rm -rf "$D"' EXIT
-python3 -I - "$M" "$D" <<'PY'
+P=${PYTHON:-python3}; "$P" -c '' 2> /dev/null || P=python   # (on Windows python3 may be the Store's stub)
+"$P" -I - "$M" "$D" <<'PY'
 import sys, os, json, subprocess, random, threading, http.server, functools, math
 M, D = sys.argv[1:3]
 random.seed(7)
@@ -63,7 +64,7 @@ def sharded(p, q, codec=(), hurt=False):   # q: the array p as a v3 one, shards 
                 for i in range(64):
                     g = (cz*4 + i//16, cy*4 + i//4 % 4, cx*4 + i % 4); k = tuple(e//2 for e in g); f = "%s/%d/%d/%d" % (p, *k)
                     if k not in raw: raw[k] = open(f, "rb").read() if os.path.exists(f) else None
-                    b = raw[k] and b"".join(raw[k][((g[0]%2*w + z)*128 + g[1]%2*w + y)*128 + g[2]%2*w:][:w] for z in range(w) for y in range(w))
+                    b = raw[k] and b"".join(raw[k][o:o+w] for z in range(w) for y in range(w) for o in [((g[0]%2*w + z)*128 + g[1]%2*w + y)*128 + g[2]%2*w])
                     if b and any(b): ix += len(body).to_bytes(8, "little") + len(b).to_bytes(8, "little"); body += b
                     else: ix += b"\xff"*16
                 if body: f = "%s/c/%d/%d/%d" % (q, cz, cy, cx); os.makedirs(os.path.dirname(f), exist_ok=True); open(f, "wb").write(body + ix + (crc32c(ix) ^ hurt).to_bytes(4, "little"))
@@ -75,7 +76,7 @@ def run(z, o, *a, ok=True):
 def files(o):
     d = {f: open(o + "/" + f, "rb").read() for f in ("crops.u8", "coverage.u8", "layers.u8")}
     for r, _, fs in os.walk(o + "/ink.zarr"):
-        for f in fs: d[os.path.relpath(r + "/" + f, o)] = open(r + "/" + f, "rb").read()
+        for f in fs: d[os.path.relpath(r + "/" + f, o).replace(os.sep, "/")] = open(r + "/" + f, "rb").read()
     return d
 def rep(o): return [json.load(open(o + "/" + f)) for f in os.listdir(o) if f.startswith("run-")][0]
 v = D + "/ct.zarr"; volume(v)

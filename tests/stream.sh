@@ -9,7 +9,8 @@ export MCUDA_BACKEND=cpu
 D=$(mktemp -d "${TMPDIR:-/tmp}/megastream.XXXXXX") || exit 1
 
 trap 'rm -rf "$D"' EXIT
-python3 -I - "$M" "$D" "${CKPT:-}" "$X" <<'PY'
+P=${PYTHON:-python3}; "$P" -c '' 2> /dev/null || P=python   # (on Windows python3 may be the Store's stub)
+"$P" -I - "$M" "$D" "${CKPT:-}" "$X" <<'PY'
 import sys, os, json, subprocess, random, time, threading, http.server, functools, signal, shutil
 M, D, CK, X = sys.argv[1:5]
 random.seed(5)
@@ -17,6 +18,7 @@ fails = []
 def check(name, ok, why=""):
     print(("ok    " if ok else "FAIL  ") + name + (": " + why if why and not ok else ""), flush=True)
     if not ok: fails.append(name)
+def rel(p, d): return os.path.relpath(p, d).replace(os.sep, "/")
 def volume(p, sh, ch, sep):          # a noisy cylinder in zeros; chunks all 0 not written
     os.makedirs(p)
     json.dump(dict(zarr_format=2, shape=sh, chunks=[ch]*3, dtype="|u1", compressor=None, fill_value=0, order="C", filters=None,
@@ -53,7 +55,7 @@ def ink(o, sh, z0=0, z1=None):       # the zarr as one array (unwritten: 0)
     for r, _, fs in os.walk(o + "/ink.zarr"):
         for f in fs:
             if f.startswith("."): continue
-            cz, cy, cx = map(int, os.path.relpath(r + "/" + f, o + "/ink.zarr").split("/"))
+            cz, cy, cx = map(int, rel(r + "/" + f, o + "/ink.zarr").split("/"))
             b = unz(r + "/" + f); assert len(b) == 128**3
             for z in range(max(z0, cz*128), min(z1, cz*128+128)):
                 for y in range(cy*128, min(sh[1], cy*128+128)):
@@ -116,7 +118,7 @@ for i, (sh, ch, sep, T) in enumerate([([517, 390, 333], 128, "/", 64), ([420, 30
                 from urllib.parse import urlparse, parse_qs
                 q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
                 if not H.lists: return self.send_error(404)
-                ks = sorted(k for k in (os.path.relpath(r_ + "/" + f, D) for r_, _, fs in os.walk(D + "/" + q["prefix"].split("/")[0]) for f in fs)
+                ks = sorted(k for k in (rel(r_ + "/" + f, D) for r_, _, fs in os.walk(D + "/" + q["prefix"].split("/")[0]) for f in fs)
                             if k.startswith(q["prefix"]) and k > q.get("start-after", ""))
                 b = ("<?xml?><ListBucketResult><IsTruncated>%s</IsTruncated>" % ("true" if len(ks) > 40 else "false") + "".join(
                      "<Contents><Key>%s</Key><Size>%d</Size></Contents>" % (k, os.path.getsize(D + "/" + k)) for k in ks[:40]) + "</ListBucketResult>").encode()
@@ -168,7 +170,7 @@ for i, (sh, ch, sep, T) in enumerate([([517, 390, 333], 128, "/", 64), ([420, 30
     r = src("c0", "--source", u)
     check(t + " a whole copy passes --source", r.returncode == 0 and b"has the source's" in r.stdout and b"same sizes" in r.stdout, r.stdout.decode()[-300:])
     fs = sorted(os.path.join(r_, f) for r_, _, f_ in os.walk(cp) for f in f_ if not f.startswith("."))
-    vic = [f for f in fs if os.path.relpath(f, cp).replace("/", ".").startswith("%d." % (256//ch))][3]
+    vic = [f for f in fs if rel(f, cp).replace("/", ".").startswith("%d." % (256//ch))][3]
     keep = open(vic, "rb").read(); os.unlink(vic)
     r = src("c1", "--source", u)
     check(t + " a copy lacking a chunk is refused", r.returncode != 0 and b"1 chunks missing" in r.stdout and not os.path.exists(d + "c1/layers.u8"), r.stdout.decode()[-300:])

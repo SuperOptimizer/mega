@@ -39,4 +39,5 @@ fi
 # (no GPU: an error, and not days on the CPU unasked; MCUDA_BACKEND=cpu asks for it, some 25 minutes a crop)
 export MCUDA_BACKEND="${MCUDA_BACKEND:-gpu}"
 J=$(nproc); J=$((J > 14 ? 12 : J > 4 ? J - 2 : 2))
-exec "$D/build/mega" sheetink "$M/$W" "$R" "$Z" "$O" --umb "$U" --crop "$C" --step $((C - 96)) --jobs "$J" "$@"
+P=$D/build/mega; [ -e "$P" ] || [ ! -e "$D/out/mega.exe" ] || P=$D/out/mega.exe   # (out: Windows)
+exec "$P" sheetink "$M/$W" "$R" "$Z" "$O" --umb "$U" --crop "$C" --step $((C - 96)) --jobs "$J" "$@"

@@ -1,16 +1,21 @@
 # mega for microbuild (github.com/SuperOptimizer/microbuild): the Makefile's commands, so the same bytes. The Makefile
 # shims to it when microbuild is installed: it builds nwc's library first (nwc's own make, as before), then runs
-#   microbuild :default          build/reserved, build/mega, build/uw
+#   microbuild :default          build/reserved, build/mega, build/uw (out/... .exe on Windows)
 #   microbuild test :reserved_test
 # MEGA_SHA / NWC_SHA: the shas the binary reports, from git (the Makefile passes them; by hand: env).
-MCC = env("MCC", env("HOME") + "/.local/mcc/mcc")
+# on Windows (the install has an mcc.exe) everything goes to out/ instead: a Windows directory cannot hold both BUILD and build
+MCC = env("MCC", env("HOME") + "/.local/mcc/" + ("mcc.exe" if exists(env("HOME") + "/.local/mcc/mcc.exe") else "mcc"))
+WIN = exists(dir(MCC) + "mcc.exe")
+OUT = "out" if WIN else "build"
+workspace(out = OUT)
+HOST = "windows-x64" if WIN else "linux-x64"
 NWC = env("NWC", "third_party/nwc")
 AUG = "third_party/augmentations"
 CUDA = env("CUDA", dir(MCC) + "cuda")
-EXT = env("EXT", dir(MCC) + "linux-x64/ext" if exists(dir(MCC) + "linux-x64/ext/lib/libblosc.a") else env("HOME") + "/.local/mcc/linux-x64/ext")
+EXT = env("EXT", dir(MCC) + HOST + "/ext" if exists(dir(MCC) + HOST + "/ext/lib/libblosc.a") else env("HOME") + "/.local/mcc/" + HOST + "/ext")
 CFLAGS = ["-static", "-std=c23", "-Wall", "-Wextra", "-Wconversion", "-Werror", "-O2", "-march=native", "-ffast-math", "-g", "-pthread",
           "-D_GNU_SOURCE", "-MMD", "-Isrc", "-I" + NWC + "/include", "-I" + NWC + "/third_party/volcomp", "-I" + AUG + "/include", "-isystem", CUDA + "/include", "-isystem", EXT + "/include"]
-NWCLIB = NWC + "/build/libnwc.a"
+NWCLIB = NWC + "/" + OUT + "/libnwc.a"
 LIBS = ["-L" + CUDA + "/lib64", "-L" + EXT + "/lib", "-lcudart", "-lblosc", "-lzstd", "-llz4", "-lz", "-lm", "-lpthread"]
 
 c_binary(name = "reserved", cc = MCC, onestep = True, srcs = ["tools/reserved.c"],
@@ -32,4 +37,4 @@ c_binary(name = "synscroll", cc = MCC, onestep = True, srcs = ["synscroll/synscr
          linkopts = ["-lm", "-lpthread"])
 filegroup(name = "default", srcs = [":reserved", ":mega", ":uw", ":synscroll"])
 
-test(name = "reserved_test", cmd = ["sh", "tests/reserved.sh"], data = [":reserved", "tests/reserved.sh"])
+test(name = "reserved_test", cmd = ["sh", "tests/reserved.sh", OUT + "/reserved" + (".exe" if WIN else "")], data = [":reserved", "tests/reserved.sh"])
