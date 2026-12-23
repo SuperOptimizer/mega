@@ -18,10 +18,12 @@
 #include "wsmblk.h"
 extern nt WSM_HINT;   /* resenc.c */
 enum { S = 192, H = 96, H3 = H * H * H, S3 = S * S * S, NQ = 6 };
-enum { K_EMPTY, K_TRUTH, K_V3, K_TURN, K_DRIFT, K_SHEET, NK };
-static const char *const KN[NK] = {"empty", "truth", "v3", "turn-off", "drift", "wrong-sheet"};
-typedef struct { char dir[1024]; nt_arr *ct, *tn, *sh, *sk, *id, *dm; int lenskip; int64_t n; float off; int nt3; int64_t (*o3)[3]; int *id3; } blk;
+enum { K_EMPTY, K_TRUTH, K_V3, K_TURN, K_DRIFT, K_SHEET, K_MERGE, K_SELF, NK };
+static const char *const KN[NK] = {"empty", "truth", "v3", "turn-off", "drift", "wrong-sheet", "merged", "self"};
+typedef struct { char dir[1024]; nt_arr *ct, *tn, *sh, *sk, *id, *dm; int lenskip; int64_t n; float off; int nt3; int64_t (*o3)[3]; int *id3; float *kv[4]; uint8_t *kc[4]; int nk; } blk;
 static blk *BL[2];
+static const char *KNOWN;   /* --known A,B: fields (mega wsmw's S.i16 and conf.u8) in the blocks' folders, one drawn a window */
+static int CLEAN, FROZEN;   /* --clean 1: the known part is always the truth, unspoiled; --frozen 1: only the known part's path is trained */
 static int NB[2], NOHINT, ONE = -1;   /* ONE: the block to draw from (-1: any) */
 static int make(win *w, int q, uint64_t seed, int kind);
 static void walloc(win *w);
@@ -30,6 +32,7 @@ static uint64_t SEED = 1;
 static const float HALFW = 0.5f;   /* the turn loss's weight in a crumpled patch (RULE-pilot2) */
 
 static uint64_t rn(uint64_t *s) { uint64_t z = *s += 0x9e3779b97f4a7c15ull; z = (z ^ z >> 30) * 0xbf58476d1ce4e5b9ull; z = (z ^ z >> 27) * 0x94d049bb133111ebull; return z ^ z >> 31; }
+static int isn(float x) { uint32_t u; memcpy(&u, &x, 4); return (u & 0x7fffffffu) > 0x7f800000u; }   /* (-ffast-math takes x != x for false) */
 static double ru(uint64_t *s) { return (double)(rn(s) >> 11) * 0x1p-53; }
 static nt_arr *opn(const char *d, const char *n)
 {
@@ -75,6 +78,23 @@ static int load_blocks(const char *list, int q)
             b->id3[b->nt3++] = id;
         }
         if (t) fclose(t);
+        for (const char *k = KNOWN; k && *k && b->nk < 4; k += strcspn(k, ","), k += *k == ',') {
+            const size_t n3 = (size_t)(b->n / 2 * (b->n / 2) * (b->n / 2));
+            const int c = b->nk, kl = (int)strcspn(k, ",");
+            b->kv[c] = malloc(4 * n3), b->kc[c] = malloc(n3);
+            int16_t *s16 = malloc(2 * n3);
+            snprintf(p, sizeof p, "%s/%.*s/S.i16", l, kl, k);
+            FILE *f0 = fopen(p, "rb");
+            snprintf(p, sizeof p, "%s/%.*s/conf.u8", l, kl, k);
+            FILE *f1 = fopen(p, "rb");
+            const int ok = f0 && f1 && fread(s16, 2, n3, f0) == n3 && fread(b->kc[c], 1, n3, f1) == n3;
+            if (f0) fclose(f0);
+            if (f1) fclose(f1);
+            for (size_t j = 0; j < n3 && ok; j++) { b->kv[c][j] = (float)s16[j] / 256; if (s16[j] == -32768) b->kc[c][j] = 0; }
+            free(s16);
+            if (!ok) return fprintf(stderr, "mega wsmtrain: %s: no field %.*s (mega wsmw)\n", l, kl, k), 1;
+            b->nk++;
+        }
         NB[q]++;
     }
     fclose(f);
@@ -108,6 +128,43 @@ static int at3(const tile3 *t, const int64_t o[3], const double p[3], float *ph,
     }
     *ph = (float)(q / 2048), *bd = (float)(b / 255);
     return 1;
+}
+/* a block's field at block voxel p: its phase, and the confidence (0: nothing known) */
+static float atk(const blk *b, int k, const double p[3], float *ph)
+{
+    const int64_t n = b->n / 2;
+    double f[3];
+    int64_t i[3], q[3];
+    for (int a = 0; a < 3; a++) {
+        const double c = fmin(fmax((p[a] - 0.5) / 2, 0), (double)n - 1);
+        i[a] = (int64_t)fmin(floor(c), (double)n - 2), f[a] = c - (double)i[a], q[a] = (int64_t)rint(c);
+    }
+    double v = 0;
+    int all = 1;
+    for (int e = 0; e < 8; e++) {
+        const int64_t j = ((i[0] + (e >> 2)) * n + i[1] + (e >> 1 & 1)) * n + i[2] + (e & 1);
+        if (!b->kc[k][j]) { all = 0; break; }
+        v += (e >> 2 ? f[0] : 1 - f[0]) * (e >> 1 & 1 ? f[1] : 1 - f[1]) * (e & 1 ? f[2] : 1 - f[2]) * b->kv[k][j];
+    }
+    const int64_t j = (q[0] * n + q[1]) * n + q[2];
+    *ph = b->kc[k][j] ? all ? (float)v : b->kv[k][j] : 0;
+    return (float)b->kc[k][j] / 255;
+}
+static const float KLEVEL = 0.3f;   /* mega wsmw's --level: under it a cell is not told */
+/* what of a window is known, as mega wsmw reads: all but the middle half (the later passes), or 1 to 7 of the 8 octants, mostly 4 to 7 (the first pass) */
+static void pattern(uint8_t *k, uint64_t *r)
+{
+    if (ru(r) < 0.35) {
+        for (int i = 0; i < H3; i++) { const int z = i / (H * H), y = i / H % H, x = i % H; k[i] = !(z >= H / 4 && z < 3 * H / 4 && y >= H / 4 && y < 3 * H / 4 && x >= H / 4 && x < 3 * H / 4); }
+        return;
+    }
+    const double u = ru(r);
+    const int n = u < 0.4 ? 7 : u < 0.55 ? 6 : u < 0.7 ? 5 : u < 0.85 ? 4 : 1 + (int)(rn(r) % 3);
+    int o[8] = {0, 1, 2, 3, 4, 5, 6, 7}, in[8] = {0};
+    for (int i = 7; i > 0; i--) { const int j = (int)(rn(r) % (uint64_t)(i + 1)), q = o[i]; o[i] = o[j], o[j] = q; }
+    if (n == 4 && (rn(r) & 1)) { const int a = (int)(rn(r) % 3), s = (int)(rn(r) & 1); for (int i = 0; i < 8; i++) in[i] = (i >> a & 1) == s; }   /* (a flat front) */
+    else for (int i = 0; i < n; i++) in[o[i]] = 1;
+    for (int i = 0; i < H3; i++) k[i] = (uint8_t)in[(i / (H * H) >= H / 2) << 2 | (i / H % H >= H / 2) << 1 | (i % H >= H / 2)];
 }
 /* a tile's hand and offset against the truth where both are on papyrus: phase = hand x turn + off (median) */
 int wsmblk_load(const char *list, int q) { return load_blocks(list, q); }
@@ -225,41 +282,25 @@ static int make(win *w, int q, uint64_t seed, int kind)
     }
     /* the hint, in the truth's units (hand and offset taken off) */
     double sh3[3] = {0};
-    if (kind < 0) { const double u = ru(&r); kind = u < 0.4 ? K_EMPTY : u < 0.7 ? K_V3 : u < 0.8 ? K_TRUTH : u < 0.8667 ? K_TURN : u < 0.9333 ? K_DRIFT : K_SHEET; }
+    if (kind < 0) { const double u = ru(&r); kind = u < 0.25 ? K_EMPTY : CLEAN ? K_TRUTH : u < 0.7 ? K_V3 : u < 0.8 ? K_TRUTH : u < 0.86 ? K_TURN : u < 0.9 ? K_DRIFT : u < 0.95 ? K_SHEET : K_MERGE; }
     if (NOHINT) kind = K_EMPTY;
-    const int bad3 = kind >= K_TURN && b->nt3 && (rn(&r) & 1);   /* (a spoiled hint: made from v3's as often as from the truth) */
+    float *hc = calloc(H3, sizeof(float));   /* the confidence told: always the field's own, so that it never gives a spoiled part away */
+    if (kind != K_EMPTY && b->nk) {
+        const int k = (int)(rn(&r) % (uint64_t)b->nk);
+        float hd = 1, of = 0;
+        for (int i = 0; i < H3; i++) { hc[i] = atk(b, k, bp[i], &P[i]); if (hc[i] < KLEVEL || no[i]) hc[i] = 0; I[i] = hc[i]; }
+        if (fit3(P, w->t, w->m, I, &hd, &of)) kind = K_EMPTY;
+        const int v3 = kind == K_V3 || (kind >= K_TURN && (rn(&r) & 1));   /* (a spoiled part: made from v3's as often as from the truth) */
+        for (int i = 0; i < H3 && kind != K_EMPTY; i++) {
+            if (hc[i] <= 0) continue;
+            if (v3) hv[i] = hd * (P[i] - of), hm[i] = 1;
+            else if (!isn(w->tw[i])) hv[i] = w->tw[i], hm[i] = 1;
+        }
+    } else kind = K_EMPTY;
     if (kind == K_SHEET) {
         double l = 0;
         for (int a = 0; a < 3; a++) sh3[a] = ru(&r) - 0.5, l += sh3[a] * sh3[a];
         for (int a = 0; a < 3; a++) sh3[a] *= (5 + 7 * ru(&r)) / sqrt(l + 1e-9);   /* (5-12 cells: about one sheet over) */
-    }
-    if ((kind == K_V3 || bad3) && b->nt3) {
-        int nt3 = 1 + (int)(rn(&r) & 1);
-        for (int k = 0; k < 60 && nt3; k++) {
-            const int j = (int)(ru(&r) * b->nt3);
-            double ov = 1;
-            for (int a = 0; a < 3; a++) ov *= fmax(0, fmin(o[a] + ext, (double)(b->o3[j][a] + S)) - fmax(o[a], (double)b->o3[j][a])) / ext;
-            if (ov < 0.08 || ov > 0.65) continue;
-            if (rd3(b, j, T)) return 1;
-            for (int i = 0; i < H3; i++) {
-                float c;
-                double p[3];
-                for (int a = 0; a < 3; a++) p[a] = bp[i][a];
-                I[i] = at3(T, b->o3[j], p, &P[i], &c) && c >= 0.5f && !no[i];
-            }
-            float hd, of;
-            if (fit3(P, w->t, w->m, I, &hd, &of)) continue;
-            for (int i = 0; i < H3; i++) if (I[i] > 0 && hm[i] == 0) hv[i] = hd * (P[i] - of), hm[i] = 1;
-            nt3--;
-        }
-    } else if (kind != K_EMPTY) {
-        for (int k = 1 + (int)(rn(&r) % 3); k; k--) {
-            const int a = (int)(rn(&r) % 3), far = (int)(rn(&r) & 1), d = 10 + (int)(ru(&r) * 50);
-            for (int i = 0; i < H3; i++) {
-                const int c = a == 0 ? i / (H * H) : a == 1 ? i / H % H : i % H;
-                if ((far ? H - 1 - c : c) < d && w->m[i] > 0) hv[i] = w->t[i], hm[i] = 1;
-            }
-        }
     }
     if (kind >= K_TURN) {
         int64_t c0 = 0, n = 0;
@@ -267,7 +308,13 @@ static int make(win *w, int q, uint64_t seed, int kind)
 #define CO(i) (a == 0 ? (i) / (H * H) : a == 1 ? (i) / H % H : (i) % H)
         for (int i = 0; i < H3; i++) if (hm[i] > 0) c0 += CO(i), n++;
         const double c = n ? (double)c0 / (double)n + (ru(&r) - 0.5) * 20 : 0, dr = (0.5 + ru(&r)) * (up ? 1 : -1);
-        if (kind == K_TURN) { for (int i = 0; i < H3; i++) if (hm[i] > 0 && (double)CO(i) > c) hv[i] += up ? 1 : -1; }
+        if (kind == K_TURN) { const float j = (up ? 1.f : -1.f) * (rn(&r) & 1 ? 1.f : 0.5f); for (int i = 0; i < H3; i++) if (hm[i] > 0 && (double)CO(i) > c) hv[i] += j; }
+        else if (kind == K_MERGE) {   /* two sheets read as one beyond a line: what lies further out a turn too low */
+            float lo_ = 1e9f, hi_ = -1e9f;
+            for (int i = 0; i < H3; i++) if (hm[i] > 0) lo_ = fminf(lo_, hv[i]), hi_ = fmaxf(hi_, hv[i]);
+            const float t0 = lo_ + (float)(0.2 + 0.6 * ru(&r)) * (hi_ - lo_);
+            for (int i = 0; i < H3; i++) if (hm[i] > 0 && (up ? (double)CO(i) > c : (double)CO(i) < c)) hv[i] -= fminf(fmaxf(hv[i] - t0, 0), 1);
+        }
         else if (kind == K_DRIFT) { for (int i = 0; i < H3; i++) if (hm[i] > 0) hv[i] += (float)(dr * (CO(i) - c) / H); }
         else {
             memcpy(P, hv, sizeof(float) * H3), memcpy(I, hm, sizeof(float) * H3);
@@ -280,6 +327,29 @@ static int make(win *w, int q, uint64_t seed, int kind)
             }
         }
     }
+    if (kind != K_EMPTY && !CLEAN) {   /* a little smooth noise, holes, and a level off the sheets' middles: a field's own level is only as good as its start */
+        float g[125], am = (float)(0.12 * ru(&r)), of = (float)(0.3 * (ru(&r) - 0.5));
+        for (int i = 0; i < 125; i++) g[i] = (float)(2 * ru(&r) - 1);
+        const int nh = ru(&r) < 0.3 ? 1 + (int)(rn(&r) % 4) : 0;
+        double hl[4][4];
+        for (int k = 0; k < nh; k++) for (int a = 0; a < 4; a++) hl[k][a] = a < 3 ? ru(&r) * H : 8 + 12 * ru(&r);
+        for (int i = 0; i < H3; i++) {
+            if (hm[i] == 0) continue;
+            const int c[3] = {i / (H * H), i / H % H, i % H};
+            float f[3], v = 0;
+            int j[3];
+            for (int a = 0; a < 3; a++) { const float q = (float)c[a] * 4 / H; j[a] = (int)q, f[a] = q - (float)j[a]; }
+            for (int e = 0; e < 8; e++) v += (e >> 2 ? f[0] : 1 - f[0]) * (e >> 1 & 1 ? f[1] : 1 - f[1]) * (e & 1 ? f[2] : 1 - f[2]) * g[((j[0] + (e >> 2)) * 5 + j[1] + (e >> 1 & 1)) * 5 + j[2] + (e & 1)];
+            hv[i] += am * v + of;
+            for (int k = 0; k < nh; k++) if (pow(c[0] - hl[k][0], 2) + pow(c[1] - hl[k][1], 2) + pow(c[2] - hl[k][2], 2) < hl[k][3] * hl[k][3]) hm[i] = 0;
+        }
+    }
+    if (kind != K_EMPTY) {
+        uint8_t *pk = malloc(H3);
+        pattern(pk, &r);
+        for (int i = 0; i < H3; i++) if (!pk[i]) hm[i] = 0;
+        free(pk);
+    }
     const float hand = 1;   /* (rehand turns it to the net's own) */
     double n = 0, mh = 0;
     for (int i = 0; i < H3; i++) if (hm[i] > 0) n++, mh += hv[i];
@@ -289,12 +359,12 @@ static int make(win *w, int q, uint64_t seed, int kind)
         w->pen[hand > 0] = 100;   /* (pen[0] the loss at hand +, [1] at -: the hint's hand has none) */
         for (int i = 0; i < H3; i++) if (hm[i] > 0) {
             const float a = (float)(2 * M_PI) * hand * hv[i];
-            w->hint[i] = cosf(a), w->hint[H3 + i] = sinf(a), w->hint[2 * H3 + i] = hand * (float)((hv[i] - mh) / 4), w->hint[3 * H3 + i] = w->mb[i] > 0 ? fmaxf(w->b3[i], 0.5f) : 1;
+            w->hint[i] = cosf(a), w->hint[H3 + i] = sinf(a), w->hint[2 * H3 + i] = hand * (float)((hv[i] - mh) / 4), w->hint[3 * H3 + i] = hc[i];
         }
     } else w->nh = 0, w->kind = K_EMPTY;
     static _Thread_local uint8_t f96[H3];
     const int ok = wsm_tile_in(w->u, S, WSM_NONZERO, w->x, w->fg, f96);
-    free(T), free(P), free(I), free(hv), free(hm), free(bp), free(no);
+    free(T), free(P), free(I), free(hv), free(hm), free(hc), free(bp), free(no);
     return ok && npap > 2000 ? 0 : -1;   /* (-1: an empty window, draw again) */
 }
 /* REAL WINDOWS (--real): 192^3 of a real scan with what v3 itself says there, its band and its Q; no turns, for v3's are not to be learnt. A file (mega wsmreal):
@@ -347,6 +417,12 @@ static int make_real(win *w, int k, uint64_t r, int aug)
     for (int i = 0; i < H3; i++) w->wt[i] = 1;
     memset(w->t, 0, sizeof(float) * H3), memset(w->m, 0, sizeof(float) * H3), memset(w->tw, 0, sizeof(float) * H3), memset(w->hint, 0, sizeof(float) * 4 * H3);
     w->pen[0] = w->pen[1] = 0, w->kind = K_EMPTY, w->nh = 0, w->s = 1;
+    if (aug && !NOHINT && ru(&r) >= 0.25) {   /* (rehand fills in the net's own answer where the confidence says known) */
+        uint8_t *pk = malloc(H3);
+        pattern(pk, &r), w->kind = K_SELF;
+        for (int i = 0; i < H3; i++) if (pk[i] && w->b3[i] >= KLEVEL) w->hint[3 * H3 + i] = w->b3[i];
+        free(pk);
+    }
     static _Thread_local uint8_t f96[H3];
     return wsm_tile_in(w->u, S, WSM_NONZERO, w->x, w->fg, f96) ? 0 : -1;
 }
@@ -457,6 +533,7 @@ static void judge(const float *ph, const win *w, double out[4])
     }
 }
 /* turns w's hint and loss to the hand the net gives the window when it is told nothing; the hand is measured on the hinted cells, as in use */
+static float *ALONE;   /* the last hinted window's answer when it is told nothing */
 static void rehand(win *w)
 {
     if (w->kind == K_EMPTY || NOHINT) return;
@@ -469,13 +546,40 @@ static void rehand(win *w)
     (void)graph(w, &p, &lb, &bd);
     nt_out(p, ph);
     nt_step_end();
-    w->hint = h;
+    w->hint = h, ALONE = ph;
+    if (w->kind == K_SELF) {
+        double m = 0, n = 0;
+        for (int i = 0; i < H3; i++) if (h[3 * H3 + i] > 0) m += ph[i], n++;
+        for (int i = 0; i < H3; i++) if (h[3 * H3 + i] > 0) { const float a = (float)(2 * M_PI) * ph[i]; h[i] = cosf(a), h[H3 + i] = sinf(a), h[2 * H3 + i] = (float)((ph[i] - m / n) / 4); }
+        return;
+    }
     double n = 0, a = 0, b = 0, ab = 0;
     for (int i = 0; i < H3; i++) if (h[3 * H3 + i] > 0) { const double v = h[2 * H3 + i]; n++, a += ph[i], b += v, ab += ph[i] * v; }
     if (ab - a * b / fmax(n, 1) < 0) {
         for (int i = H3; i < 3 * H3; i++) h[i] = -h[i];
         const float q = w->pen[0];
         w->pen[0] = w->pen[1], w->pen[1] = q;
+    }
+}
+/* the part of a window nothing was told of, against the truth: the mean of sqrt(r^2 + .05^2) - .05 after the window's one hand and one middle value, and the share over 1/2 turn */
+static void newpart(const float *ph, const win *w, double out[2])
+{
+    static float *r;
+    if (!r) r = malloc(sizeof(float) * H3);
+    double best = 1e30;
+    for (int hd = 0; hd < 2; hd++) {
+        int n = 0;
+        for (int i = 0; i < H3; i++) if (w->m[i] > 0) r[n++] = ph[i] - (hd ? -1.f : 1.f) * w->t[i];
+        if (!n) return;
+        qsort(r, (size_t)n, sizeof *r, cmpf);
+        const float md = r[n / 2];
+        double l = 0, f = 0, k = 0, all = 0;
+        for (int i = 0; i < H3; i++) if (w->m[i] > 0) {
+            const double e = ph[i] - (hd ? -1.f : 1.f) * w->t[i] - md, c = sqrt(e * e + 0.0025) - 0.05;
+            all += c;
+            if (w->hint[3 * H3 + i] == 0) l += c, f += fabs(e) > 0.5, k++;
+        }
+        if (all < best) best = all, out[0] = l / fmax(k, 1), out[1] = 100 * f / fmax(k, 1);
     }
 }
 static int VN = 0;
@@ -488,6 +592,7 @@ static int validate(int step)
     float *ph = malloc(sizeof(float) * H3), l[2];
     double s[NK][5] = {0}, c[3][5] = {0};
     int n[NK] = {0}, nc[3] = {0};
+    double nw[NK][4] = {0};
     for (int v = 0; v < VN; v++) {
         rehand(&VW[v]);
         nt_step_begin();
@@ -496,6 +601,7 @@ static int validate(int step)
         nt_step_end();
         double o[4];
         judge(ph, &VW[v], o);
+        if (VW[v].kind != K_EMPTY) { double a[2] = {0}, b[2] = {0}; newpart(ph, &VW[v], a), newpart(ALONE, &VW[v], b), nw[VW[v].kind][0] += a[0], nw[VW[v].kind][1] += b[0], nw[VW[v].kind][2] += a[1], nw[VW[v].kind][3] += b[1]; }
         const int k = VW[v].kind, b = VW[v].s < 0.88 ? 0 : VW[v].s < 1.13 ? 1 : 2;
         s[k][0] += l[0], n[k]++, c[b][0] += l[0], nc[b]++;
         for (int i = 0; i < 4; i++) { const double q = o[i] == o[i] ? o[i] : 100; s[k][i + 1] += q, c[b][i + 1] += q; }
@@ -506,6 +612,7 @@ static int validate(int step)
         if (m > 0) printf("val %d %-12s n %2.0f loss %.4f | 12 voxels: over 1/4 turn off %.1f%%, over 1/2 %.1f%%; next sheet right %.1f%%; spread %.2f turns\n", step,
                           k < NK ? KN[k] : (const char *[]){"thin (<.88)", "as is", "thick(>1.13)"}[k - NK], m, q[0] / m, q[1] / m, q[2] / m, q[3] / m, q[4] / m);
     }
+    for (int k = 1; k < NK; k++) if (n[k]) printf("val %d new part, %-12s n %2d told %.4f alone %.4f (%+.1f%%) | over 1/2 turn: told %.2f%% alone %.2f%%\n", step, KN[k], n[k], nw[k][0] / n[k], nw[k][1] / n[k], 100 * (nw[k][0] / nw[k][1] - 1), nw[k][2] / n[k], nw[k][3] / n[k]);
     /* real windows, against v3 on the cells that count: sheet cells lost and gained at the level .5, Q's middle turn */
     if (NRV) {
         float *q = malloc(sizeof(float) * 5 * H3), *b9 = malloc(sizeof(float) * H3);
@@ -639,10 +746,11 @@ int cmd_wsmreal(int argc, char **argv)
 int cmd_wsmtrain(int argc, char **argv)
 {
     if (argc < 5) return fprintf(stderr, "usage: mega wsmtrain CKPT(WSM v3, or a .nwc of this) BLOCKS.txt OUTDIR [--val BLOCKS.txt] [--val-n 24] [--val-every 250] [--steps 1000] [--lr 3e-4 (new parts)] "
-                                         "[--lr-v3 2e-5] [--warmup 50] [--scale .7,1.4] [--no-hint 1] [--band .5] [--workers 6] [--save 500] [--seed 1] [--gnorm 0,100] [--dump DIR (windows as made; no net)] "
+                                         "[--lr-v3 2e-5] [--warmup 50] [--scale .7,1.4] [--no-hint 1] [--known F0,F1 (fields in the blocks, mega wsmw)] [--clean 1] [--frozen 1] [--resume F.nwc --start N] [--band .5] [--workers 6] [--save 500] [--seed 1] [--gnorm 0,100] [--dump DIR (windows as made; no net)] "
                                          "[--real WINDOWS.txt (mega wsmreal's; no phase loss) [--real-share .5 (of the steps)] [--real-val 0 (the list's last, checked on, not trained on)] [--q 1 (the weight of v3's Q)]]\n"), 2;
     const char *ck = argv[2], *out = argv[4], *vl = nullptr, *dump = nullptr, *rl = nullptr;
-    int steps = 1000, warm = 50, nw = 6, save = 500, ve = 250, vn = 24, g0 = 0, g1 = 100;
+    const char *res = nullptr;
+    int start = 0, steps = 1000, warm = 50, nw = 6, save = 500, ve = 250, vn = 24, g0 = 0, g1 = 100;
     double lr = 3e-4, lr3 = 2e-5, wb = 0.5;
     for (int i = 5; i + 1 < argc; i += 2) {
         const char *a = argv[i], *v = argv[i + 1];
@@ -654,6 +762,11 @@ int cmd_wsmtrain(int argc, char **argv)
         else if (!strcmp(a, "--lr-v3")) lr3 = atof(v);
         else if (!strcmp(a, "--warmup")) warm = atoi(v);
         else if (!strcmp(a, "--no-hint")) NOHINT = atoi(v);
+        else if (!strcmp(a, "--known")) KNOWN = v;
+        else if (!strcmp(a, "--clean")) CLEAN = atoi(v);
+        else if (!strcmp(a, "--frozen")) FROZEN = atoi(v);
+        else if (!strcmp(a, "--resume")) res = v;
+        else if (!strcmp(a, "--start")) start = atoi(v);
         else if (!strcmp(a, "--band")) wb = atof(v);
         else if (!strcmp(a, "--workers")) nw = atoi(v);
         else if (!strcmp(a, "--save")) save = atoi(v);
@@ -679,7 +792,7 @@ int cmd_wsmtrain(int argc, char **argv)
         for (int v = 0; v < VN; v++) {
             walloc(&VW[v]);
             int rc = -1;
-            for (uint64_t k = 0; rc < 0 && k < 100; k++) rc = make(&VW[v], 1, 0x5eed0000ull + (uint64_t)v * 31337 + k * 999983, v % NK);
+            for (uint64_t k = 0; rc < 0 && k < 100; k++) rc = make(&VW[v], 1, 0x5eed0000ull + (uint64_t)v * 31337 + k * 999983, NOHINT ? K_EMPTY : (const int[]){K_V3, K_TRUTH, K_EMPTY, K_V3, K_TURN, K_V3, K_MERGE, K_TRUTH}[v % 8]);
             if (rc) return 1;
         }
         SLO = a, SHI = b;
@@ -688,7 +801,7 @@ int cmd_wsmtrain(int argc, char **argv)
         win w = {0};
         walloc(&w);
         for (int i = 0; i < 12; i++) {
-            const int rc = isreal(i) ? make_real(&w, i % (NR - NRV), SEED + (uint64_t)i, 1) : make(&w, 0, SEED * 1000003 + (uint64_t)i * 7919, i % NK);
+            const int rc = isreal(i) ? make_real(&w, i % (NR - NRV), SEED + (uint64_t)i, 1) : make(&w, 0, SEED * 1000003 + (uint64_t)i * 7919, i % K_SELF);
             char p[64];
             printf("window %d: rc %d kind %s scale %.3f hinted cells %d\n", i, rc, KN[w.kind], w.s, w.nh);
             if (rc) continue;
@@ -712,6 +825,7 @@ int cmd_wsmtrain(int argc, char **argv)
     setenv("MEGA_BASE", "wsm2", 1);
     mega_set_base(ck);
     for (int i = 0; i < NQ; i++) walloc(&WQ[i]);
+    atomic_store(&NEXT, start), atomic_store(&DONE, start);
     pthread_t *th = malloc(sizeof *th * (size_t)nw);
     for (int i = 0; i < nw; i++) pthread_create(&th[i], nullptr, worker, nullptr);
     nt_opt opt[2] = {0};
@@ -721,11 +835,12 @@ int cmd_wsmtrain(int argc, char **argv)
     snprintf(p, sizeof p, "%s/log.txt", out);
     if (wfile(out, "log.txt", "", 0)) return fprintf(stderr, "mega wsmtrain: cannot write in %s\n", out), 1;
     {   /* the parameters: a first forward, then the weights */
-        while (!atomic_load(&WQ[0].full)) usleep(1000);
+        win *w0 = &WQ[start % NQ];
+        while (!atomic_load(&w0->full)) usleep(1000);
         if (atomic_load(&FAIL)) return 1;
         nt_step_begin();
         nt ph, lb, bd;
-        (void)graph(&WQ[0], &ph, &lb, &bd);
+        (void)graph(w0, &ph, &lb, &bd);
         const char *e = strrchr(ck, '.');
         if (e && !strcmp(e, ".nwc") ? nt_load(ck) : wsm_load_torch(ck)) return fprintf(stderr, "mega wsmtrain: %s: cannot load\n", ck), 1;
         nt_step_end();
@@ -736,16 +851,18 @@ int cmd_wsmtrain(int argc, char **argv)
         for (int q = 0; q < 2; q++) PG[q] = malloc(sizeof(nt) * (size_t)NP);
         for (int i = 0; i < NP; i++) {   /* 0 new, 1 backbone, 2 decoder, 3 phase heads, 4 phasor head, 5 band, 6 Q and ink (no loss) */
             GR[i] = !strncmp(nm[i], "hint.", 5) || !strncmp(nm[i], "fine.", 5) ? 0 : wsm_group(i) ? wsm_group(i) : strstr(nm[i], "phi_") ? 3 : strstr(nm[i], "phasor") ? 4 : strstr(nm[i], "band") ? 5 : 6;
+            if (FROZEN && GR[i]) GR[i] = 6;
             if (GR[i] < 6) PG[GR[i] > 0][NG[GR[i] > 0]++] = PP[i];
         }
         for (int q = 0; q < 2; q++) if (NG[q]) nt_opt_init(&opt[q], NT_ADAMW, NG[q], PG[q]), opt[q].wd = 0;
+        if (res) { if (nt_load(res)) return fprintf(stderr, "mega wsmtrain: %s: cannot load\n", res), 1; opt[0].t = opt[1].t = start; printf("mega wsmtrain: goes on from %s at step %d\n", res, start); }
         printf("mega wsmtrain: %d blocks (%d to check), %d new tensors, %d of v3's trained, %d left; scale %.2f-%.2f, %s\n", NB[0], NB[1], NG[0], NG[1], NP - NG[0] - NG[1], SLO, SHI, NOHINT ? "no hints" : "hints");
         if (NR) printf("mega wsmtrain: %d real windows (%d more to check on), %.0f%% of the steps, Q's weight %g\n", NR - NRV, NRV, 100 * RSH, WQL);
         free(nm);
     }
-    if (VN || NRV) validate(0);
+    if (VN || NRV) validate(start);
     nt *g[2] = {malloc(sizeof(nt) * (size_t)NP), malloc(sizeof(nt) * (size_t)NP)};
-    for (int st = 0; st < steps; st++) {
+    for (int st = start; st < steps; st++) {
         win *w = &WQ[st % NQ];
         const double t0 = now();
         while (!atomic_load(&w->full)) usleep(200);
@@ -783,7 +900,7 @@ int cmd_wsmtrain(int argc, char **argv)
         if (GLQ) nt_out(GLQ, l + 2);
         nt_step_end();
         if (!isfinite(l[0] + l[1] + l[2])) return fprintf(stderr, "mega wsmtrain: step %d: the loss is not a number\n", st + 1), 1;
-        if (!st) {
+        if (st == start) {
             const nt_mem_info mi = nt_mem_last();
             printf("memory: live peak %.2f GB, arena %.2f GB, %d recomputed, %d offloaded; first step %.1f s\n", (double)mi.live / 1e9, (double)mi.arena / 1e9, mi.recompute, mi.offload, now() - tl), tl = now();
         }

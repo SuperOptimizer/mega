@@ -534,13 +534,14 @@ static nt wzero(nt x, const char *pre, int64_t co)   /* 1^3, no bias, weights fr
     return nt_conv(x, P(5, (int64_t[]){co, nt_dim(x, 1), 1, 1, 1}, 0, "%s.weight", pre), nullptr, nullptr, nullptr, 1);
 }
 /* the hint: what is already known of the phase, WSM_HINT [B][4][(S/2)^3]: cos and sin of 2 pi phase, the phase less its mean over 4, the
-   confidence (0: nothing known there, the other three 0 too). A conv3 to 32 channels, then 1^3s from ZERO onto the stride-2 stage and the
-   decoder's skip from it. Null, or whatever it holds before any training: WSM v3 bit for bit (the 1^3s are zero). */
+   confidence (0: nothing known there, the other three 0 too). Beside the stride-2 stage's own features through two conv3s to 64 channels, times 0
+   when the window is told nothing at all, then 1^3s from ZERO onto that stage and the decoder's skip from it. So a window told nothing goes past
+   this path whatever was learnt, and before any training every window is WSM v3 bit for bit. */
 nt WSM_HINT;
 static nt WSM_HH;
 static nt wsm_forward(nt x, nt *heads)
 {
-    WSM_HH = WSM_HINT && !WPFX[0] ? nt_relu(bconv(WSM_HINT, "hint.c0", 32, 3)) : nullptr;
+    WSM_HH = nullptr;
     const int64_t B = nt_dim(x, 0);
     WSM_FF = nullptr;
     static const int CH[4] = {32, 64, 128, 256}, ST[4] = {1, 2, 2, 2}, DEP[4] = {1, 2, 2, 1};
@@ -552,6 +553,10 @@ static nt wsm_forward(nt x, nt *heads)
             h = wbasic(h, pre, CH[s], b == 0 ? ST[s] : 1);
         }
         if (!s && WSM_FINE && !WPFX[0]) h = nt_add(h, wzero(WSM_FF = wfine(WSM_FINE), "fine.in", CH[0]));
+        if (s == 1 && WSM_HINT && !WPFX[0]) {
+            nt told = nt_min(nt_sum_all(wsl(WSM_HINT, 1, 3, 4)), nt_const(1));
+            WSM_HH = nt_mul(nt_relu(bconv(nt_relu(bconv(nt_concat(2, (nt[]){WSM_HINT, h}, 1), "hint.c0", 64, 3)), "hint.c1", 64, 3)), told);
+        }
         if (s == 1 && WSM_HH) h = nt_add(h, wzero(WSM_HH, "hint.in", CH[1]));
         sk[s] = h;
     }

@@ -2057,6 +2057,7 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "wsmref")) return cmd_wsmref(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "wsmcmp")) return cmd_wsmcmp(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "wsmc")) return cmd_wsmc(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "wsmw")) return cmd_wsmw(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "wsmlink")) return cmd_wsmlink(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "wsmreal")) return cmd_wsmreal(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "wsmtrain")) return cmd_wsmtrain(argc, argv);
