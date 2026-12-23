@@ -1228,6 +1228,7 @@ int cmd_sheetink(int argc, char **argv)
     if (Z0 >= Z1) return fprintf(stderr, "mega sheetink: empty z-range\n"), 2;
     const int64_t ca = Z0 / C, cb = (Z1 + C - 1) / C, c0 = ca + (cb - ca) * si / sn, c1 = ca + (cb - ca) * (si + 1) / sn;
     if (c0 >= c1) return fprintf(stderr, "mega sheetink: slab %lld/%lld is empty\n", (long long)si, (long long)sn), 2;
+    if (!s->http && list) fprintf(stderr, "mega sheetink: --only: %s is not checked for missing chunks%s: one that is missing reads as no papyrus\n", zarr, source ? " (--source is not used)" : "");
     if (!s->http && !list && check_copy(r.a, zarr, source, s->sh, mx(0, c0 * C - s->T), mn(s->sh[0], c1 * C + s->T), force)) return 1;
     /* the nets: WSM's first step makes and loads its parameters, then the reader's are added */
     r.nh = (int)mn(r.nw / 3, MAXH), pthread_mutex_init(&r.pm, nullptr), pthread_mutex_init(&r.fm, nullptr), pthread_cond_init(&r.pcv, nullptr), pthread_cond_init(&r.pdone, nullptr);
