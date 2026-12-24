@@ -19,14 +19,14 @@ trace + JIT neural-net compiler (pinned as the `third_party/nwc` submodule).
 From nothing, on x86-64 Linux with an NVIDIA driver, git, make, cc, curl, tar and bzip2 (two minutes on 8 cores, 0.5 GB):
 
     git clone --recurse-submodules https://github.com/SuperOptimizer/mega
-    git clone https://github.com/SuperOptimizer/microc && cd microc && git checkout 6e8ffa9   # the mcc third_party/nwc/README.md names
+    git clone https://github.com/SuperOptimizer/microc && cd microc && git checkout 94659a5   # the mcc third_party/nwc/README.md names
     sh libc/ext/fetch.sh && make -j8 && make -j8 x64 && make -j8 cuda && make desk-install DEST=$HOME/.local/mcc
     cd ../mega && make -j8 && ./getmodels.sh                                                  # the nets, 1.3 GB: python3 with torch, zstd
 
 ### Windows
 
 mega builds and runs as a native Windows program, without WSL or another compiler. Tested 2026-12-23 on Windows 11 with an RTX 5080 Laptop
-(mcc fa528d2, nwc 65eabbf). In Git Bash:
+(mcc 94659a5, nwc f1a5aee). In Git Bash:
 
     M=C:/path/to/mcc                                    # an install of microc's rootfs/mkwininstall.sh: mcc.exe, microbuild.exe, bin/ (our tools)
     export NWC_MCC=$M/mcc.exe NWC_CACHE=C:/path/to/cache NWC_TUNE=0 NWC_SEARCH=0 PATH="$PATH:/c/path/to/mcc/bin"   # (bin: zstd)
